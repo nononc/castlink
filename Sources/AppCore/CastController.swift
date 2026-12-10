@@ -250,6 +250,11 @@ public struct HotspotFlow: Sendable {
     /// 先说这一声：蓝牙那一头不在前台时来叫的不起，而它自己听系统的那一声和控制器听到的不是同一声，谁先到
     /// 不一定——不靠那个先后。组合根没接为 nil。
     public var appIsInFront: (@Sendable () -> Void)?
+    /// 紧接着的那一回 `askCar` / `askCarAndWait` App 不在前台也起
+    /// （`BluetoothCarConnector.permitTheNextAskInBackground`）。「快捷指令」里不打开 App 的那个操作起的那一回，
+    /// 控制器叫那两个口子之前先说这一声（`CastController.castInBackgroundForShortcut`）。只管一回。组合根没接
+    /// 为 nil：在后台来叫的照旧不起。
+    public var asksInBackground: (@Sendable () -> Void)?
 
     public init(
         applies: @escaping @Sendable (CastSnapshot) -> Bool,
@@ -260,7 +265,8 @@ public struct HotspotFlow: Sendable {
         askCarAndWait: (@Sendable () async -> BluetoothCarAskOutcome)? = nil,
         carIsHeard: (@Sendable () -> Bool)? = nil,
         aim: (@Sendable (BluetoothCarAim?) -> Void)? = nil,
-        appIsInFront: (@Sendable () -> Void)? = nil
+        appIsInFront: (@Sendable () -> Void)? = nil,
+        asksInBackground: (@Sendable () -> Void)? = nil
     ) {
         self.applies = applies
         self.hasSavedHotspot = hasSavedHotspot
@@ -271,6 +277,7 @@ public struct HotspotFlow: Sendable {
         self.carIsHeard = carIsHeard
         self.aim = aim
         self.appIsInFront = appIsInFront
+        self.asksInBackground = asksInBackground
     }
 }
 
@@ -780,6 +787,20 @@ public actor CastController {
     static let receiverReappearLimit: TimeSpan = .seconds(60)
     /// 正等着的那一台是从什么时候起等的、到点的定时器。没有在等（含等到了点的）为 nil。
     private var awaiting: (since: Instant, timer: any CancelToken, round: Int)?
+    /// 「快捷指令」里的「后台保活试验」正在走的那一遍（`probeKeepAliveForShortcut`）：第几遍、几时起的、起头时
+    /// 投屏的编号数到几（之后变了就是来过一次投屏）、下一次问的那只闹钟。没在试为 nil。
+    private var shortcutProbe: (round: Int, started: Instant, casts: Int, timer: (any CancelToken)?)?
+    /// 「快捷指令」里不打开 App 的那个操作起的这一回算到几时（`castInBackgroundForShortcut`；起头那一刻加上
+    /// `shortcutProbeLimit`，和先点起来的那一段保活一样长）：这期间控制器经蓝牙向车机要之前，先对蓝牙那一头说
+    /// 「这一回许在后台起」（`theAskMayRunInBackground`）——头一遍要、试投到点转去要、没成之后再要，都是这一回
+    /// 的事。过了点、App 真的到了前台、这一回没有可办的，就不算了（nil）。
+    private var backgroundShortcutUntil: Instant?
+    /// 那个操作运行过、控制器照前台的规矩在办事（`theAppCameToTheFront`）——App 其实多半在后台：运行时控制器
+    /// 正当 App 在后台的、从没听过「退到后台了」的（系统在后台把 App 叫起来）、那一声在这一回当中才到的
+    /// （`applicationDidEnterBackground`）都算。人之后真的打开 App 的那一下还是「从后台回来」
+    /// （`applicationWillEnterForeground`）；这一回过后再听到「退到后台了」照平常办，这个记号清掉。
+    private var actsInFrontWhileInBackground = false
+    private var shortcutProbeRounds = 0
     private var awaitRounds = 0
 
     /// 上一次投屏不是用户停的，而且结束时声音正被接收端别的音源占着。接下来要是自动连上（不是用户的动作），
@@ -1153,6 +1174,7 @@ public actor CastController {
         let aim = aim(at: key, mayStandIn: true)
         return { [weak self] in
             await self?.aBluetoothAskBegins(for: key, byTheUser: true)
+            await self?.theAskMayRunInBackground()
             flow.aim?(aim)
             await ask()
         }
@@ -1170,9 +1192,22 @@ public actor CastController {
         let aim = aim(at: key, mayStandIn: mayStandIn)
         return { [weak self] in
             await self?.aBluetoothAskBegins(for: key)
+            await self?.theAskMayRunInBackground()
             flow.aim?(aim)
             return await ask()
         }
+    }
+
+    /// 「快捷指令」里不打开 App 的那个操作起的这一回还在办：对蓝牙那一头说「紧接着的那一回许在后台起」。
+    private func theAskMayRunInBackground() {
+        guard backgroundShortcutIsUnderWay else { return }
+        environment.hotspotFlow?.asksInBackground?()
+    }
+
+    /// 那个操作起的这一回还算不算数（`backgroundShortcutUntil` 没过点）。
+    private var backgroundShortcutIsUnderWay: Bool {
+        guard let until = backgroundShortcutUntil else { return false }
+        return environment.runtime.clock.now().nanos < until.nanos
     }
 
     /// 点名连 `key` 这一台：它的记号、别的记着的车机的记号（照键排过）、许不许退。它名下没记着的：不点名。
@@ -1567,7 +1602,18 @@ public actor CastController {
     /// 正投着、又接了保活：问它一声还保不保着（没在保的话它会再试一次），答案记一笔
     /// `cast.keepalive.background`。保不住时现在只记、不停投屏——停不停还没定。
     public func applicationDidEnterBackground() {
+        // 「在后台开始投屏」那一回正办着（`backgroundShortcutIsUnderWay`）：这一声是晚到的（人刚离开 App 自动化
+        // 就触发了；系统在后台把 App 叫起来、场景先报不活动再报后台也是这个先后）。那一回本来就是在后台办的，
+        // 照前台的规矩接着办——排着的再试不停表、找车机不停；人真的打开 App 时照「从后台回来」办。
+        if backgroundShortcutIsUnderWay {
+            actsInFrontWhileInBackground = true
+            theUsersAskMeetsTheBackground()
+            stopScanning(why: "background")
+            if let session = active { askKeepAliveInBackground(castNumber: session.number) }
+            return
+        }
         inBackground = true
+        actsInFrontWhileInBackground = false
         theUsersAskMeetsTheBackground()
         stopScanning(why: "background")
         joinWaitPauses()
@@ -1604,8 +1650,23 @@ public actor CastController {
     /// 用户点起头、经蓝牙向车机要热点的那一回是被「退到后台」收掉的：最后接着要
     /// （`resumeTheUsersAskCalledOffInBackground`；叫蓝牙那一头的那一句要等，所以这个入口是 `async`）。
     public func applicationWillEnterForeground() async {
+        backgroundShortcutUntil = nil
+        // 「在后台开始投屏」办事时照前台的规矩走过一遍，可 App 一直在后台：这一下才是真的回来。
+        theAppWasInBackgroundAllAlong()
         theAppCameToTheFront()
         await resumeTheUsersAskCalledOffInBackground()
+    }
+
+    /// 「在后台开始投屏」照前台的规矩办过事（`actsInFrontWhileInBackground`），控制器此刻当自己在前台——App 其实
+    /// 一直在后台、进程多半被挂起过，列表和手机连着哪张网都是那时候的。紧接着要「回到前台」（人打开了 App、
+    /// 「快捷指令」又运行了一回）之前叫：照「退到后台」记上，没有投屏在办的把找车机停掉，回前台那一步就和
+    /// 平常从后台回来一样重新找一遍。记号清掉；没有那个记号、控制器本来就当自己在后台的什么都不做。
+    private func theAppWasInBackgroundAllAlong() {
+        guard actsInFrontWhileInBackground else { return }
+        actsInFrontWhileInBackground = false
+        guard !inBackground else { return }
+        inBackground = true
+        stopDiscoveryIfIdleInBackground()
     }
 
     private func theAppCameToTheFront() {
@@ -2214,7 +2275,7 @@ public actor CastController {
                 "joinLimitMs": "\(Self.bluetoothJoinLimit.nanos / 1_000_000)",
                 "locateLimitMs": "\(Self.bluetoothLocateLimit.nanos / 1_000_000)",
             ])
-        start(peer, automatic: automatic, joining: wifi, becauseHeard: becauseHeard)
+        start(peer, automatic: automatic, joining: wifi, becauseHeard: becauseHeard, standingFor: carID)
         if !savingIt { active?.wifiToSave = nil }
         active?.hotspotCameOverBluetooth = savingIt && !typed
         active?.hotspotWasTyped = typed
@@ -2305,6 +2366,12 @@ public actor CastController {
     /// - 没记过的那一项、说的是经蓝牙要到热点去连而没成的那一次：再经蓝牙向车机要一遍，不点名
     ///   （`askAnyCarOverBluetoothForTheUser`）。「添加车机」留下的那一项不在这里（再来一遍从表单进）。
     public func cast(toCar id: String) async {
+        await cast(toCar: id, joinsBlind: true)
+    }
+
+    /// `joinsBlind`：名下存着热点、蓝牙里没听到车机、手机也不在它的网上时，许不许带着存着的那一份去连
+    /// （见 `castJoiningTheHotspot`）。用户在清单里点的许；「快捷指令」起的那一次不许。
+    private func cast(toCar id: String, joinsBlind: Bool) async {
         refreshCarList()
         let car = state.cars.first { $0.id == id && !$0.isBeingDeleted }
         let known = car == nil ? nil : carsTable.first { $0.key == id }
@@ -2329,7 +2396,333 @@ public actor CastController {
         }
         await castJoiningTheHotspot(
             of: known.map { RememberedReceiver(sinkID: $0.sinkID, identity: $0.identity, name: $0.name) },
-            endpoint: known?.endpoint)
+            endpoint: known?.endpoint, joinsBlind: joinsBlind)
+    }
+
+    // MARK: 快捷指令
+
+    /// 「快捷指令」里的「开始投屏」：投上次用的那一台。算用户明说了
+    /// 要投，走的是他在首页点这台车的那条路（`cast(toCar:)`；清单不拼的协议照点它那一行、「连接车机热点并
+    /// 投屏」），所以人工断开之后「先不自动连」拦不住它，记录里那一次投屏是 `by=user`。
+    ///
+    /// 这个操作是系统先把 App 带到前台再运行的，而场景那一声「到前台了」常晚一步到（真机记录里差 0.3 秒）：
+    /// 到这里就算 App 在前台，不等那一声——不然这一次被当成在后台起的，经蓝牙向车机要热点的那条路不走。
+    ///
+    /// - 已经有一次投屏了：不动它，照它此刻的情形答（`.connecting`、`.casting`）。算到前台的那一下自动连把它
+    ///   投上了的也不再点一遍（`.started`）。
+    /// - 已经在经蓝牙找车机、向它要热点：不另起一遍（`.searching`）。
+    /// - 配件证书此刻拿不出来（组合根接了这件事的才问）：不办——读不出来的 `.locked`，没有的 `.noCertificate`。
+    /// - 没有上次用的那一台、它不是此刻选的那一种协议、它正在删：`.noCar`。
+    /// - 那条路开了一次投屏（直接投、带着热点去连）：`.started`。请求发出去就回来，不等出画面。
+    /// - 车机没在网络上、手机也不在它的网上：经蓝牙去找它、向它要热点（要到了那一头自己开投），`.searching`。
+    ///   名下存着热点也这样，不带着存着的那一份摸黑去连（`castJoiningTheHotspot` 的 `joinsBlind`）。
+    /// - 它在列表里、可要先填 Wi‑Fi 才投得了（`autoConnectBlocker`，只看不归热点那一套管的协议）：`.notStarted`。
+    /// - 那条路此刻不接（它没在网络上，也没有别的路去够它）：记着它，等它出现在列表里就投，最多等
+    ///   `receiverReappearLimit`（`castWhenListed`）；上一次运行已经在等它的接着等。`.waiting`。
+    ///
+    /// 记录 `shortcut.run action=cast outcome=`（`ShortcutCastAnswer` 的原始值）；当场开了投的带那一次的编号 `n=`。
+    public func castForShortcut() async -> ShortcutCastAnswer {
+        let answer = await shortcutCast(inBackground: false)
+        noteTheShortcutRun("cast", answer)
+        return answer
+    }
+
+    /// 「快捷指令」里的「在后台开始投屏」：不把 App 带到前台（锁着屏也运行，系统不先要解锁），办的是
+    /// `castForShortcut()` 同一件事、答的是同一套。和它不一样的三处：
+    ///
+    /// - **先把保活点起来**（和「后台保活试验」同一套，`shortcut.probe` 那一串照记，最多保 `shortcutProbeLimit`）：
+    ///   经蓝牙向车机要热点、等车机出现的那一段还没有投屏，不点的话系统给操作的那段时间一过进程就被挂起。每
+    ///   运行一回都从头点一段（`holdTheKeepAliveForTheBackgroundRun`）。投屏起来了保活归那一次（那一段在下一格
+    ///   让开）；这一回没有可办的（没有车机、证书拿不出来、没起来）当场收掉，记 `state=released`，排着的自动
+    ///   再试一并作罢（`theBackgroundRunIsOver`）。组合根没接保活的不保。
+    /// - **经蓝牙去要之前对蓝牙那一头说的是「这一回许在后台起」**（`HotspotFlow.asksInBackground`），不是「App 在
+    ///   前台」——App 并不在前台。这一回里的每一遍要都先说，到 `shortcutProbeLimit` 为止
+    ///   （`backgroundShortcutUntil`）。
+    /// - 控制器这一头照旧先算到前台（`theAppCameToTheFront`）：经蓝牙要热点、带着热点去连的那几条路在它当自己在
+    ///   后台时不走。App 其实还在后台，记着（`actsInFrontWhileInBackground`）：这期间起的投屏照样问保活一声，
+    ///   人之后真的打开 App 时照「从后台回来」办。这一回当中才到的「退到后台了」不把它停下
+    ///   （`applicationDidEnterBackground`）。
+    ///
+    /// 已经有一次投屏了：不动它，上面三样一样都不做。
+    ///
+    /// 记录 `shortcut.run action=cast_background outcome=`；当场开了投的带那一次的编号 `n=`。
+    public func castInBackgroundForShortcut() async -> ShortcutCastAnswer {
+        // 早该收场的那一次先收掉（见 `shortcutCast` 开头）：收掉之后这一回照「没有投屏在办」起头。
+        endTheCastIfTheReceiverHasBeenAwayPastTheLimit()
+        timeOutTheWaitIfOverdue()
+        guard state.session == nil else {
+            let answer = await shortcutCast(inBackground: true)
+            noteTheShortcutRun("cast_background", answer)
+            return answer
+        }
+        let holds = holdTheKeepAliveForTheBackgroundRun()
+        let now = environment.runtime.clock.now()
+        backgroundShortcutUntil = Instant(nanos: now.nanos &+ Self.shortcutProbeLimit.nanos)
+        let answer = await shortcutCast(inBackground: true)
+        if answer.isFailure {
+            if holds { endTheShortcutProbe(noting: "released") }
+            theBackgroundRunIsOver()
+        }
+        noteTheShortcutRun("cast_background", answer)
+        return answer
+    }
+
+    private func noteTheShortcutRun(_ action: String, _ answer: ShortcutCastAnswer) {
+        if answer == .started, let session = active {
+            environment.runtime.note(
+                "shortcut.run", ["action": action, "outcome": answer.rawValue, "n": "\(session.number)"])
+        } else {
+            environment.runtime.note("shortcut.run", ["action": action, "outcome": answer.rawValue])
+        }
+    }
+
+    /// - Parameter background: 走的是不把 App 带到前台的那个操作（`castInBackgroundForShortcut`）：不对蓝牙那
+    ///   一头说「App 在前台」。
+    private func shortcutCast(inBackground background: Bool) async -> ShortcutCastAnswer {
+        // App 被挂起过的话，「等接收端回来」「等它出现」那两只闹钟早该响了却还没响（程序的钟不走）：先照墙上的
+        // 钟把早该收场的收掉，再看有没有投屏在办。回到前台时本来有这一步（`theAppCameToTheFront`）；不打开 App
+        // 的那个操作后面没有「回到前台」，不先收的话答的是「正在连接」、什么都不做，下一回还卡在这里。
+        endTheCastIfTheReceiverHasBeenAwayPastTheLimit()
+        timeOutTheWaitIfOverdue()
+        if let session = state.session {
+            if case .streaming = session.phase { return .casting }
+            return .connecting
+        }
+        // 不把 App 带到前台的那个操作：App 多半在后台，控制器听没听过「退到后台了」都记着（系统在后台把 App
+        // 叫起来的那一种，那一声从头到尾不来）。
+        if background {
+            // 控制器此刻当自己在前台的（上一回这个操作照前台的规矩办过事，或者从没听过「退到后台了」）：App 其实
+            // 一直在后台、进程多半被挂起过，列表和手机连着哪张网都是那时候的——照「退到后台、又回来」从头来：
+            // 没有投屏在办的，找车机先停掉，下面回前台那一步重新找一遍。
+            if !inBackground {
+                inBackground = true
+                stopDiscoveryIfIdleInBackground()
+            }
+            actsInFrontWhileInBackground = true
+        } else {
+            // 把 App 带到前台的那个操作：上一回是不打开 App 的那一个的话，同样从头来；App 这就到前台了。
+            theAppWasInBackgroundAllAlong()
+        }
+        if inBackground {
+            theAppCameToTheFront()
+            // 「到前台了」那一下放开了「先不自动连」，车机就在列表里的话自动连当场把它投上了：有投屏了就不再照
+            // 「点它」办一遍——再点是把刚开始的那一次停掉重来，车机一秒里收两次邀请。
+            if state.session != nil { return .started }
+        }
+        // 已经在经蓝牙找车机、向它要热点（上一次运行起的头，或者用户刚点的）：不另起一遍。
+        if aBluetoothAskIsUnderWay { return .searching }
+        // 这个操作是系统把 App 带到前台来办的，蓝牙那一头自己听系统那一声「到前台了」比这里晚（真机记录里差
+        // 0.5 秒）：那时去叫它，它当 App 还在后台、不接。下面经蓝牙去要之前先对它说一声（多说不碍事）。
+        // 不把 App 带到前台的那个操作不说这一声：它那一回要的时候另说「许在后台起」（`theAskMayRunInBackground`）。
+        if !background { environment.hotspotFlow?.appIsInFront?() }
+        rereadAccessoryIdentity()
+        if let identity = state.accessoryIdentity, !identity.isUsable {
+            return identity == .missing ? .noCertificate : .locked
+        }
+        guard let last = memory.lastUsed(), SinkID(last.sinkID) == state.selectedReceiverProtocol else {
+            return .noCar
+        }
+        let key = ReceiverInterfaceSize.key(sinkID: last.sinkID, identity: last.identity)
+        guard !deletingCars.contains(key) else { return .noCar }
+        if awaiting != nil, let awaited = state.awaitedReceiver, last.matches(awaited.peer) {
+            return .waiting
+        }
+        // 它就在列表里，可这条路要先填 Wi‑Fi 才投得了（不归「经蓝牙要热点」那一套管的协议：用户点它时界面先弹
+        // 表单，自动连照同一句不连）：不投。App 已经被带到前台，表单由用户自己点出来。
+        if let row = state.receivers.row(matching: last),
+            environment.hotspotFlow == nil || row.peer.sinkID == SinkID("browser.receiver"),
+            environment.autoConnectBlocker?(row.peer, state) != nil
+        {
+            return .notStarted
+        }
+        let before = intent
+        refreshCarList()
+        if state.cars.contains(where: { $0.id == key && !$0.isBeingDeleted }) {
+            await cast(toCar: key, joinsBlind: false)
+        } else if let row = state.receivers.row(matching: last) {
+            await cast(to: row)
+        } else {
+            await castJoiningTheHotspot(of: last, endpoint: state.lastReceiverEndpoint, joinsBlind: false)
+        }
+        if state.session != nil { return .started }
+        // 没有投屏、而「经蓝牙向车机要」起了头——用户点起头的那一种（`askCar(named:)` 记的 `usersAsk`），或者
+        // 名下存着热点、先取一遍的那一种（`fetchingFirst`）：正在找。
+        if intent != before, usersAsk?.intent == intent || fetchingFirst?.number == intent {
+            return .searching
+        }
+        if intent != before { return .started }
+        if aBluetoothAskIsUnderWay { return .searching }
+        await castWhenListed(
+            DiscoveredPeer(
+                id: state.lastReceiverEndpoint ?? "", name: last.name, sinkID: SinkID(last.sinkID),
+                identity: last.identity))
+        if state.session != nil { return .started }
+        return awaiting != nil ? .waiting : .notStarted
+    }
+
+    /// 此刻有一回「经蓝牙向车机要热点」在办：连接器报着「在办」，而且这一回是控制器经手的（用户点起头的、
+    /// 存着热点先取一遍的、控制器自己替哪一台去要的）。界面自己叫连接器的那一种控制器不知道是替谁，不算。
+    private var aBluetoothAskIsUnderWay: Bool {
+        guard case .working = bluetoothNow else { return false }
+        return usersAsk != nil || fetchingFirst != nil || bluetoothAskIsFor != nil
+    }
+
+    /// 「后台保活试验」保多久、隔多久问一次。「在后台开始投屏」借的也是这一段：到点时经蓝牙向车机要的那一回
+    /// 还在办的，等它收了场再收（`shortcutProbeAnswered`）。
+    static let shortcutProbeLimit: TimeSpan = .seconds(120)
+    static let shortcutProbeTick: TimeSpan = .seconds(10)
+
+    /// 「快捷指令」里的「后台保活试验」：不投屏，只把保活照「一次投屏
+    /// 要开始了、App 在后台」那样点起来，保 `shortcutProbeLimit`，每 `shortcutProbeTick` 问一次还保不保着、记
+    /// 一笔，到点收掉。拿来在真机上验：系统在后台把 App 叫起来运行操作之后，静音播不播得上、过了系统给操作
+    /// 的那段时间 App 还在不在跑——记录里隔 10 秒一笔没有断，就是没被挂起。
+    ///
+    /// - 组合根没接保活 `.unavailable`；有一次投屏、正等一台车机出现、上一次的收尾还没做完、上一遍试验还没完
+    ///   `.busy`。
+    /// - 试验当中开始了一次投屏（哪怕下一次问之前它已经收场、把保活一起收了）：试验到此为止，保活归那一次
+    ///   投屏，不替它收、也不接着问。
+    ///
+    /// 当场回来，不等那两分钟。记录 `shortcut.probe`：`state=started limitS=`、`state=ready`（保活那一头办完了
+    /// 「要开始了」）、`state=tick t=<秒> alive=0|1`、`state=done`、`state=yielded`；没办的
+    /// `state=not_taken reason=unwired|busy`。「在后台开始投屏」借这一套保活时另有两笔：这一回没有可办的当场收
+    /// 掉 `state=released`，投屏没成之后又点起来 `state=held_again`（见 `castInBackgroundForShortcut()`）。
+    public func probeKeepAliveForShortcut() -> ShortcutProbeAnswer {
+        let notTaken = {
+            [runtime = environment.runtime] (answer: ShortcutProbeAnswer) -> ShortcutProbeAnswer in
+            runtime.note("shortcut.probe", ["state": "not_taken", "reason": answer.rawValue])
+            return answer
+        }
+        guard let keepAliveLane else { return notTaken(.unavailable) }
+        guard state.session == nil, active == nil, teardown == nil, awaiting == nil, shortcutProbe == nil
+        else {
+            return notTaken(.busy)
+        }
+        environment.runtime.note(
+            "shortcut.probe",
+            ["state": "started", "limitS": "\(Self.shortcutProbeLimit.nanos / 1_000_000_000)"])
+        holdTheKeepAlive(on: keepAliveLane, since: environment.runtime.clock.now())
+        return .started
+    }
+
+    /// 「在后台开始投屏」这一回先把保活点起来、从这一刻数满 `shortcutProbeLimit`（`shortcut.probe state=started`）。
+    /// 上一段还挂着的由这一段接过去——上一回点的还在数；这期间一次投屏收场时已经把保活一起收了、而那一段要到
+    /// 下一格才让开；「后台保活试验」正跑着。不因为「上一段还在」就不点：那一段可能已经名存实亡，这一回接着要
+    /// 经蓝牙找车机时进程就没有保活。此刻没有投屏（叫的那一处看过），保活那一头多说一声「要开始了」不碍事
+    /// （上一次的收尾还没做完也一样：它那一声「投完了」早排在前面）。组合根没接保活的不保，记
+    /// `state=not_taken reason=unwired`。
+    private func holdTheKeepAliveForTheBackgroundRun() -> Bool {
+        guard let keepAliveLane else {
+            environment.runtime.note(
+                "shortcut.probe", ["state": "not_taken", "reason": ShortcutProbeAnswer.unavailable.rawValue])
+            return false
+        }
+        shortcutProbe?.timer?.cancel()
+        environment.runtime.note(
+            "shortcut.probe",
+            ["state": "started", "limitS": "\(Self.shortcutProbeLimit.nanos / 1_000_000_000)"])
+        holdTheKeepAlive(on: keepAliveLane, since: environment.runtime.clock.now())
+        return true
+    }
+
+    /// 把保活点起来、从 `started` 起数满 `shortcutProbeLimit`（每 `shortcutProbeTick` 问一次、记一笔）。
+    private func holdTheKeepAlive(on keepAliveLane: KeepAliveLane, since started: Instant) {
+        shortcutProbeRounds += 1
+        let round = shortcutProbeRounds
+        shortcutProbe = (round, started, nextSessionNumber, nil)
+        let ready = keepAliveLane.castWillStart()
+        // 另起的任务（照 Tools/ci/tasks-baseline.txt 开头那三条看过；下面两处闹钟、保活回话里换回控制器线程的
+        // 那两个也一样）：① 不属于哪一次投屏，没有人取消它，所以不看取消；② 句柄不留——保活那一头办完「要开始
+        // 了」它就结束（那条流一定会结束，`KeepAliveLane.castWillStart`）；③ 回来先对 `round`：试验收了、让开了、
+        // 又起了新的一遍，这一个什么都不做。
+        Task { [weak self] in
+            for await _ in ready {}
+            await self?.shortcutProbeIsReady(round)
+        }
+    }
+
+    /// 「在后台开始投屏」起的那一回里，一次投屏没成收了场、保活跟着收了，而控制器接着还有事要办——排上了自动
+    /// 再试（`retryRound`）、试投到点转去经蓝牙向车机要（`probeTimedOut`）；叫的那一处自己看有没有下文。这一回
+    /// 没到点的话把保活再点起来：在后台，保活一收进程几秒里就被挂起，后面的事起不来。数到这一回的时限为止
+    /// （`backgroundShortcutUntil`，和先点起来的那一段是同一个点）；之后投上了，保活归那一次，这一段照旧在
+    /// 下一格让开。记一笔 `shortcut.probe state=held_again`。
+    private func holdTheKeepAliveAgainForTheBackgroundShortcut() {
+        guard backgroundShortcutIsUnderWay, let until = backgroundShortcutUntil, let keepAliveLane
+        else { return }
+        shortcutProbe?.timer?.cancel()
+        environment.runtime.note("shortcut.probe", ["state": "held_again"])
+        holdTheKeepAlive(
+            on: keepAliveLane, since: Instant(nanos: until.nanos &- Self.shortcutProbeLimit.nanos))
+    }
+
+    /// 「在后台开始投屏」那一回到头了，保活不再保（先点起来的那一段数满收了；过了点之后一次投屏没成；又运行
+    /// 了一回而那一回没有可办的）、此刻没有投屏：进程随后被挂起。排着的自动再试到此为止
+    /// （`cast.retry state=gave_up why=background_run_over`）——闹钟留着的话，要到进程下一次被叫醒才响，抢在
+    /// 下一回操作前面去连一台多半早就不在的车。平常在后台没成的本来就不再试（`whyNotRetried`）。App 不是照这个
+    /// 操作的规矩在后台办事的（`actsInFrontWhileInBackground`）不动。
+    private func theBackgroundRunIsOver() {
+        backgroundShortcutUntil = nil
+        guard actsInFrontWhileInBackground, active == nil, let round = retryRound,
+            round.timer != nil || round.tick != nil
+        else { return }
+        endTheRetryRound(why: "background_run_over")
+    }
+
+    private func shortcutProbeIsReady(_ round: Int) {
+        guard shortcutProbe?.round == round else { return }
+        environment.runtime.note("shortcut.probe", ["state": "ready"])
+        scheduleTheNextShortcutProbeTick(round)
+    }
+
+    /// 先点起来的那一段保活不保了（「在后台开始投屏」这一回没有可办的）：收掉，记一笔 `state=<那个词>`。
+    private func endTheShortcutProbe(noting word: String) {
+        guard let probe = shortcutProbe, let keepAliveLane else { return }
+        probe.timer?.cancel()
+        shortcutProbe = nil
+        keepAliveLane.castDidEnd()
+        environment.runtime.note("shortcut.probe", ["state": word])
+    }
+
+    private func scheduleTheNextShortcutProbeTick(_ round: Int) {
+        shortcutProbe?.timer = environment.runtime.clock.schedule(after: Self.shortcutProbeTick) {
+            [weak self] in
+            Task { await self?.shortcutProbeTicked(round) }
+        }
+    }
+
+    private func shortcutProbeTicked(_ round: Int) {
+        guard let probe = shortcutProbe, probe.round == round, let keepAliveLane else { return }
+        // 试验当中开始过一次投屏（正投着，或者已经收场了）：保活归那一次，试验到此为止。
+        guard active == nil, nextSessionNumber == probe.casts else {
+            shortcutProbe = nil
+            environment.runtime.note("shortcut.probe", ["state": "yielded"])
+            return
+        }
+        let elapsed = TimeSpan(nanos: environment.runtime.clock.now().nanos &- probe.started.nanos)
+        keepAliveLane.appDidEnterBackgroundWhileCasting { [weak self] alive in
+            Task { await self?.shortcutProbeAnswered(round, alive: alive, elapsed: elapsed) }
+        }
+    }
+
+    private func shortcutProbeAnswered(_ round: Int, alive: Bool, elapsed: TimeSpan) {
+        guard let probe = shortcutProbe, probe.round == round, let keepAliveLane else { return }
+        environment.runtime.note(
+            "shortcut.probe",
+            ["state": "tick", "t": "\(elapsed.nanos / 1_000_000_000)", "alive": alive ? "1" : "0"])
+        guard active == nil, nextSessionNumber == probe.casts else {
+            shortcutProbe = nil
+            environment.runtime.note("shortcut.probe", ["state": "yielded"])
+            return
+        }
+        // 到点了，可经蓝牙向车机要的那一回还在办（车机冷启动得慢：后台里听得久，听到之后连上、要到热点还要
+        // 一阵）：不收，下一格再看——收了进程就被挂起，要到一半的热点没人接。那一回自己有时限，总会收场。
+        guard elapsed < Self.shortcutProbeLimit || aBluetoothAskIsUnderWay else {
+            shortcutProbe = nil
+            keepAliveLane.castDidEnd()
+            environment.runtime.note("shortcut.probe", ["state": "done"])
+            theBackgroundRunIsOver()
+            return
+        }
+        scheduleTheNextShortcutProbeTick(round)
     }
 
     /// 用户要再经蓝牙向车机要一遍热点，不知道是哪一台（清单里没记过的那一项的「重试」）：不点名，蓝牙里此刻
@@ -2360,7 +2753,14 @@ public actor CastController {
 
     /// 带着这台用过的车机名下存着的热点去连（规矩见 `castToLastReceiverJoiningItsHotspot()`，两个入口都走这里）。
     /// `car` 为 nil 是没有这一台；`endpoint` 是它上次出画面时的端点，没记着为 nil。
-    private func castJoiningTheHotspot(of car: RememberedReceiver?, endpoint: String?) async {
+    ///
+    /// `joinsBlind`：名下存着热点、蓝牙里此刻没听到车机、手机又不在它的网上时，带着存着的那一份去连是摸黑去连
+    /// ——热点平常关着、要经蓝牙请了才开的车机，手机只是白白离开当前的网半分钟，最后「未找到车机」（真机记录里
+    /// 有）。不许的（「快捷指令」起的那一次）照名下没存着的办：经蓝牙去找，蓝牙那一头自己先听一段，听不到以
+    /// 「未通过蓝牙发现车机」收场，手机不离开当前的网。手机已经在它的网上的不算摸黑，照旧带着存着的去连。
+    private func castJoiningTheHotspot(
+        of car: RememberedReceiver?, endpoint: String?, joinsBlind: Bool = true
+    ) async {
         let notTaken = { [runtime = environment.runtime] (reason: String) in
             runtime.note("cast.join", ["state": "not_taken", "reason": reason])
         }
@@ -2381,7 +2781,7 @@ public actor CastController {
         }
         let peer = DiscoveredPeer(
             id: endpoint ?? "", name: last.name, sinkID: sink, identity: last.identity)
-        let saved = environment.hotspotFlow?.savedHotspot(peer)
+        var saved = environment.hotspotFlow?.savedHotspot(peer)
         // 名下没存着热点，可手机此刻就在它上次出画面的那个网段上（多半正连着它的热点，它只是没在网络上报到）：
         // 够得着它用不着热点——照记着的端点直接连，和点清单里它那一行是同一条路（`carryOut`：不带凭据试着请
         // 手机来连一次，3 秒里手机没来再经蓝牙向车机要）。原先这里只会经蓝牙要，蓝牙里听不到就没有路，而手机
@@ -2397,6 +2797,15 @@ public actor CastController {
         // 存着也先问蓝牙：此刻听得到车机、App 在前台、组合根接了「等它收了场才回来」的那个口子。
         let heard = !inBackground && environment.hotspotFlow?.carIsHeard?() == true
         let asksFirst = heard ? askCarAndWait(named: lastKey, mayStandIn: true) : nil
+        if !joinsBlind, saved != nil, asksFirst == nil {
+            localAddressesAre(environment.localAddresses?.currentAddresses() ?? state.localAddresses)
+            let onItsNetwork =
+                endpoint.map {
+                    !$0.isEmpty && Self.phoneIsOnNetwork(ofEndpoint: $0, among: state.localAddresses)
+                }
+                ?? false
+            if !onItsNetwork { saved = nil }
+        }
         if let saved, asksFirst == nil {
             environment.runtime.note("cast.join", ["state": "saved"])
             // 听得到却不先问的（在后台、没接等收场的那个口子）：听到了这件事照样记到这一次上。
@@ -3289,9 +3698,11 @@ public actor CastController {
     /// - Parameter automatic: 这一次是上次用的接收端出现时自动连的，不是用户点的。
     /// - Parameter joining: 蓝牙一键开投的那一次：手机要先连上这个 Wi‑Fi（见 `castToCarHeardOverBluetooth`）。
     /// - Parameter probing: 这一次是「不带凭据、只请手机来连」的试投（`hotspotPlan`）。
+    /// - Parameter carKey: 带着热点去连的那一次（起头在暂定的那一台上，它没有身份）是替清单里哪一台用过的车机
+    ///   起的（`RememberedCar.key`）；不知道、别的起法为 nil。内容源照那一台名下记着的起，见 `run` 的 `knownAs`。
     private func start(
         _ peer: DiscoveredPeer, automatic: Bool = false, joining: CarWiFiCredentials? = nil,
-        probing: Bool = false, becauseHeard: Bool = false
+        probing: Bool = false, becauseHeard: Bool = false, standingFor carKey: String? = nil
     ) {
         guard !isDeleting(peer) else { return }
         guard let sink = environment.sinks.first(where: { $0.id == peer.sinkID }),
@@ -3376,18 +3787,30 @@ public actor CastController {
                 nextSessionNumber,
                 Set(state.receivers.rows.filter { $0.peer.sinkID == peer.sinkID }.map(\.peer.id))
             )
+        // 暂定的那一台没有身份，照它查什么都查不到；这一次是替哪一台用过的车机起的，控制器知道。
+        let knownAs: DiscoveredPeer? =
+            peer.identity == nil
+            ? carKey.flatMap { key in carsTable.first { $0.key == key } }.map {
+                DiscoveredPeer(
+                    id: $0.endpoint ?? "", name: $0.name, sinkID: SinkID($0.sinkID), identity: $0.identity)
+            }
+            : nil
         // 这一遍的声音经不经投屏走，照这一刻的「投屏时传输声音」：投着的时候再拨，下一次开投才读到。
         run(
             option, to: peer, via: sink, number: nextSessionNumber,
             startedBy: automatic ? (becauseHeard ? "heard" : "auto") : "user",
             carriesAudio: state.settings.sendsAudio,
             inheritsDisplacedAudio: inheritsDisplacedAudio,
-            keepAliveReady: keepAliveLane?.castWillStart(), joining: joining, probing: probing)
+            keepAliveReady: keepAliveLane?.castWillStart(), joining: joining, probing: probing,
+            knownAs: knownAs)
         // 等手机连上车机热点的那一段：每秒报一次已经等了几秒（界面上那个数要在跳，见 `SessionSnapshot.joinWait`）。
         if joining != nil { joinWaitTicks(nextSessionNumber) }
         // 少见：这一次是 App 已经在后台时才开始的（点了投屏马上切走，而上一次还在收尾）。进后台的那一下
-        // 没有在投的、没问过，这里补问。
-        if inBackground { askKeepAliveInBackground(castNumber: nextSessionNumber) }
+        // 没有在投的、没问过，这里补问。「在后台开始投屏」起的这一次也是在后台开始的（控制器只是照前台的规矩
+        // 办事）：同样问一声。
+        if inBackground || actsInFrontWhileInBackground || backgroundShortcutIsUnderWay {
+            askKeepAliveInBackground(castNumber: nextSessionNumber)
+        }
     }
 
     /// 把这个源投给这台接收端。
@@ -3401,18 +3824,25 @@ public actor CastController {
     ///   没接保活、或者是换布局重来的那一次（保活一直开着），为 nil。
     /// - Parameter receiverSaidNight: 这一遍投屏里接收端已经报过的昼夜（换布局重来的那一次从上一个内容源
     ///   带过来：重来不是新的一遍，接收端报过的还算数）。
+    /// - Parameter knownAs: 这一次起头在暂定的那一台上（带着热点去连，还没在网络上认出车机）、而控制器知道
+    ///   是替哪一台用过的车机起的时，那一台。内容源照**它**名下记着的起：屏幕 DPI、有没有麦克风、上次谈成的
+    ///   画面格式和像素。照暂定的那一台查什么都查不到——先起的那一个只能照猜的格式起，车机连上之后对不上、
+    ///   拆了重起，手机的车载界面正连到一半被打断（真机上一回慢了十来秒，一回以「未提供车载界面」收场，再点
+    ///   一次才成）。别的起法为 nil：照 `peer` 自己查。
     private func run(
         _ option: SourceOption, to peer: DiscoveredPeer, via sink: any ProjectionSink,
         number: Int, startedBy: String, carriesAudio: Bool, inheritsDisplacedAudio: Bool = false,
         keepAliveReady: AsyncStream<Never>? = nil, receiverSaidNight: Bool? = nil,
         joining: CarWiFiCredentials? = nil, probing: Bool = false, probeSettled: Bool = false,
-        allowsWiFiSwitch: Bool = false
+        allowsWiFiSwitch: Bool = false, knownAs: DiscoveredPeer? = nil
     ) {
         let sourceID = option.id
+        // 按接收端记着的那几样照哪一台查。
+        let remembering = knownAs ?? peer
         // 「屏幕 DPI」：每台接收端各存各的，没配过（nil）是「自动」——不再有设置里全局的那一条。
         // 每个内容源启动之前按当时要的像素现算报给手机多少毫米（`SizedSource`）；平常的次序、先起、
         // 先起没接上新起的那一个都经过它。投着的时候改了，下一次开始才生效。
-        let choice = interfaceSizes.choice(for: peer)
+        let choice = interfaceSizes.choice(for: remembering)
         let cornerMasks = publishedExperiments.isOn(Experiments.cornerMasks)
         let switchesWiFi =
             allowsWiFiSwitch
@@ -3421,7 +3851,7 @@ public actor CastController {
         // 这一趟里先起没接上、重新起的那一个带的也是开始时读到的这个值。
         let request = SourceRequest(
             receiverKey: ReceiverInterfaceSize.key(for: peer),
-            receiverHasMicrophone: microphones.hasMicrophone(peer), wifiForThisCast: joining,
+            receiverHasMicrophone: microphones.hasMicrophone(remembering), wifiForThisCast: joining,
             joinsWiFiFirst: joining != nil,
             receiverEndpoint: peer.origin == .bluetooth ? nil : peer.id, probesWithoutCredentials: probing,
             carriesAudio: carriesAudio, allowsWiFiSwitch: switchesWiFi,
@@ -3455,13 +3885,13 @@ public actor CastController {
             environment.startsSourceEarly && made.capabilities.firstPictureComesLater && startedBy != "format"
         // 记着的帧率先按现在的帧率上限收紧：上限调低之后的头一次，先起的那一个就按新上限来，接得上。
         let remembered =
-            mayStartEarly ? memory.lastFormat(of: peer).map(settings.limitingFrameRate(of:)) : nil
+            mayStartEarly ? memory.lastFormat(of: remembering).map(settings.limitingFrameRate(of:)) : nil
         // 没有记着的格式，而此刻没有网络：编排器要等网络来了才去连接收端，内容源照平常的次序就一直起不来。
         // 可车载界面的源正是靠起来之后让手机自己去连 Wi‑Fi、把网络带起来的——所以按这种接收端多半会谈成的
         // 格式先起；网络来了、接收端连上之后对得上就接上，对不上重起一次。有网络时不这样（平常的次序不白起）。
         // 这台接收端上次出画面时的像素：画面多大由上层指定的接收端（车机浏览器跟着看的那块屏出流）这一次从它
         // 起步——同一块屏第二次投、为换尺寸重新开始的那一趟，都不用再换一次。
-        let lastPixels = interfaceSizes.pixels(of: peer)
+        let lastPixels = interfaceSizes.pixels(of: remembering)
         let guessed =
             mayStartEarly && remembered == nil && environment.runtime.connectivity?.current() == .down
             ? CastPipeline.likelyFormat(
@@ -3805,6 +4235,8 @@ public actor CastController {
         holdOffAutoConnect(
             for: ReceiverInterfaceSize.key(for: session.progress.peer), why: .phoneDidNotConnect)
         idleBeginsIfDisarmed()
+        // 「在后台开始投屏」起的那一回：接着还要在后台向车机要热点，收这一次时收掉的保活再点起来。
+        if ask != nil || askAndWait != nil { holdTheKeepAliveAgainForTheBackgroundShortcut() }
         if let askAndWait {
             askTheCarAutomatically(
                 askAndWait, about: retryRound?.peer ?? session.progress.peer, after: number)
@@ -4762,6 +5194,10 @@ public actor CastController {
                 after: failure, of: session.progress.peer, number: session.number,
                 startedByUser: session.startedByUser, carID: session.carID,
                 joining: joiningToRepeat(after: session))
+            if retryRound != nil {
+                holdTheKeepAliveAgainForTheBackgroundShortcut()
+                if !backgroundShortcutIsUnderWay { theBackgroundRunIsOver() }
+            }
             // 没有自动再试接着的：替清单里那一台起的这一次到此为止，蓝牙里听到它先不自己去
             // （`afterAnAttemptForACarCameToNothing`；那一轮收场时另记）。哪里都没露面的那一种不算——它之后
             // 被听到，正该自己去（`keepWantingTheCarTheUserAskedFor`）。

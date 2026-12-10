@@ -243,6 +243,7 @@ extension CarWiFiForCast {
     /// - askCarAndWait: 同 `askCar`，等那一回收了场才返回（`HotspotFlow.askCarAndWait`）。
     /// - carIsHeard: 此刻蓝牙里听不听得到车机（`HotspotFlow.carIsHeard`）。
     /// - appIsInFront: 对蓝牙那一头说「App 在前台了」（`HotspotFlow.appIsInFront`）。
+    /// - asksInBackground: 对蓝牙那一头说「紧接着的那一回许在后台起」（`HotspotFlow.asksInBackground`）。
     public static func hotspotFlow(
         vault: CarWiFiVault?, override: CarWiFiCredentials?,
         castsOverWiFi: @escaping @Sendable (CastSnapshot) -> Bool,
@@ -250,7 +251,8 @@ extension CarWiFiForCast {
         askCar: (@Sendable () async -> Void)?, stopAsking: (@Sendable () async -> Void)? = nil,
         askCarAndWait: (@Sendable () async -> BluetoothCarAskOutcome)? = nil,
         carIsHeard: (@Sendable () -> Bool)? = nil,
-        appIsInFront: (@Sendable () -> Void)? = nil
+        appIsInFront: (@Sendable () -> Void)? = nil,
+        asksInBackground: (@Sendable () -> Void)? = nil
     ) -> HotspotFlow? {
         guard let vault, override == nil else { return nil }
         return HotspotFlow(
@@ -270,7 +272,7 @@ extension CarWiFiForCast {
                 return saved.flatMap { $0.countsAsOnRecord ? $0 : nil }
             },
             stopAsking: stopAsking, askCarAndWait: askCarAndWait, carIsHeard: carIsHeard, aim: aim,
-            appIsInFront: appIsInFront)
+            appIsInFront: appIsInFront, asksInBackground: asksInBackground)
     }
 }
 
@@ -291,6 +293,7 @@ public final class HotspotAsker: @unchecked Sendable {
     private var locates: (@Sendable (String) -> Void)?
     private var aims: (@Sendable (BluetoothCarAim?) -> Void)?
     private var fronts: (@Sendable () -> Void)?
+    private var permits: (@Sendable () -> Void)?
 
     public init() {}
 
@@ -305,16 +308,19 @@ public final class HotspotAsker: @unchecked Sendable {
     ///   - located: 「经蓝牙要到热点的那一次，在那个网络上找到了这台车机」往哪送
     ///     （`BluetoothCarConnector.carLocated(as:)`）。
     ///   - inFront: 「App 在前台了」往哪送（`BluetoothCarConnector.cameToForeground`）。
+    ///   - inBackground: 「紧接着的那一回许在后台起」往哪送
+    ///     （`BluetoothCarConnector.permitTheNextAskInBackground`）。
     public func bind(
         _ ask: @escaping @Sendable () async -> Void, castBegan: (@Sendable () -> Void)? = nil,
         stop: (@Sendable () async -> Void)? = nil, castEnded: (@Sendable () -> Void)? = nil,
         askAndWait: (@Sendable () async -> BluetoothCarAskOutcome)? = nil,
         aim: (@Sendable (BluetoothCarAim?) -> Void)? = nil,
         heard: (@Sendable () -> Bool)? = nil, located: (@Sendable (String) -> Void)? = nil,
-        inFront: (@Sendable () -> Void)? = nil
+        inFront: (@Sendable () -> Void)? = nil, inBackground: (@Sendable () -> Void)? = nil
     ) {
         lock.withLock {
             fronts = inFront
+            permits = inBackground
             bound = ask
             yields = castBegan
             stops = stop
@@ -339,6 +345,11 @@ public final class HotspotAsker: @unchecked Sendable {
     /// App 在前台了（`HotspotFlow.appIsInFront`）。连接器没接上：没有可说的。
     public func appIsInFront() {
         lock.withLock { fronts }?()
+    }
+
+    /// 紧接着的那一回许在后台起（`HotspotFlow.asksInBackground`）。连接器没接上：没有可说的。
+    public func asksInBackground() {
+        lock.withLock { permits }?()
     }
 
     /// 此刻蓝牙里听不听得到车机。连接器没接上：听不到。

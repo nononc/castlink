@@ -95,14 +95,20 @@ final class BluetoothCarConnectTests: XCTestCase {
         var notThese: [[BluetoothCarMarks]] { lock.withLock { excluded } }
         var mayStandIn: [Bool] { lock.withLock { standIns } }
         func opened(
-            only marks: BluetoothCarMarks?, notThese others: [BluetoothCarMarks] = [], mayStandIn: Bool = true
+            only marks: BluetoothCarMarks?, notThese others: [BluetoothCarMarks] = [],
+            mayStandIn: Bool = true,
+            inBackground: Bool = false
         ) {
             lock.withLock {
                 named.append(marks)
                 excluded.append(others)
                 standIns.append(mayStandIn)
+                background.append(inBackground)
             }
         }
+        /// 同一下交来的「这一回是在后台听的」（`BluetoothProbeScript.listensInBackground`）。
+        private var background: [Bool] = []
+        var listensInBackground: [Bool] { lock.withLock { background } }
     }
 
     /// 连接器叫「把刚开始的那一次投屏停掉」叫了几次。
@@ -190,7 +196,9 @@ final class BluetoothCarConnectTests: XCTestCase {
             },
             openLink: { [links] script, events in
                 guard bluetooth else { return nil }
-                links.opened(only: script.only, notThese: script.notThese, mayStandIn: script.mayStandIn)
+                links.opened(
+                    only: script.only, notThese: script.notThese, mayStandIn: script.mayStandIn,
+                    inBackground: script.listensInBackground)
                 let link = CarLink(car)
                 link.reports(to: events)
                 links.add(link)
@@ -1414,13 +1422,15 @@ final class BluetoothCarConnectTests: XCTestCase {
             "public var hotspotsOnRecord: [String: CarWiFiSummary]? {\n"
                 + "        guard carWiFi != nil, carWiFiRead, !hasWiFiOverride else { return nil }\n"
                 + "        return carWiFiSummaries\n    }",
+            // 首页上车机那几组照这一份摆（详情页认蓝牙那一头正办着的那一组，拿的也是它）。
+            "bluetooth: bluetoothAvailability, savedWiFi: hotspotsOnRecord,\n"
+                + "            addsCars: addsCars, order: carTableOrder)",
         ] {
             XCTAssertTrue(model.contains(wired), "CastViewModel.swift 里没有 \(wired)")
         }
         let home = try text("Sources/AppUI/Views/HomeView.swift")
         for wired in [
-            "bluetooth: model.bluetoothAvailability, savedWiFi: model.hotspotsOnRecord,\n"
-                + "            addsCars: model.addsCars, order: model.carTableOrder)",
+            "let cars = model.carsAtHome(home)",
             "BluetoothCarSection(model: model, card: card)",
             "Text(cars.searchingLine ?? copy.cardSearching)",
         ] {
@@ -1440,9 +1450,11 @@ final class BluetoothCarConnectTests: XCTestCase {
                 "        List {\n            if let bluetooth { BluetoothPermissionSection(row: bluetooth) }\n"
             ))
         // 详情里「车载界面」那一组说的是哪一台：没成的是暂定的那一台时是它背后的那一台（那一页要有地方改热点）。
+        // 从车机那一页进来、顶上跟着投屏说的时候，问的还是这台车机自己（`owner`）。
         XCTAssertTrue(
             detail.contains(
-                "inCarInterfaceSection(model.presentation.settingsCar(about: receiver, in: model.snapshot))"))
+                "let settingsCar = model.presentation.settingsCar(about: owner, in: model.snapshot)"))
+        XCTAssertTrue(detail.contains("inCarInterfaceSection(settingsCar)"))
         let settings = try text("Sources/AppUI/Views/SettingsView.swift")
         XCTAssertTrue(settings.contains(wiring))
         XCTAssertTrue(
@@ -2352,6 +2364,85 @@ final class BluetoothCarConnectTests: XCTestCase {
         await connector.cancel()
     }
 
+    /// 「快捷指令」里不打开 App 的那个操作要在后台经蓝牙向车机要热点：先说一声「紧接着的那一回许在后台起」
+    /// （`permitTheNextAskInBackground()`），那一回照常起，交给通道的脚本里带着「这一回是在后台听的」（系统在后台
+    /// 只给带着服务号的那种听法），记录里那一笔多一个 `background=1`。只管一回：再来叫的照旧不起。
+    func testOneAskMayBePermittedToStartInTheBackground() async throws {
+        let connector = connector(VirtualEasyConnBluetoothCar())
+        connector.leftForeground()
+        connector.permitTheNextAskInBackground()
+        await connector.connectEvenIfNotHeard()
+        let working = await now(connector)
+        XCTAssertEqual(working, .working(.searching), "许了的那一回：照常起")
+        XCTAssertEqual(links.all.count, 1)
+        XCTAssertEqual(links.listensInBackground, [true], "通道知道这一回是在后台听的")
+        XCTAssertEqual(story, ["state=started heard=0 background=1"])
+        await connector.cancel()
+
+        await connector.connectEvenIfNotHeard()
+        XCTAssertEqual(links.all.count, 1, "只管一回：没再说的不起")
+        XCTAssertEqual(story.last, "state=not_started why=background")
+
+        // 连接器这时以为 App 在前台的，许了的那一回也照后台的听法：这一声只有不打开 App 的那个操作会说，它运行
+        // 时 App 多半真的在后台——系统那一声「退到后台了」可能还没到连接器这里。那一声照样只管紧接着的一回。
+        connector.cameToForeground()
+        connector.permitTheNextAskInBackground()
+        await connector.connectEvenIfNotHeard()
+        XCTAssertEqual(links.listensInBackground, [true, true])
+        XCTAssertEqual(story.last, "state=started heard=0 background=1")
+        await connector.cancel()
+        connector.leftForeground()
+        await connector.connectEvenIfNotHeard()
+        XCTAssertEqual(links.all.count, 2, "那一声只管紧接着的一回")
+    }
+
+    /// 许了在后台起的那一回正办着，「退到后台了」那一声才到（系统在后台把 App 叫起来运行操作、人刚离开 App
+    /// 自动化就触发了，那一声都可能晚到）：不收它——它本来就是许在后台办的。没许的照旧当场收。
+    func testAPermittedAskIsNotCalledOffWhenTheAppLeavesTheForeground() async throws {
+        let connector = connector(VirtualEasyConnBluetoothCar())
+        connector.permitTheNextAskInBackground()
+        await connector.connectEvenIfNotHeard()
+        let link = try XCTUnwrap(links.all.last)
+        link.send(.connecting)
+        link.send(.connected)
+        connector.leftForeground()
+        let still = await now(connector)
+        XCTAssertEqual(still, .working(.reaching), "许了的那一回接着办")
+        XCTAssertEqual(link.closes, 0, "没有断开车机")
+        XCTAssertFalse(story.contains("state=cancelled why=background"))
+        XCTAssertEqual(background.requests, 0, "也没有去要那一小段后台时间：这一回的进程由叫的那一方保着")
+        await connector.cancel()
+        XCTAssertEqual(story.last, "state=cancelled why=user", "用户点停止照旧收得掉")
+
+        // 没许的那一回：照旧当场收。
+        connector.cameToForeground()
+        await connector.connectEvenIfNotHeard()
+        connector.leftForeground()
+        let gone = await now(connector)
+        XCTAssertEqual(gone, .none)
+        XCTAssertEqual(story.last, "state=cancelled why=background")
+    }
+
+    /// 许了在后台起的那一回办到一半，人打开了 App（真的到了前台），随后又离开：从到前台那一下起它就是平常的
+    /// 一回——离开时照旧当场收（控制器那一头这时照平常的「退到后台」办，交来的热点它不接；回到前台由它接着要）。
+    func testAPermittedAskIsAnOrdinaryOneOnceTheAppHasComeToTheFront() async throws {
+        let connector = connector(VirtualEasyConnBluetoothCar())
+        connector.leftForeground()
+        connector.permitTheNextAskInBackground()
+        await connector.connectEvenIfNotHeard()
+        let link = try XCTUnwrap(links.all.last)
+        link.send(.connecting)
+        link.send(.connected)
+        connector.cameToForeground()
+        let still = await now(connector)
+        XCTAssertEqual(still, .working(.reaching), "到前台不打断它")
+
+        connector.leftForeground()
+        let gone = await now(connector)
+        XCTAssertEqual(gone, .none)
+        XCTAssertEqual(story.last, "state=cancelled why=background")
+    }
+
     /// 连上车机不到 2 秒 App 就退到后台：那一行照样当场收起来，**蓝牙连接照样保满 2 秒**——向系统要一小段后台
     /// 时间（进程被挂起之后到点断开的那只闹钟不走，连接会一直占着车机）；连接断开的那一下
     /// 把后台时间还回去。
@@ -2727,11 +2818,18 @@ final class BluetoothCarConnectTests: XCTestCase {
             // 「此刻蓝牙里听不听得到车机」：带着存着的热点去连之前控制器要问，问的是连接器。
             "heard: { bluetoothCar.hearsACar }, located: { bluetoothCar.carLocated(as: $0) },",
             // 「App 在前台了」：控制器从后台回来、接着要被收掉的那一回之前先说，经后接上的那个口子到连接器。
-            "appIsInFront: { askCar.appIsInFront() })", "inFront: { bluetoothCar.cameToForeground() })",
+            "appIsInFront: { askCar.appIsInFront() }, asksInBackground: { askCar.asksInBackground() })",
+            "inFront: { bluetoothCar.cameToForeground() },",
+            // 「在后台开始投屏」起的那一回：许在后台起的那一声经同一个口子到连接器。
+            "inBackground: { bluetoothCar.permitTheNextAskInBackground() })",
             // 「紧接着要的那一回只连这一台」：控制器说，经后接上的那个口子到连接器；连接器填进脚本，通道照它
             // 只认那一台。
             "aim: { askCar.aim($0) },", "aim: { bluetoothCar.aim($0) },",
-            "notes: notes, seconds: seconds, channels: script.channels, only: script.only,",
+            // 在后台起的那一回多听一阵、点着服务号听。
+            "seconds: script.listensInBackground ? backgroundSeconds : seconds,",
+            // 后台起的那一回听 90 秒：车机冷启动到它的投屏应用起来、蓝牙里听得到，可能要一分钟上下。
+            "private static let bluetoothBackgroundListenSeconds = 90\n",
+            "channels: script.channels, only: script.only,",
             "notThese: script.notThese, mayStandIn: script.mayStandIn,",
             // 「经蓝牙要到热点的那一次，在那个网络上找到了这台车机」：控制器说，连接器记一笔核对；连接器拿得到
             // 存上一次记号的地方，通道拿得到取摘要的办法。
@@ -2739,7 +2837,7 @@ final class BluetoothCarConnectTests: XCTestCase {
             "notes: notes, clock: SystemClock(), marksStore: UserDefaultsKeyValueStore())",
             // 通道拿到的取摘要的办法就是组合根给的那一句（盐怎么来、摘要怎么算在 `BluetoothMarkDigest` 里）。
             "let marks = LiveEnvironment.bluetoothMarks()",
-            "memory: memory, marks: marks, events: events)",
+            "memory: memory, marks: marks, listensInBackground: script.listensInBackground,",
             "round: bluetoothRound, part: part, marks: LiveEnvironment.bluetoothMarks(),",
             // 「这一次投屏收场了」走同一个口子：要到热点之后留着的那条蓝牙连接，后台里投屏一收场就放。
             "environment.castEnded = { askCar.castEnded() }",

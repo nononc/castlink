@@ -46,7 +46,12 @@ extension CastPresentation {
     ///
     /// 这一页手里没有哪一行、而正有一次投屏时（车机连上之后撤了宣告，清单里没有它那一行了），说的就是投着的
     /// 那一台：照它给（`carBeingCast(in:)`）。
-    public func carManagement(about receiver: ReceiverRow?, in snapshot: CastSnapshot) -> CarManagementRow? {
+    ///
+    /// `bluetoothIsAskingForIt`：蓝牙那一头正替这一台办着（经蓝牙向车机要热点，还没有哪一次投屏；那一页顶上说的
+    /// 就是那一段，`castDetail` 的 `asking`）。和正替它连着、投着时一样：「删除此车机」灰着、带那一句，先停下再删。
+    public func carManagement(
+        about receiver: ReceiverRow?, in snapshot: CastSnapshot, bluetoothIsAskingForIt: Bool = false
+    ) -> CarManagementRow? {
         let receiver = carBehind(receiver, in: snapshot) ?? receiver ?? carBeingCast(in: snapshot)
         guard let peer = receiver?.peer,
             ReceiverStyle.of(peer.sinkID).group != .web,
@@ -67,7 +72,7 @@ extension CastPresentation {
             }
         }
         let activeForThisCar =
-            castingForThisCar
+            castingForThisCar || bluetoothIsAskingForIt
             || snapshot.session.map {
                 CarDataRegistry.peer($0.peer, belongsTo: key, lastReceiver: snapshot.lastReceiver)
             } ?? false

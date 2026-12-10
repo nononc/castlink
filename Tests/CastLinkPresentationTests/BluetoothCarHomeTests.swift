@@ -416,7 +416,7 @@ final class BluetoothCarHomeTests: XCTestCase {
     }
 
     /// 没连成之后总有地方看、改这台车机的热点，三种起法都走得到那一行「车机热点」：
-    /// - 清单里的车机经蓝牙没要到：那一组的名字那一行点进这台车机的详情（办着的时候不给进）；
+    /// - 清单里的车机经蓝牙没要到：那一组的名字那一行点进这台车机的详情（办着的时候也点得进）；
     /// - 上次用的那一台经蓝牙没要到：点进车机那一页；
     /// - 带着热点去连没连成（没成的是蓝牙那一组暂定的那一台，它名下什么都不记）：点进去是那一次的详情，那一页
     ///   「车载界面」那一组说的是它背后的那一台——上次用的那一台；「未找到车机」的那一次也一样。
@@ -438,7 +438,7 @@ final class BluetoothCarHomeTests: XCTestCase {
         let failed = try XCTUnwrap(listed.failedPeer)
         let own = try XCTUnwrap(listed.receivers.rows.first { $0.peer.id == failed.id }, "前提：它在清单里")
         XCTAssertEqual(cars(.failed(.timedOut), listed).card?.detailRowID, own.peer.id, "点进这台车机的详情")
-        XCTAssertNil(cars(.working(.asking), listed).card?.detailRowID, "办着的时候不给进")
+        XCTAssertEqual(cars(.working(.asking), listed).card?.detailRowID, own.peer.id, "办着的时候也点得进")
         XCTAssertEqual(chinese.settingsCar(about: own, in: listed), own, "那一页说的就是点进来的那一台")
         let ownKey = CastPresentation.wifiKey(for: own.peer)
         let ownRow = try hotspotRow(of: own, in: listed, saved: [ownKey: onRecord])
@@ -930,7 +930,7 @@ final class BluetoothCarHomeTests: XCTestCase {
         XCTAssertEqual(working.card?.subtitle, copy.bluetoothAsking)
         XCTAssertEqual(working.card?.action, .stop)
         XCTAssertNil(working.card?.fillsHotspotFor, "办着的时候不给填")
-        XCTAssertNil(working.card?.detailCarKey, "办着的时候不给进")
+        XCTAssertEqual(working.card?.detailCarKey, Self.lastCarKey, "办着的时候也进得了它的详情")
         XCTAssertFalse(working.searching)
 
         // 手机在家、车不在跟前，点了那一组的「开始投屏」、名下没存着热点：蓝牙里还没听到车机的那一段，
@@ -939,6 +939,7 @@ final class BluetoothCarHomeTests: XCTestCase {
         XCTAssertEqual(looking.card?.title, "试驾车 中控")
         XCTAssertEqual(looking.card?.subtitle, "正在通过蓝牙查找车机")
         XCTAssertEqual(looking.card?.action, .stop)
+        XCTAssertEqual(looking.card?.detailCarKey, Self.lastCarKey, "找车机可以找很久：这期间也进得了它的详情")
 
         let failed = cars(.failed(.timedOut), snapshot)
         let card = try XCTUnwrap(failed.card)

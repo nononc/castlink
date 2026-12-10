@@ -1113,23 +1113,32 @@ extension IAP2ActivationHandle {
             }
             // 起投发首帧那一刻本机不在 Wi‑Fi 上（离线起投）：
             // - 允许换网（浏览器模式手动开投）：进 30 秒换网等待并持续重发 0x4301；
+            // - 蓝牙一键开投（`joinsWiFiFirst`）：离线起投是常态（手机还没连上车机热点）。这一下不踢，也不就此
+            //   不踢：等它连上，从连上那一刻起再等 `reassociateAfter`，控制连接还没进来才走兜底自动重关联
+            //   （真机上见过连上之后三遍 0x4301 都没有回应、踢了一次才连入的）；
             // - 其余模式：不踢自动重关联，沿用 15 秒连入时限。
             if currentWiFiAddress != nil, initialWiFiAddress == nil {
                 if timings.allowsWiFiSwitch {
                     await runWiFiSwitch(trigger: "no_wifi", droppedAfterMs: nil, alreadyElapsedNanos: 0)
                     return
                 }
-                reassociateAttempted = true
+                guard timings.joinsWiFiFirst, timings.reassociateAfter != nil else {
+                    reassociateAttempted = true
+                    updateActivity { $0.isReconnectingWiFi = false }
+                    if timings.reassociateAfter != nil {
+                        notes?.note(
+                            "carplay.iap2.reassociate",
+                            ["step": "skipped", "reason": "not_on_wifi_initially"])
+                    }
+                    if let realWiFi = wifi {
+                        armRejoinTimeout(secured: !realWiFi.password.isEmpty)
+                    }
+                    return
+                }
                 updateActivity { $0.isReconnectingWiFi = false }
-                if timings.reassociateAfter != nil {
-                    notes?.note(
-                        "carplay.iap2.reassociate",
-                        ["step": "skipped", "reason": "not_on_wifi_initially"])
-                }
-                if let realWiFi = wifi {
-                    armRejoinTimeout(secured: !realWiFi.password.isEmpty)
-                }
-                return
+                notes?.note(
+                    "carplay.iap2.reassociate", ["step": "deferred", "reason": "not_on_wifi_initially"])
+                guard await waitUntilOnWiFi() else { return }
             }
 
             let mismatchWindowNanos =
@@ -1190,6 +1199,18 @@ extension IAP2ActivationHandle {
                             await confirmWiFiNameMismatch(droppedAfterMs: elapsedNanos / 1_000_000)
                             return
                         }
+                        // 蓝牙一键开投：手机正从别的网换到车机热点上，是常态。和离线起投一样——这一下不踢，等它
+                        // 落到一张网上（新的那张；掉了一下又落回原来那张的也算），从那一刻起重新等满
+                        // `reassociateAfter`。
+                        if reassociateDelayNanos != nil, timings.joinsWiFiFirst {
+                            updateActivity { $0.isReconnectingWiFi = false }
+                            notes?.note(
+                                "carplay.iap2.reassociate",
+                                ["step": "deferred", "reason": "network_changing"])
+                            guard await waitUntilOnWiFi() else { return }
+                            elapsedNanos = 0
+                            continue
+                        }
                         if reassociateDelayNanos != nil {
                             reassociateAttempted = true
                             notes?.note(
@@ -1203,6 +1224,24 @@ extension IAP2ActivationHandle {
             }
             if reassociateDelayNanos != nil {
                 await runAutoReassociate()
+            }
+        }
+
+        /// 等到本机落到一张 Wi‑Fi 上（`currentWiFiAddress` 有了地址），把那个地址记成之后看「网变没变」的起点
+        /// （`initialWiFiAddress`）。不挑是哪一张：换到了新的那张、掉了一下又落回原来那张，都从落上的那一刻起
+        /// 重新等。控制连接进来了、收场了、任务被取消了就不等了，返回 false。不设时限：这一段等多久由外面定
+        /// （带着热点去连的那一次有自己的连网时限，到点会来收场）。
+        private func waitUntilOnWiFi() async -> Bool {
+            let step = TimeSpan(nanos: max(timings.reassociatePollInterval.nanos, 10_000_000))
+            while true {
+                if stopped || controlAccepted || session.isControlConnected || Task.isCancelled {
+                    return false
+                }
+                if let address = currentWiFiAddress?() {
+                    initialWiFiAddress = address
+                    return true
+                }
+                await clock.sleep(for: step)
             }
         }
 

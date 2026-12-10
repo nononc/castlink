@@ -5,6 +5,10 @@ import CastLinkPresentation
 import Foundation
 import SwiftUI
 
+#if os(iOS) && canImport(AppIntents)
+import AppIntents
+#endif
+
 /// 设置：只放现在就有地方生效的项。
 @MainActor
 struct SettingsView: View {
@@ -37,6 +41,7 @@ struct SettingsView: View {
             videoSection
             previewSection
             audioSection
+            shortcutsSection
             trailingSections(diagnosticsFirst: diagnosticsFirst, certificateFirst: certificateFirst)
         }
         .scrollDismissesKeyboard(.interactively)
@@ -146,6 +151,23 @@ struct SettingsView: View {
             Text(row.header)
         } footer: {
             Text(row.footer)
+        }
+    }
+
+    /// 「快捷指令」：一行，点进去是前台投屏、后台投屏两种方式各自建自动化的步骤（`ShortcutsPage`）。操作本身在
+    /// 系统的「快捷指令」里，一直可用，这里没有开关。
+    private var shortcutsSection: some View {
+        let copy = model.copy
+        return Section {
+            NavigationLink(value: SettingsRoute.shortcuts) {
+                Label {
+                    Text(copy.shortcutsTitle)
+                } icon: {
+                    SymbolTile(symbol: "square.stack.3d.up.fill", tint: .indigo)
+                }
+            }
+        } footer: {
+            Text(copy.shortcutsFooter)
         }
     }
 
@@ -331,6 +353,59 @@ struct ExperimentsPage: View {
             }
         }
         .navigationTitle(copy.experimentsSection)
+        .inlineNavigationTitle()
+    }
+}
+
+/// 「快捷指令」那一页（设置页那一行点进去，`CastPresentation.shortcutGuide`）：最上面一句说明；前台投屏、
+/// 后台投屏各一组——组头是名字和一句它是什么，下面是编了号的几步；最后是一句补充和系统给的「在快捷指令中
+/// 打开」按钮——点了到「快捷指令」里 CastLink 那一栏。自动化要用户在「快捷指令」里自己建，App 代建不了。
+@MainActor
+struct ShortcutsPage: View {
+    @ObservedObject var model: CastViewModel
+
+    var body: some View {
+        let guide = model.presentation.shortcutGuide()
+        return Form {
+            Section {
+                Text(guide.intro)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            ForEach(guide.ways) { way in
+                Section {
+                    ForEach(Array(way.steps.enumerated()), id: \.offset) { index, step in
+                        HStack(alignment: .firstTextBaseline, spacing: 10) {
+                            Text("\(index + 1).")
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                                .accessibilityHidden(true)
+                            Text(step)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .accessibilityElement(children: .combine)
+                    }
+                } header: {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(way.title)
+                            .font(.headline)
+                            .foregroundStyle(.primary)
+                        Text(way.summary)
+                    }
+                    .textCase(nil)
+                }
+            }
+            Section {
+                #if os(iOS) && canImport(AppIntents)
+                ShortcutsLink()
+                    .frame(maxWidth: .infinity)
+                    .listRowBackground(Color.clear)
+                #endif
+            } header: {
+                Text(guide.footer)
+                    .textCase(nil)
+            }
+        }
+        .navigationTitle(guide.title)
         .inlineNavigationTitle()
     }
 }

@@ -141,6 +141,18 @@ public struct ProtocolChoice: Sendable, Equatable {
 public struct CarInDetails: Sendable, Equatable {
     public let row: ReceiverRow
     public let isListed: Bool
+    /// 正在走的这一次投屏是替它起的（清单里它那一项挂着这一次：正请系统去连它的热点、连上了在找它、在投），
+    /// 或者上一次没成、App 不等人点自己接着办的那一轮是替它办的（那一项写着 `.retrying`）。这时那一页顶上说的
+    /// 是这一次投屏 / 这一轮：界面照没带着哪一行的详情画（`castDetail` 的 `receiver` 为 nil）——它们多半还在
+    /// 暂定的那一台上，照它这一行对不上号，那一页会一直写着「未在投屏」。它名下的设置、「删除此车机」那几组
+    /// 照旧照它这一行问。
+    public let hostsTheCast: Bool
+
+    public init(row: ReceiverRow, isListed: Bool, hostsTheCast: Bool = false) {
+        self.row = row
+        self.isListed = isListed
+        self.hostsTheCast = hostsTheCast
+    }
 }
 
 /// 「详情」：这一次投屏现在的状态、能做的事（停止 / 重试）、画面和声音的读数，
@@ -162,6 +174,9 @@ public struct CastDetail: Sendable, Equatable {
     /// `action` 那个按钮此刻点不点得了。一次只办一台：正投着别的车机、蓝牙正替别的车机要热点时，这一台的
     /// 「开始投屏」摆着、灰着（和首页那一行一样），不藏。
     public var canAct = true
+    /// 这一页说的是蓝牙那一头正办着的那一段（经蓝牙向车机要热点，还没有哪一次投屏；`castDetail` 的 `asking`）：
+    /// 「停止投屏」停的是蓝牙那一头，和首页那一组的那个按钮同一个去处（`CastViewModel.stopBluetoothCar()`）。
+    public var stopsBluetoothAsk = false
     /// 正在投给车机浏览器：说明里写着「打开以下任一地址」，地址就得列在这一页上（和首页一样）。
     public let showsBrowserAddresses: Bool
     /// 画面和声音的读数（投着时现读）：分辨率、帧率、编码、码率、声音。
@@ -415,15 +430,26 @@ extension CastPresentation {
     /// `receiverIsListed`：点的那一台此刻在不在清单里（`carDetails(forKey:in:)`）。不在的那一台没有可投的：只说没在投、
     /// 不给按钮——开始投屏在首页那一组，怎么连到它由那一组的按钮去办；它名下的设置照样在这一页的「车载界面」那一组里改。
     /// `bluetoothIsAsking`：蓝牙那一头正替一台车机要热点（`isAskingCarOverBluetooth`，还没有哪一次投屏）。一次只办
-    /// 一台：这时这一页的「开始投屏」灰着（`CastDetail.canAct`）、不给「重试」，和正在投别的车机时一样——正办着
-    /// 的那一组进不了详情，开着的这一页说的一定是别的车机（或者上一次没成的那一次）。
+    /// 一台：这时别的车机那一页的「开始投屏」灰着（`CastDetail.canAct`）、不给「重试」，和正在投别的车机时一样。
+    /// `asking`：这一页说的就是蓝牙那一头正替它办着的那一台时，首页它那一组（`bluetoothAsk(inDetailsOf:…)`）；
+    /// 顶上照那一组说——名字、那一句、「停止投屏」（停的是蓝牙那一头，`CastDetail.stopsBluetoothAsk`）。说的是
+    /// 别的车机为 nil。
     public func castDetail(
         _ snapshot: CastSnapshot, history: CastHistoryEntry?, viewers: Int? = nil,
         receiver: ReceiverRow? = nil, receiverIsListed: Bool = true,
         savedWiFi: [String: CarWiFiSummary]? = nil,
         waitedForInCar: Bool = false,
-        canImportCertificate: Bool = false, now: Date = Date(), bluetoothIsAsking: Bool = false
+        canImportCertificate: Bool = false, now: Date = Date(), bluetoothIsAsking: Bool = false,
+        asking: BluetoothCarCard? = nil
     ) -> CastDetail {
+        // 蓝牙那一头正替这一页说的这一台办着：顶上和首页那一组同一句、同一个按钮。App 不等人点、自己换到蓝牙
+        // 去要的那一段（`autoRetry`）照下面它自己的说法——那里还要说刚才为什么没成。
+        if let asking, asking.action == .stop, snapshot.session == nil, snapshot.autoRetry == nil {
+            return CastDetail(
+                title: asking.title, status: asking.subtitle, state: .busy, action: .stop, explanation: nil,
+                offersWiFiSettings: false, stopsBluetoothAsk: true, showsBrowserAddresses: false, numbers: [],
+                history: history.flatMap { $0.title == asking.title ? $0.detail : nil })
+        }
         if let receiver, !receiverIsListed, !Self.isAbout(receiver.peer, snapshot) {
             let name = displayName(of: receiver.peer)
             return CastDetail(
@@ -582,20 +608,29 @@ extension CastPresentation {
     /// 在清单里就是清单里的那一行；不在而键对得上上次用的那一台，拼一个只带协议、身份、名字的——它名下的车机热点、
     /// 屏幕 DPI 都按这把键存取，读写不靠它在清单里。都对不上为 nil：那一台已经不是上次用的了。
     public func carDetails(forKey key: String, in snapshot: CastSnapshot) -> CarInDetails? {
+        let hosts = snapshot.cars.contains { car in
+            guard car.settingsKey == key else { return false }
+            switch car.activity {
+            case .joiningHotspot, .locating, .session: return snapshot.session != nil
+            case .retrying: return snapshot.autoRetry != nil
+            case .none, .bluetooth, .awaited, .ended: return false
+            }
+        }
         if let listed = snapshot.receivers.rows.first(where: { Self.wifiKey(for: $0.peer) == key }) {
-            return CarInDetails(row: listed, isListed: true)
+            return CarInDetails(row: listed, isListed: true, hostsTheCast: hosts)
         }
         // 清单里记着的任何一台（不只上次用的那一台）：键就是「协议|身份」，照它拼一台只带协议、身份、名字的。
         if let car = snapshot.cars.first(where: { $0.remembered && $0.settingsKey == key }),
             let row = receiverRow(for: car)
         {
-            return CarInDetails(row: row, isListed: false)
+            return CarInDetails(row: row, isListed: false, hostsTheCast: hosts)
         }
         guard let last = snapshot.lastReceiver else { return nil }
         let peer = DiscoveredPeer(
             id: last.identity, name: last.name, sinkID: SinkID(last.sinkID), identity: last.identity)
         guard Self.wifiKey(for: peer) == key else { return nil }
-        return CarInDetails(row: ReceiverRow(peer: peer, isLastUsed: true), isListed: false)
+        return CarInDetails(
+            row: ReceiverRow(peer: peer, isLastUsed: true), isListed: false, hostsTheCast: hosts)
     }
 
     /// 详情那一页「车载界面」那一组（车机热点、屏幕 DPI）说的是哪一台。从清单里的一行、从车机那一页点进来的

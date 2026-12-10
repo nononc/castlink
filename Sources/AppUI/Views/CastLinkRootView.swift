@@ -73,6 +73,7 @@ public struct CastLinkRootView: View {
                         switch route {
                         case .experiments: ExperimentsPage(model: model)
                         case .experimentChoice(let id): ExperimentChoicePage(model: model, id: id)
+                        case .shortcuts: ShortcutsPage(model: model)
                         }
                     }
             }

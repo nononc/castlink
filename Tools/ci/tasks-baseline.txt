@@ -16,9 +16,11 @@ App/CastLinkApp/CastLinkApp.swift: Task { @MainActor in
 App/CastLinkApp/CastLinkApp.swift: autoCast = Task { [weak self] in
 App/CastLinkApp/CastLinkApp.swift: bluetoothCarWatch = Task { @MainActor [weak self] in
 App/CastLinkApp/CastLinkApp.swift: bluetoothReports = Task { for await event in reports { await controller.bluetoothListening(event) } }
+App/CastLinkApp/CastLinkApp.swift: let task = Task { await build() }
 App/CastLinkApp/CastLinkApp.swift: let turning = Task {
 App/CastLinkApp/LiveKeepAlive.swift: Task { @MainActor in backgroundTask.renewIfCastingInBackground() }
 Sources/Adapters/SystemRuntime/DeviceConditionWatcher.swift: Task { @MainActor in self?.read() }
+Sources/AppCore/CastController.swift: Task { [weak self] in
 Sources/AppCore/CastController.swift: Task { [weak self] in
 Sources/AppCore/CastController.swift: Task { [weak self] in
 Sources/AppCore/CastController.swift: Task { [weak self] in
@@ -39,6 +41,8 @@ Sources/AppCore/CastController.swift: Task { await self?.probeTimedOut(castNumbe
 Sources/AppCore/CastController.swift: Task { await self?.probeWhereTheCarShouldBe(castNumber: number, since: since) }
 Sources/AppCore/CastController.swift: Task { await self?.receiverReturnLimitDue(number, round: round) }
 Sources/AppCore/CastController.swift: Task { await self?.scanProgressed(mine, progress) }
+Sources/AppCore/CastController.swift: Task { await self?.shortcutProbeAnswered(round, alive: alive, elapsed: elapsed) }
+Sources/AppCore/CastController.swift: Task { await self?.shortcutProbeTicked(round) }
 Sources/AppCore/CastController.swift: Task { await self?.stopLocating(castNumber: number, with: nil) }
 Sources/AppCore/CastController.swift: Task { await self?.theRetryAlarmRang(ticket, tick: tick) }
 Sources/AppCore/CastController.swift: Task { await source.inject(.keyframeRequest) }

@@ -21,7 +21,7 @@ import CastLinkAppDemo
 /// 模拟器上不用真车就能把发现 → 投屏 → 发送情况走一遍。
 @main
 struct CastLinkApp: App {
-    @StateObject private var startup = Startup()
+    @StateObject private var startup = Startup.shared
 
     var body: some Scene {
         WindowGroup {
@@ -45,6 +45,9 @@ struct CastLinkApp: App {
 /// 启动只做一次：建控制器、取它此刻的快照、建 ViewModel。
 @MainActor
 final class Startup: ObservableObject {
+    /// 进程里只有这一份：窗口和「快捷指令」里的操作（`CastLinkIntents.swift`）用的是同一个控制器，谁先到谁建。
+    static let shared = Startup()
+
     /// 现场诊断记录写在 App 自己的 Application Support/Diagnostics/app.jsonl：快照的变化，加插件与编排器
     /// 「记一笔」的那些（`notes` 交给运行环境）。整条投屏都在 App 进程里，只有这一份记录。
     private static func liveDiagnostics(_ copy: CastCopy) -> (
@@ -130,7 +133,34 @@ final class Startup: ObservableObject {
     private var flushDiagnostics: @Sendable () -> Void = {}
     #endif
 
+    /// 正在建（或者已经建完）的那一次。窗口出来和操作运行可能前后脚到，各自都来叫 `run()`：只建一次，后到的
+    /// 等先到的那一次建完。
+    private var building: Task<Void, Never>?
+
     func run() async {
+        if let building {
+            await building.value
+            return
+        }
+        // 另起的任务（照 Tools/ci/tasks-baseline.txt 开头那三条看过）：① 建控制器这件事和进程同寿，没有人取消它；
+        // ② 句柄留着（`building`），来叫 `run()` 的每一位都等它办完；③ 再进来的看到 `building` 已经有了，不另建。
+        let task = Task { await build() }
+        building = task
+        await task.value
+    }
+
+    /// 「快捷指令」里的操作运行时叫：控制器还没建的先建（没有窗口时系统也可能把 App 叫起来运行操作），再把
+    /// 要问的那一句问回来。
+    func answerShortcut(_ ask: (CastViewModel) async -> ShortcutReply) async -> ShortcutReply {
+        await run()
+        guard let model else {
+            let copy = CastCopy.preferred(Bundle.main.preferredLocalizations)
+            return ShortcutReply(line: copy.shortcutAnswer(.notStarted), failed: true)
+        }
+        return await ask(model)
+    }
+
+    private func build() async {
         guard model == nil else { return }
         let copy = CastCopy.preferred(Bundle.main.preferredLocalizations)
         #if DEBUG
@@ -250,7 +280,7 @@ final class Startup: ObservableObject {
             aim: { askCar.aim($0) },
             askCar: { await askCar.ask() }, stopAsking: { await askCar.stop() },
             askCarAndWait: { await askCar.askAndWait() }, carIsHeard: { askCar.hearsACar() },
-            appIsInFront: { askCar.appIsInFront() })
+            appIsInFront: { askCar.appIsInFront() }, asksInBackground: { askCar.asksInBackground() })
         // 「照平常那样开投了，蓝牙让开」由控制器在开投的那一下当场说，和「经蓝牙向车机要」走同一个口子、同一个
         // 先后——不靠下面看快照的那一处补（快照晚到一步会把刚起的蓝牙连接停掉）。
         environment.castBegan = { askCar.castBegan() }
@@ -272,7 +302,8 @@ final class Startup: ObservableObject {
                 askAndWait: { await bluetoothCar.connectEvenIfNotHeardAndWait() },
                 aim: { bluetoothCar.aim($0) },
                 heard: { bluetoothCar.hearsACar }, located: { bluetoothCar.carLocated(as: $0) },
-                inFront: { bluetoothCar.cameToForeground() })
+                inFront: { bluetoothCar.cameToForeground() },
+                inBackground: { bluetoothCar.permitTheNextAskInBackground() })
         }
         model = CastViewModel(
             controller: controller, initial: await controller.snapshot, copy: copy,
@@ -309,6 +340,10 @@ final class Startup: ObservableObject {
     /// 这一段会听满，那一行这期间说的是「查找」（`BluetoothCarConnection.Step.searching`）。
     /// 取的是只听的那一头一段的长度。
     private static let bluetoothConnectListenSeconds = BluetoothSurveyPlanner.seconds
+    /// 许了在后台起的那一回（「在后台开始投屏」）听多久。系统在后台只给点着服务号的那种听法，报得慢；自动化
+    /// 又常在上车那一刻就触发，车机冷启动到它的投屏应用起来、蓝牙里听得到，可能要一分钟上下——听 90 秒。早听到
+    /// 的不受影响（听到就连）。这一回的保活到点时它还在办的话，保活等它收场（`CastController.shortcutProbeLimit`）。
+    private static let bluetoothBackgroundListenSeconds = 90
 
     /// 首页「蓝牙听到车机」那一组背后的那一个：听到 → 用户点 → 连车机蓝牙、请它准备热点 →
     /// 拿到名称密码 → 叫控制器照「蓝牙听到的车机」开投（手机去连车机的 Wi‑Fi、在上面找到车机）。**只有用户点了
@@ -322,14 +357,19 @@ final class Startup: ObservableObject {
         let memory = bluetoothLinkMemory
         let unnamed = copy.bluetoothCarUnnamed
         let seconds = Self.bluetoothConnectListenSeconds
+        let backgroundSeconds = Self.bluetoothBackgroundListenSeconds
         let marks = LiveEnvironment.bluetoothMarks()
         let connector = BluetoothCarConnector(
             makeScript: { LiveEnvironment.bluetoothConnectScript(answered: $0) },
             openLink: { script, events in
+                // 在后台起的那一回（「在后台开始投屏」）：系统在后台听得慢，多听一阵。
                 let link = BluetoothCarLinkCentral(
-                    notes: notes, seconds: seconds, channels: script.channels, only: script.only,
+                    notes: notes,
+                    seconds: script.listensInBackground ? backgroundSeconds : seconds,
+                    channels: script.channels, only: script.only,
                     notThese: script.notThese, mayStandIn: script.mayStandIn,
-                    memory: memory, marks: marks, events: events)
+                    memory: memory, marks: marks, listensInBackground: script.listensInBackground,
+                    events: events)
                 return BluetoothCarConnector.Link(link: link) { link.start() }
             },
             cast: { name, network in

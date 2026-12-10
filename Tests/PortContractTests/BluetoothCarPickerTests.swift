@@ -116,4 +116,42 @@ final class BluetoothCarPickerTests: XCTestCase {
         next.saw(key: "flaky", looksLikeCar: true, advertisesService: true, connectable: true)
         XCTAssertNil(next.pick(at: at(10)))
     }
+
+    /// 对上了点名那一台记号的（记着的车机：以前连上过、要到过热点）不是「不对的设备」：没连上过几回，这个进程里
+    /// 之后几轮照旧去连——不然车机临时没接上两回，要等 App 被划掉重开才又连得上。这一轮里点过的照旧不再点；
+    /// 连上发现没有那个服务的照旧不连。
+    func testTheCarWeKnowIsStillTriedAfterItFailedToConnect() {
+        let memory = BluetoothCarPicker.Memory()
+        memory.connectFailed("car")
+        memory.connectFailed("car")
+        XCTAssertTrue(memory.skips("car"))
+
+        var round = picker(memory)
+        round.saw(key: "car", looksLikeCar: true, advertisesService: true, connectable: true, known: true)
+        XCTAssertEqual(round.pick(at: at(10)), "car")
+        XCTAssertNil(round.pick(at: at(20)), "这一轮里点过的不再点")
+
+        // 认得是见过一次就算：后来的包没带着记号的，照旧算它。
+        var later = picker(memory)
+        later.saw(key: "car", looksLikeCar: true, advertisesService: false, connectable: true, known: true)
+        later.saw(key: "car", looksLikeCar: true, advertisesService: false, connectable: true)
+        XCTAssertTrue(later.hasNameOnlyWaiting(at: at(10)))
+        XCTAssertEqual(later.pick(at: at(BluetoothCarPicker.nameOnlyGrace.nanos / 1_000_000)), "car")
+
+        memory.lacksService("other")
+        var next = picker(memory)
+        next.saw(key: "other", looksLikeCar: true, advertisesService: true, connectable: true, known: true)
+        XCTAssertNil(next.pick(at: at(10)), "没有那个服务的，认得也不连")
+    }
+
+    /// 连上过一回的，之前没连上的那几回不算了：算的是接连没连上。
+    func testConnectingClearsTheFailuresCountedAgainstADevice() {
+        let memory = BluetoothCarPicker.Memory()
+        memory.connectFailed("car")
+        memory.connected("car")
+        memory.connectFailed("car")
+        XCTAssertFalse(memory.skips("car"))
+        memory.connectFailed("car")
+        XCTAssertTrue(memory.skips("car"))
+    }
 }

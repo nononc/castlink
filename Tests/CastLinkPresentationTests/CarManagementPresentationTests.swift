@@ -142,7 +142,7 @@ final class CarManagementPresentationTests: XCTestCase {
             contentsOf: root.appendingPathComponent("Sources/AppUI/Views/CastDetailView.swift"),
             encoding: .utf8)
         for wired in [
-            "model.presentation.carManagement(about: receiver, in: model.snapshot)",
+            "about: owner, in: model.snapshot, bluetoothIsAskingForIt: detail.stopsBluetoothAsk)",
             "model.setCarAutoConnect($0, for: management.receiverKey)",
             "Button(management.deleteTitle, role: .destructive)",
             ".disabled(!management.canDelete || deletingCarKey != nil)",

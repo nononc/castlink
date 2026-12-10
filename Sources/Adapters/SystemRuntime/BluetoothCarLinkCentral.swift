@@ -67,6 +67,12 @@ public final class BluetoothCarLinkCentral: NSObject, BluetoothCarLink, @uncheck
     private let log: BluetoothSurveyLog
     private let seconds: Int
     private let services: [CBUUID]
+    /// 这一回是许了在后台起的（`BluetoothProbeScript.listensInBackground`）：系统在后台只把带着点了名的服务号
+    /// 的广播报上来（不点服务号的那种听法在后台一包都收不到），所以照 `advertised` 听。只凭名字像车机、广播里
+    /// 不带那几个服务号的在后台听不到。
+    private let listensInBackground: Bool
+    /// 车机广播里带的那几个服务号（`BluetoothSurveyLog.defaultCarAdvertisedServices` 加上额外给的）。
+    private let advertised: [CBUUID]
     private let channels: (@Sendable ([BluetoothServiceListing.Characteristic]) -> BluetoothLinkChannels?)?
     private let events: @Sendable (BluetoothCarLinkEvent) -> Void
     private let queue = DispatchQueue(label: "castlink.ble.link")
@@ -124,6 +130,7 @@ public final class BluetoothCarLinkCentral: NSObject, BluetoothCarLink, @uncheck
     ///   共用一份，不然每一轮都先去连同一台不对的。
     /// - marks: 广播里的厂商数据怎么取摘要（加了盐的那一种，组合根给；这里只把数据递进去）。给了的话，像车机的那几笔
     ///   记录里带上它，连上哪一台就把那一台的两样记号报出去（`BluetoothCarLinkEvent.identified`）。
+    /// - listensInBackground: 这一回是许了在后台起的：照车机广播里带的服务号听（见上面那个属性）。
     /// - events: 走到哪一步了。在这个通道自己的队列上叫。每连一台报一次 `connecting`。
     public init(
         notes: any DiagnosticNotes, seconds: Int, carServices: [String] = [],
@@ -131,10 +138,11 @@ public final class BluetoothCarLinkCentral: NSObject, BluetoothCarLink, @uncheck
         channels: (@Sendable ([BluetoothServiceListing.Characteristic]) -> BluetoothLinkChannels?)? = nil,
         only: BluetoothCarMarks? = nil, notThese: [BluetoothCarMarks] = [], mayStandIn: Bool = true,
         memory: BluetoothCarPicker.Memory = BluetoothCarPicker.Memory(),
-        marks: (@Sendable (Data) -> String)? = nil,
+        marks: (@Sendable (Data) -> String)? = nil, listensInBackground: Bool = false,
         events: @escaping @Sendable (BluetoothCarLinkEvent) -> Void
     ) {
         self.marks = marks
+        self.listensInBackground = listensInBackground
         named = only.flatMap {
             $0.namesACar ? BluetoothNamedCar(only: $0, notThese: notThese, mayStandIn: mayStandIn) : nil
         }
@@ -143,6 +151,7 @@ public final class BluetoothCarLinkCentral: NSObject, BluetoothCarLink, @uncheck
         log = BluetoothSurveyLog(
             notes: notes, carServices: BluetoothSurveyLog.defaultCarAdvertisedServices + extra, hints: hints)
         services = (BluetoothSurveyLog.defaultCarServices + extra).map { CBUUID(string: $0) }
+        advertised = (BluetoothSurveyLog.defaultCarAdvertisedServices + extra).map { CBUUID(string: $0) }
         self.seconds = max(1, seconds)
         self.channels = channels
         self.memory = memory
@@ -219,9 +228,11 @@ public final class BluetoothCarLinkCentral: NSObject, BluetoothCarLink, @uncheck
     private func resumeListening(_ central: CBCentralManager) {
         enter(.listening)
         listenBegan = .now()
-        // 名字、服务标识、能不能连可能在后来的包里：重复的也要。
+        // 名字、服务标识、能不能连可能在后来的包里：重复的也要。在后台起的那一回点着服务号听（系统在后台不给
+        // 别的听法，重复的包也不再报）。
         central.scanForPeripherals(
-            withServices: nil, options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
+            withServices: listensInBackground ? advertised : nil,
+            options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
         expire(after: listenLeft) { [weak self] in
             guard let self else { return }
             if self.standsInForTheNamedCar() { return }
@@ -418,14 +429,16 @@ extension BluetoothCarLinkCentral: CBCentralManagerDelegate {
             candidates[key] = peripheral
         }
         guard candidates[key] != nil else { return }
+        // 点了名、走到这里的就是对上了记号的那一台：没连上过几回也照连（`BluetoothCarPicker.Memory`）。
         picker.saw(
             key: key, looksLikeCar: judged.looksLikeCar, advertisesService: judged.advertisesCarService,
-            connectable: connectable)
+            connectable: connectable, known: named != nil)
         connectIfPicked()
     }
 
     public func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         guard stage == .connecting, peripheral === self.peripheral else { return }
+        if let key { memory.connected(key) }
         enter(.settingUp)
         log.connected(number: number, deviceDigest: Self.digest(of: peripheral.identifier))
         let mark = key.flatMap { advertisedMarks[$0] }

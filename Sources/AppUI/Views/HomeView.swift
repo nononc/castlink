@@ -34,12 +34,7 @@ struct HomeView: View {
     private static let wideListWidth: CGFloat = 500
 
     var body: some View {
-        let home = model.presentation.castHome(
-            model.snapshot, receiverProtocol: model.snapshot.selectedReceiverProtocol,
-            manualProtocols: model.manualProtocols, order: model.homeOrder, savedWiFi: model.savedWiFi,
-            wifiSavedAfter: model.wifiSavedAfter, waitedForInCar: model.waitedForInCar,
-            showsPreview: model.previewOverride, canImportCertificate: model.certificateImporter != nil,
-            importingCertificate: model.certificateImport, readingCertificate: model.certificateReading)
+        let home = model.castHome
         let wide = arrangesWide
         // 横放。正在投、有预览时：预览挪到右边单独一栏，左边的
         // 列表里那张卡只有车机名、「停止投屏」、实时三行——竖着一列排的话预览把下面的都挤出首屏。没有预览时：
@@ -244,10 +239,7 @@ struct HomeView: View {
         // 蓝牙听到、网络上还没找到的那一台排在最前面；组合根没接、没听到时一处都不多出来。
         // 同一台车不摆两组：从蓝牙开的那一次没成留下的那一行并进这一组；上次用的那一台没找到
         // 也留着它那一组；个人热点开着另说一句——都在 `carsAtHome` 里
-        let cars = model.presentation.carsAtHome(
-            model.bluetoothCarConnection, name: model.bluetoothCarName, home: home, snapshot: model.snapshot,
-            bluetooth: model.bluetoothAvailability, savedWiFi: model.hotspotsOnRecord,
-            addsCars: model.addsCars, order: model.carTableOrder)
+        let cars = model.carsAtHome(home)
         if let table = cars.table {
             // 那张车机表：记着的车机和这一轮搜到的，一台一组，搜到的在上。每一组还是原来那两种样子里的一种，
             // 多了绿点和紧跟在名字后面的小图标。
@@ -857,9 +849,10 @@ struct HomeRowView: View {
 }
 
 /// 「蓝牙听到车机」那一组（`CastPresentation.bluetoothCar`）：和一台车机那一组一个样子——一行状态、一行按钮，
-/// 开始、停止时只换字。状态那一行点得进去的两种时候：并进来了一次没成的投屏（`BluetoothCarCard.detailRowID`），
-/// 进那一次的详情；这一组在替上次用的那一台说话、又没在办（`BluetoothCarCard.detailCarKey`），进那一台车机的详情——
-/// 不用先开始投屏就改得了它名下的设置。只是蓝牙里听到、认不出是哪一台的，名下什么都没有，不是能点进去的。说明在页脚。
+/// 开始、停止时只换字。状态那一行点得进去的两种时候：这一组并着清单里的一行、或者一次没成的投屏
+/// （`BluetoothCarCard.detailRowID`），进那一行的详情；这一组说的是一台记着的车机（`BluetoothCarCard.detailCarKey`），
+/// 进那一台车机的详情——不用先开始投屏就改得了它名下的设置，蓝牙那一头正替它办着的时候也进得去。只是蓝牙里
+/// 听到、认不出是哪一台的，名下什么都没有，不是能点进去的。说明在页脚。
 @MainActor
 struct BluetoothCarSection: View {
     @ObservedObject var model: CastViewModel

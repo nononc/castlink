@@ -9,12 +9,14 @@ import Foundation
 ///   在后来的包里才定：头一包说不可连、后面可连了，照样能连上；每一台各样都记最新的一次。
 /// - 这一轮里连过的不再连；连上发现没有那个服务的，这个进程里之后几轮也不再连（`Memory`）；连不上的最多再试
 ///   `connectFailuresAllowed` 次。
+/// - **认得的那一台不因为没连上就不再连。** 对上了点名那一台记号的（记着的车机：以前连上过、要到过热点）不是
+///   「不对的设备」，没连上过几回之后几轮照旧去连；上面那一条防的是同名的别的设备。
 ///
 /// 里面认设备用的 `key` 是扫描的人给的标识，只在内存里，不落盘、不进记录。
 public struct BluetoothCarPicker: Sendable {
     /// 只凭名字像车机的，从开始听起要先让这么久。
     public static let nameOnlyGrace = TimeSpan.seconds(2)
-    /// 同一台连不上，这个进程里一共最多连这么多次。
+    /// 同一台接连连不上，这个进程里最多连这么多次（中间连上过一回的从头数）。
     public static let connectFailuresAllowed = 2
 
     /// 这个进程里连过之后「不用再连」的那几台，跨几轮探测留着：预约没用掉（一个字节都没写）会再听一轮，
@@ -36,10 +38,16 @@ public struct BluetoothCarPicker: Sendable {
             lock.withLock { failures[key, default: 0] += 1 }
         }
 
-        public func skips(_ key: String) -> Bool {
+        /// 连上了：之前没连上的那几回不算了。
+        public func connected(_ key: String) {
+            lock.withLock { failures[key] = nil }
+        }
+
+        /// - Parameter known: 这一台对上了点名那一台的记号：没连上过几回不算数，只看有没有那个服务。
+        public func skips(_ key: String, known: Bool = false) -> Bool {
             lock.withLock {
                 lacking.contains(key)
-                    || failures[key, default: 0] >= BluetoothCarPicker.connectFailuresAllowed
+                    || !known && failures[key, default: 0] >= BluetoothCarPicker.connectFailuresAllowed
             }
         }
     }
@@ -49,6 +57,7 @@ public struct BluetoothCarPicker: Sendable {
         var looksLikeCar = false
         var advertisesService = false
         var connectable: Bool?
+        var known = false
     }
 
     private let memory: Memory
@@ -71,18 +80,25 @@ public struct BluetoothCarPicker: Sendable {
 
     /// 又听到这一台的一包。「像车机」「带着那个服务」见过一次就算；「能不能连」记最新说了的那一次
     /// （这一包没说就留着上一次的）。
-    public mutating func saw(key: String, looksLikeCar: Bool, advertisesService: Bool, connectable: Bool?) {
+    ///
+    /// - Parameter known: 这一台对上了点名那一台的记号（见过一次就算）：之前没连上过几回也照连
+    ///   （`Memory.skips(_:known:)`）。
+    public mutating func saw(
+        key: String, looksLikeCar: Bool, advertisesService: Bool, connectable: Bool?, known: Bool = false
+    ) {
         var entry = seen[key] ?? Seen(order: seen.count)
         entry.looksLikeCar = entry.looksLikeCar || looksLikeCar || advertisesService
         entry.advertisesService = entry.advertisesService || advertisesService
         if let connectable { entry.connectable = connectable }
+        entry.known = entry.known || known
         seen[key] = entry
     }
 
     /// 现在该连哪一台；没有就是 nil。点了的那一台这一轮不会再点。
     public mutating func pick(at now: Instant) -> String? {
         let open = seen.filter { key, entry in
-            entry.looksLikeCar && entry.connectable != false && !tried.contains(key) && !memory.skips(key)
+            entry.looksLikeCar && entry.connectable != false && !tried.contains(key)
+                && !memory.skips(key, known: entry.known)
         }
         let first: ((String, Seen), (String, Seen)) -> Bool = { $0.1.order < $1.1.order }
         let chosen =
@@ -98,7 +114,7 @@ public struct BluetoothCarPicker: Sendable {
         guard now < graceEnds else { return false }
         return seen.contains { key, entry in
             entry.looksLikeCar && !entry.advertisesService && entry.connectable != false
-                && !tried.contains(key) && !memory.skips(key)
+                && !tried.contains(key) && !memory.skips(key, known: entry.known)
         }
     }
 }

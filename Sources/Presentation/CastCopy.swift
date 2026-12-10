@@ -1538,6 +1538,140 @@ public struct CastCopy: Sendable, Equatable {
     }
     /// 那一行的话（`bluetoothFailed` 这一类，行里不带句号）放进成段的说明里时，作一整句。
     public func asSentence(_ line: String) -> String { pick("\(line)。", "\(line).") }
+
+    // MARK: 「快捷指令」
+
+    /// 设置页上那一行，也是点进去那一页的标题。
+    public var shortcutsTitle: String { pick("快捷指令", "Shortcuts") }
+    /// 设置页上那一行下面的一句。
+    public var shortcutsFooter: String {
+        pick(
+            "可在「快捷指令」中运行「\(shortcutCastTitle)」或「\(shortcutBackgroundCastTitle)」，也可创建自动化在上车时自动开始投屏。",
+            "Run \(shortcutCastTitle) or \(shortcutBackgroundCastTitle) from Shortcuts, or create an automation "
+                + "that starts casting when getting in the car.")
+    }
+
+    /// 「开始投屏」那个操作的名字和说明。App 里向系统登记操作的地方用的是同样的字（系统要编进安装包的固定
+    /// 写法），用例核两边一致。
+    public var shortcutCastTitle: String { startCasting }
+    public var shortcutCastDescription: String {
+        pick("向上次使用的车机开始投屏。", "Starts casting to the car used last.")
+    }
+
+    /// 「在后台开始投屏」那个操作的名字和说明：不把 App 带到前台，手机锁着也运行（系统不先要解锁）。答的那一句
+    /// 和「开始投屏」是同一套（`shortcutAnswer`）。
+    public var shortcutBackgroundCastTitle: String {
+        pick("在后台开始投屏", "Start Casting in Background")
+    }
+    public var shortcutBackgroundCastDescription: String {
+        pick(
+            "不打开 CastLink，在后台向上次使用的车机开始投屏；手机锁定时也可运行。",
+            "Starts casting to the car used last in the background, without opening CastLink. "
+                + "It also runs while the phone is locked.")
+    }
+
+    /// 「后台保活试验」那个操作的名字和说明：只为在真机上验「不打开 App 能不能在后台撑住」，验完就撤。
+    public var shortcutProbeTitle: String { pick("后台保活试验", "Background Keep-Alive Test") }
+    public var shortcutProbeDescription: String {
+        pick(
+            "在后台开启静音保活 2 分钟并记入诊断信息，用于验证能否在后台开始投屏。",
+            "Keeps the app alive in the background with silent audio for 2 minutes and notes it in the "
+                + "diagnostics, to verify whether casting can start in the background.")
+    }
+
+    /// 「后台保活试验」运行一次之后回给「快捷指令」的那一句。
+    public func shortcutProbeAnswer(_ answer: ShortcutProbeAnswer) -> String {
+        switch answer {
+        case .unavailable:
+            return pick(
+                "此版本不支持后台保活试验。", "This build doesn’t support the background keep-alive test.")
+        case .busy:
+            return pick(
+                "投屏或上一次试验尚未结束，未开始新的试验。",
+                "A cast or an earlier test is still under way. No new test was started.")
+        case .started:
+            return pick(
+                "已开始后台保活试验，持续 2 分钟，结果记入诊断信息。",
+                "The background keep-alive test has started. It runs for 2 minutes and is noted in the "
+                    + "diagnostics.")
+        }
+    }
+
+    /// 「开始投屏」运行一次之后回给「快捷指令」的那一句。
+    public func shortcutAnswer(_ answer: ShortcutCastAnswer) -> String {
+        switch answer {
+        case .casting: return asSentence(statusCasting)
+        case .connecting: return asSentence(statusConnecting)
+        case .noCar:
+            return pick(
+                "尚无使用过的车机，请先在 CastLink 中完成一次投屏。",
+                "No car has been used yet. Cast once in CastLink first.")
+        case .locked: return certificateUnreadableBody
+        case .noCertificate:
+            return pick(
+                "请先在 CastLink 中\(terms.importing)\(terms.certificate)。",
+                "Import an \(terms.certificate) in CastLink first.")
+        case .started: return pick("已开始投屏。", "Casting started.")
+        case .searching:
+            return pick(
+                "正在通过蓝牙查找车机，找到后自动开始投屏。",
+                "Looking for the car over Bluetooth. Casting starts once it is found.")
+        case .waiting:
+            return pick(
+                "正在等待车机出现，出现后自动开始投屏。",
+                "Waiting for the car to appear. Casting starts when it does.")
+        case .notStarted:
+            return pick(
+                "未能开始投屏，请打开 CastLink 查看。", "Couldn’t start casting. Open CastLink for details.")
+        }
+    }
+
+    /// 「快捷指令」那一页上面的一句：建了自动化之后是什么效果，有哪两种方式。
+    public var shortcutGuideIntro: String {
+        pick(
+            "在「快捷指令」中创建自动化后，手机连接车辆蓝牙时将自动开始投屏。有前台投屏和后台投屏两种方式，选用一种即可。",
+            "After an automation is created in Shortcuts, casting starts automatically when the phone connects "
+                + "to the car’s Bluetooth. Casting can start in the foreground or in the background; "
+                + "use one of the two.")
+    }
+    /// 那一页上两种方式各自的名字和一句它是什么：用的是哪个操作、打不打开 App、手机锁着时怎样。
+    public var shortcutGuideForegroundTitle: String { pick("前台投屏", "Casting in the Foreground") }
+    public var shortcutGuideForegroundSummary: String {
+        pick(
+            "运行「\(shortcutCastTitle)」：打开 CastLink 并开始投屏。手机锁定时，需先解锁。",
+            "Runs \(shortcutCastTitle): opens CastLink and starts casting. While the phone is locked, "
+                + "it has to be unlocked first.")
+    }
+    public var shortcutGuideBackgroundTitle: String { pick("后台投屏", "Casting in the Background") }
+    public var shortcutGuideBackgroundSummary: String {
+        pick(
+            "运行「\(shortcutBackgroundCastTitle)」：不打开 CastLink，在后台开始投屏。手机锁定时也可运行。",
+            "Runs \(shortcutBackgroundCastTitle): starts casting without opening CastLink. "
+                + "It also runs while the phone is locked.")
+    }
+    /// 建自动化的那几步，照先后。界面上的叫法是系统「快捷指令」里的；第五步里选的是 `action` 那个操作（它在
+    /// 「快捷指令」里的名字）。触发条件写的是连接车辆的蓝牙：上车时它最早发生，这时手机多半还没连上车机的热点
+    /// ——两个操作都自己经蓝牙去找车机、要热点。
+    public func shortcutGuideSteps(choosing action: String) -> [String] {
+        [
+            pick("打开「快捷指令」，\(terms.tap)底部的「自动化」。", "Open Shortcuts and tap Automation at the bottom."),
+            pick(
+                "\(terms.tap)右上角的加号，新建自动化。",
+                "Tap the plus button at the top right to create an automation."),
+            pick("选择「蓝牙」，并选择车辆的蓝牙设备。", "Choose Bluetooth, then choose the car’s Bluetooth device."),
+            pick("选择「立即运行」。", "Choose Run Immediately."),
+            pick(
+                "添加操作，搜索 CastLink，选择「\(action)」。",
+                "Add an action, search for CastLink, and choose \(action)."),
+            pick("\(terms.tap)「完成」。", "Tap Done."),
+        ]
+    }
+    public var shortcutGuideFooter: String {
+        pick(
+            "触发条件也可选择「无线局域网」并选择车机热点。",
+            "The trigger can also be Wi‑Fi: choose the car’s hotspot.")
+    }
+
     /// 那一组下面，只在「听到、还没点」时有。请车机准备热点时会断开车机当前连接的外部 Wi‑Fi：界面上不写，写在
     /// 文档里。不提配对：经蓝牙取热点多数时候连上就通，没有等人点「配对」的那一段，写了会让人等一个不出现的提示；
     /// 车机真要求配对时那一行当场会说（`bluetoothPairing`）。

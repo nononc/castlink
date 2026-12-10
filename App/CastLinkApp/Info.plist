@@ -29,6 +29,7 @@
 	<key>UIBackgroundModes</key> <!-- [裁:CarPlay同机] 车载界面跑在 App 自己的进程里：投屏期间循环播静音，锁屏、离开 App 之后系统不挂起 App -->
 	<array> <!-- [裁:CarPlay同机] -->
 		<string>audio</string> <!-- [裁:CarPlay同机] -->
+		<string>bluetooth-central</string> <!-- [裁:CarPlay同机] 「在后台开始投屏」：不打开 App 时在后台经蓝牙向车机取热点 -->
 	</array> <!-- [裁:CarPlay同机] -->
 	<key>UILaunchScreen</key>
 	<dict>

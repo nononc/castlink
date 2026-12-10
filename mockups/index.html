@@ -249,6 +249,13 @@
   .group { margin: 0 16px 35px; }
   .gh { padding: 0 16px 7px; font-size: calc(13px * var(--dt)); color: var(--label2); letter-spacing: -.08px; }
   .ios.en .gh { text-transform: uppercase; }
+  .ios.en .gh.guide-way, .ios.en .gh.guide-note { text-transform: none; }
+  .guide-way { display: flex; flex-direction: column; gap: 4px; line-height: 1.38; }
+  .guide-way-title { font-size: calc(17px * var(--dt)); font-weight: 600; color: var(--label); }
+  .guide-intro-row .t { white-space: normal; }
+  .guide-step { align-items: baseline; gap: 10px; }
+  .guide-number { color: var(--label2); font-variant-numeric: tabular-nums; }
+  .shortcuts-link { justify-content: center; text-align: center; }
   .gf { padding: 7px 16px 0; font-size: calc(13px * var(--dt)); color: var(--label2); letter-spacing: -.08px; line-height: 1.38; }
   .gf .err { color: var(--red); display: block; margin-bottom: 6px; }
   .list { background: var(--cell); border-radius: 10px; overflow: hidden; }
@@ -1111,6 +1118,30 @@ const COPY_V2 = {
       disabled: { siriCarMic: (L) => `需先开启「${L.sendsAudio}」。` },
       options: {},
     },
+    // = 设置页「快捷指令」那一行（CastCopy.shortcutsTitle / shortcutsFooter）和点进去那一页（CastPresentation.shortcutGuide）。
+    // 操作在系统的「快捷指令」里，一直可用，这里没有开关。自动化要用户在「快捷指令」里自己建，App 代建不了，所以写成步骤：
+    // 前台投屏（「开始投屏」）、后台投屏（「在后台开始投屏」）各一组（= ShortcutGuide.ways），步骤只差第五步选哪个操作；
+    // 最下面那个按钮是系统给的（ShortcutsLink，字也是系统的），点了到「快捷指令」里 CastLink 那一栏
+    shortcuts: {
+      title: '快捷指令', entryFooter: '可在「快捷指令」中运行「开始投屏」或「在后台开始投屏」，也可创建自动化在上车时自动开始投屏。',
+      intro: '在「快捷指令」中创建自动化后，手机连接车辆蓝牙时将自动开始投屏。有前台投屏和后台投屏两种方式，选用一种即可。',
+      // 六步里只有第五步跟着操作的名字走（= CastCopy.shortcutGuideSteps(choosing:)）；别的几步是固定的句子，照原样摆着
+      steps: { before: [`打开「快捷指令」，${TERMS.zh.tap}底部的「自动化」。`, `${TERMS.zh.tap}右上角的加号，新建自动化。`, '选择「蓝牙」，并选择车辆的蓝牙设备。', '选择「立即运行」。'],
+        choose: (action) => `添加操作，搜索 CastLink，选择「${action}」。`, after: [`${TERMS.zh.tap}「完成」。`] },
+      ways: [
+        { id: 'foreground', title: '前台投屏', summary: '运行「开始投屏」：打开 CastLink 并开始投屏。手机锁定时，需先解锁。', action: '开始投屏' },
+        { id: 'background', title: '后台投屏', summary: '运行「在后台开始投屏」：不打开 CastLink，在后台开始投屏。手机锁定时也可运行。', action: '在后台开始投屏' },
+      ],
+      footer: '触发条件也可选择「无线局域网」并选择车机热点。', open: '在快捷指令中打开',
+      // 下面几样是 CastCopy 里两个操作在系统「快捷指令」里的说明和运行之后回的那一句：它们出现在系统的「快捷指令」里，
+      // 不在 App 的哪一页上，原型只把字记在这里（和 Swift 逐句对得上）
+      castDescription: '向上次使用的车机开始投屏。',
+      backgroundCastTitle: '在后台开始投屏', backgroundCastDescription: '不打开 CastLink，在后台向上次使用的车机开始投屏；手机锁定时也可运行。',
+      probeTitle: '后台保活试验',
+      answers: { noCar: '尚无使用过的车机，请先在 CastLink 中完成一次投屏。', started: '已开始投屏。', searching: '正在通过蓝牙查找车机，找到后自动开始投屏。', waiting: '正在等待车机出现，出现后自动开始投屏。',
+        notStarted: '未能开始投屏，请打开 CastLink 查看。', noCertificate: `请先在 CastLink 中${TERMS.zh.importing}${TERMS.zh.certificate}。` },
+      probe: { unavailable: '此版本不支持后台保活试验。', busy: '投屏或上一次试验尚未结束，未开始新的试验。' },
+    },
     exportAllDiagnostics: '导出全部诊断信息', exportThisCast: '导出本次记录',
     clearDiagnostics: '清空诊断信息', clearDiagnosticsConfirm: '清空', clearDiagnosticsWhileCasting: '投屏时无法清空。',
     // 这个包的 MFi 证书是用户导入的那一种（给了导入的口子）才把它列进「不受影响」的几样里；带着证书的包里用不提证书的那一句
@@ -1461,6 +1492,23 @@ const COPY_V2 = {
       disabled: { siriCarMic: (L) => `Turn on ${L.sendsAudio} first.` },
       options: {},
     },
+    shortcuts: {
+      title: 'Shortcuts', entryFooter: 'Run Start Casting or Start Casting in Background from Shortcuts, or create an automation that starts casting when getting in the car.',
+      intro: 'After an automation is created in Shortcuts, casting starts automatically when the phone connects to the car’s Bluetooth. Casting can start in the foreground or in the background; use one of the two.',
+      steps: { before: ['Open Shortcuts and tap Automation at the bottom.', 'Tap the plus button at the top right to create an automation.', 'Choose Bluetooth, then choose the car’s Bluetooth device.', 'Choose Run Immediately.'],
+        choose: (action) => `Add an action, search for CastLink, and choose ${action}.`, after: ['Tap Done.'] },
+      ways: [
+        { id: 'foreground', title: 'Casting in the Foreground', summary: 'Runs Start Casting: opens CastLink and starts casting. While the phone is locked, it has to be unlocked first.', action: 'Start Casting' },
+        { id: 'background', title: 'Casting in the Background', summary: 'Runs Start Casting in Background: starts casting without opening CastLink. It also runs while the phone is locked.', action: 'Start Casting in Background' },
+      ],
+      footer: 'The trigger can also be Wi‑Fi: choose the car’s hotspot.', open: 'Open in Shortcuts',
+      castDescription: 'Starts casting to the car used last.',
+      backgroundCastTitle: 'Start Casting in Background', backgroundCastDescription: 'Starts casting to the car used last in the background, without opening CastLink. It also runs while the phone is locked.',
+      probeTitle: 'Background Keep-Alive Test',
+      answers: { noCar: 'No car has been used yet. Cast once in CastLink first.', started: 'Casting started.', searching: 'Looking for the car over Bluetooth. Casting starts once it is found.', waiting: 'Waiting for the car to appear. Casting starts when it does.',
+        notStarted: 'Couldn’t start casting. Open CastLink for details.', noCertificate: `Import an ${TERMS.en.certificate} in CastLink first.` },
+      probe: { unavailable: 'This build doesn’t support the background keep-alive test.', busy: 'A cast or an earlier test is still under way. No new test was started.' },
+    },
     exportAllDiagnostics: 'Export All Diagnostics', exportThisCast: 'Export This Cast',
     clearDiagnostics: 'Clear Diagnostics', clearDiagnosticsConfirm: 'Clear', clearDiagnosticsWhileCasting: 'Diagnostics can’t be cleared while casting.',
     clearDiagnosticsMessage: `All cast history and diagnostic logs will be deleted. This can’t be undone. Settings, car hotspots, the ${TERMS.en.certificate}, and the car list aren’t affected.`,
@@ -1701,6 +1749,7 @@ const ICON = {
   arrowUpRight: () => svg('<path d="M7 17 17 7M9 7h8v8"/>', { sw: 2.4 }),
   // 「实验功能」那一行：烧瓶
   trash: () => svg('<path d="M4.5 6.5h15M9.5 6.5V4.6A1.1 1.1 0 0 1 10.6 3.5h2.8a1.1 1.1 0 0 1 1.1 1.1v1.9M6.5 6.5l.8 12.2a2 2 0 0 0 2 1.8h5.4a2 2 0 0 0 2-1.8l.8-12.2M10 10.5v6M14 10.5v6"/>', { sw: 1.7 }),
+  layers: () => svg('<path d="M12 4 3.5 8.5 12 13l8.5-4.5L12 4Z"/><path d="M3.5 12.5 12 17l8.5-4.5M3.5 16.5 12 21l8.5-4.5"/>', { sw: 1.7 }),
   flask: () => svg('<path d="M9.5 3h5M10.5 3v6.2L5.6 18a2 2 0 0 0 1.8 3h9.2a2 2 0 0 0 1.8-3l-4.9-8.8V3"/><path d="M8 15h8"/>', { sw: 1.7 }),
   // MFi 证书：一枚带绶带的印（App 里是系统图标 checkmark.seal.fill）
   seal: () => svg('<circle cx="12" cy="9.8" r="6.3"/><path d="M9.2 9.9l2 2 3.7-4"/><path d="M8.4 15.1 7.3 21l4.7-2.5 4.7 2.5-1.1-5.9"/>', { sw: 1.8 }),
@@ -4024,6 +4073,9 @@ function settingsPageV2(app, L, lang) {
   const audioRow = switchRow('var(--red)', ICON.speaker(), L.sendsAudio, st.sendsAudio, 'toggle-audio');
   const audioFooter = [L.audioFooter, audioSettingB(app).pending ? L.audioPending : null].filter(Boolean).join(lang === 'zh' ? '' : ' ');
   h += group(L.audioSection, audioRow, esc(audioFooter), 'audio-setting-group');
+  // = SettingsView.shortcutsSection：一行「快捷指令」，点进去是建自动化的步骤；下面一句说明。没有开关
+  h += group(null, row({ act: 'push', data: { id: 'shortcuts' }, tile: 'var(--indigo)', icon: ICON.layers(), title: esc(L.shortcuts.title), chevron: true }),
+    esc(L.shortcuts.entryFooter), 'shortcuts-entry');
   // 设置页没有「连接」那一组了（自动连接上次的车机、上次连接的车机、忽略此车机）：自动连接跟着车机走，在每台用过的车机的
   // 详情里开关；不要这台车机了就在它的详情最下面「删除此车机」
   // = CertificateSettingsSection：只在安装包没带证书时出现，放在「诊断」上面
@@ -4464,7 +4516,7 @@ const bluetoothPermissionRowB = (app, L) => (app.world.bt === 'denied' && protoc
   : '');
 /// 新流程里「上次用的那一台没找到」的那一行（= CastPresentation.carsAtHome 里替上次那一台说话的那一组）。手机在它的网络上
 /// （照它上次的地址算）：说连着、没发现车机，叫人在车机上打开投屏应用；不在：只有名字、「上次连接」和一个「开始投屏」。
-/// 没在办的时候名字那一行点进这一台的详情（= BluetoothCarCard.detailCarKey）
+/// 名字那一行点进这一台的详情（= BluetoothCarCard.detailCarKey），办着的时候也进得去
 function rememberedRowB(app, L, memory = app.snap.lastReceiver) {
   const s = app.snap, last = memory, proto = protocolOf(app);
   if (!last || last.sinkID !== proto) return null;
@@ -4480,14 +4532,15 @@ function rememberedRowB(app, L, memory = app.snap.lastReceiver) {
   const base = { id: peer.id, key: peer.id, peer, title: displayName(peer, L), tile: m.tile, icon: ICON[m.icon](), plain: true, remembered: true,
     ...(list ? { list: true, isLast, found: false, links: known ? ['bluetooth'] : [], inUse: null } : {}) };
   const N2 = L.b.ble, step = app.ui.joining === key ? app.ui.joinStep ?? 'handing' : null;
-  // 没在办的那几种：名字那一行点进这一台车机的详情。它不在清单里，名下的车机热点、屏幕 DPI 照样看得见、改得了；
-  // 办着的时候不给进
+  // 名字那一行点进这一台车机的详情。它不在清单里，名下的车机热点、屏幕 DPI 照样看得见、改得了；办着的时候也进得去——
+  // 车机不在跟前时这一行一直是「正在通过蓝牙查找车机」，那一页顶上说的是这一行此刻那一句、给「停止投屏」
+  // （= castDetail 的 asking）
   const still = { ...base, carKey: key };
   // 请系统去连的那几秒；没存过热点时前面还有经蓝牙向车机要的那几步（字用蓝牙那一组现成的）
   const limit = BLE_JOIN_LIMIT_MS / 1000, waited = Math.min(limit, Math.floor((app.vt - (app.ui.joinHandingAt ?? app.vt)) / 1000));
   // 车机表：正在用的那一路点亮——经蓝牙向车机要热点时是蓝牙，请系统去连它的热点时是 Wi‑Fi
   const using = !list ? {} : step === 'handing' ? { links: [...(known ? ['bluetooth'] : []), 'wifi'], inUse: 'wifi' } : { links: ['bluetooth'], inUse: 'bluetooth' };
-  if (step) return { ...base, ...using, state: 'busy', text: step === 'handing' ? N2.joiningCount(waited, limit) : N2.steps[step], action: 'join-cancel', canAct: true,
+  if (step) return { ...still, ...using, state: 'busy', text: step === 'handing' ? N2.joiningCount(waited, limit) : N2.steps[step], action: 'join-cancel', canAct: true,
     joiningNote: step === 'handing' ? N2.joiningDetailUpTo(limit) : null };
   // 蓝牙要不到（没听到车机 / 配对没完成 / 车机没答）：说哪一步没成，主的是填，次的是再试一次。没听到车机的那一种下面说怎么让
   // 它在蓝牙里露面（= CastCopy.bluetoothCarNotHeardAdvice）
@@ -5096,7 +5149,7 @@ function carDetailsB(app) {
   // 车机表：记着的每一台都进得去，不只上次用的那一台
   const memory = flowListB(app) ? (app.store.cars ?? []).find((c) => `${c.sinkID}|${c.identity}` === key) ?? null : last && `${last.sinkID}|${last.identity}` === key ? last : null;
   const car = memory ? Object.values(app.world.cars).find((c) => c.sink === memory.sinkID && c.identity === memory.identity) : null;
-  return car ? { row: null, peer: app.carPeer(car), listed: false } : null;
+  return car ? { row: null, peer: app.carPeer(car), listed: false, memory } : null;
 }
 /// 详情是从首页哪一行点进来的：点的那一行，或者从最前面那一组点进来的那一台此刻在清单里的那一行；都不是为 null
 const tappedRowB = (app) => (app.ui.detailFor ? app.snap.receivers.rows.find((r) => r.id === app.ui.detailFor) : null) ?? carDetailsB(app)?.row ?? null;
@@ -5114,7 +5167,8 @@ function detailsBodyB(app, L, lang) {
   const tapped = tappedRowB(app);
   const about = (p) => (ss ? samePeer(ss.peer, p) : !!s.lastFailure && !!s.failedPeer && samePeer(s.failedPeer, p));
   // 从最前面那一组点进来的那一台不在清单里（= castDetail 的 receiverIsListed == false）：没有可投的，只说没在投、不给按钮——
-  // 开始投屏在首页那一组，怎么连到它由那一组的按钮去办；它名下的设置照样在下面「车载界面」那一组里改
+  // 开始投屏在首页那一组，怎么连到它由那一组的按钮去办；它名下的设置照样在下面「车载界面」那一组里改。正替它办着的时候
+  // 顶上说首页那一行那一句、给「停止投屏」
   const away = carDetailsB(app);
   if (away && !away.listed && !about(away.peer)) {
     const m = sinkMeta(away.peer.sinkID);
@@ -5124,7 +5178,12 @@ function detailsBodyB(app, L, lang) {
     // 写在这台车机的详情顶上
     const notFound = app.ui.joinFailed?.key === sizeKeyB(away.peer) && app.ui.joinFailed.why === 'carNotFound';
     const [message, suggestion] = reasonText('carNotFound', L);
-    const head = notFound
+    // 正替它办着（经蓝牙向车机要热点、请系统去连它的热点）：顶上和首页那一行同一句，给「停止投屏」——停的就是这一回
+    // （= castDetail 的 asking、CastDetail.stopsBluetoothAsk）
+    const working = app.ui.joining === sizeKeyB(away.peer) ? rememberedRowB(app, L, away.memory) : null;
+    const head = working?.state === 'busy'
+      ? `<div class="row detail-head has-tile">${stateMarkB(working)}<span class="rt"><span class="t">${esc(working.text)}</span></span></div><button class="row btn-row destructive" data-act="join-cancel">${esc(L.stop)}</button>`
+      : notFound
       ? `<div class="row detail-head has-tile">${stateMarkB({ state: 'failed' })}<span class="rt"><span class="t hist-failed">${esc(message)}</span><span class="s">${esc(suggestion)}</span></span></div>`
       : `<div class="row detail-head has-tile">${stateMarkB({ state: 'idle', tile: m.tile, icon: ICON[m.icon]() })}<span class="rt"><span class="t">${esc(L.b.notCasting)}</span></span></div>`;
     return { back: L.homeTitle, title: displayName(away.peer, L),
@@ -5257,6 +5316,17 @@ function renderMain(app, lang) {
         : `<div class="row experiment-row${x.enabled ? '' : ' experiment-off'}" data-experiment="${esc(x.id)}"><span class="rt"><span class="t">${esc(x.title)}</span><span class="s">${esc(x.note)}</span></span>` +
           `<button class="switch ${x.on ? 'on' : ''}" role="switch" aria-checked="${x.on}" aria-label="${esc(x.title)}" data-act="toggle-experiment" data-id="${esc(x.id)}"${x.enabled ? '' : ' disabled'}><i></i></button></div>`).join(''),
         esc(E.footer), 'experiments-group') };
+  } else if (route === 'shortcuts') {
+    // = ShortcutsPage（设置页「快捷指令」那一行点进去）：最上面一行说明；前台投屏、后台投屏各一组——组头是名字和一句它
+    // 是什么，下面是编了号的几步；最后是一句补充和系统给的「在快捷指令中打开」按钮（点了离开 App 到「快捷指令」里，
+    // 原型里点了不动）
+    const G = L.shortcuts;
+    page = { back: L.settingsTitle, title: G.title,
+      body: group(null, `<div class="row guide-intro-row"><span class="rt"><span class="t">${esc(G.intro)}</span></span></div>`, null, 'shortcut-guide-intro') +
+        G.ways.map((way) => `<section class="group shortcut-guide" data-way="${esc(way.id)}"><div class="gh guide-way"><span class="guide-way-title">${esc(way.title)}</span><span class="guide-way-summary">${esc(way.summary)}</span></div><div class="list">` +
+          [...G.steps.before, G.steps.choose(way.action), ...G.steps.after].map((step, i) => `<div class="row guide-step"><span class="guide-number" aria-hidden="true">${i + 1}.</span><span class="rt"><span class="t">${esc(step)}</span></span></div>`).join('') +
+          `</div></section>`).join('') +
+        `<section class="group shortcut-guide-open"><div class="gh guide-note">${esc(G.footer)}</div><div class="list"><div class="row shortcuts-link" role="link"><span class="rt"><span class="t one tint">${esc(G.open)}</span></span></div></div></section>` };
   } else if (route?.startsWith('experiment:')) {
     // = ExperimentChoicePage：各档一行、当前那一档打勾；页脚是那一句说明和几时算数。选了当场跟着变，不自己退回去
     const x = experimentRowsB(app, L).find((e) => e.id === route.slice('experiment:'.length));

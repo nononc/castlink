@@ -35,7 +35,8 @@ public struct BluetoothCarCard: Sendable, Equatable {
     /// 那一组下面的说明：没点时说点了会发生什么，没成时说接下来可以怎么办；办着的时候没有。
     public let footer: String?
     /// 点状态那一行进哪一行的详情（首页各行的 `CastHomeRow.id`）。平常是 nil：这一组还没有一次投屏，不是能点进去的；
-    /// 只有并进来了一次没成的投屏时有（`CastPresentation.homeWithBluetoothCar`），那一次的连接诊断、投屏记录从这里进。
+    /// 并进来了清单里的一行（蓝牙那一头正替它办着、没要到）、或者一次没成的投屏时有
+    /// （`CastPresentation.homeWithBluetoothCar`），那一次的连接诊断、投屏记录从这里进。
     public let detailRowID: String?
     /// 蓝牙没要到热点、而这一组说的是网络上找到的那台车机（`homeWithBluetoothCar` 并进来的）：多给一个「填写热点
     /// 名称和密码」，填的是这一台（蓝牙要不到才出表单，表单不自己弹）。别的时候为 nil。
@@ -43,10 +44,11 @@ public struct BluetoothCarCard: Sendable, Equatable {
     /// 那一行按钮点不点得了。「开始投屏」不看手机此刻连着哪个网——手机去连车机热点是开始之后的事。只在首页
     /// 那张车机表里有灰的时候：另一台车机正在投、正在办（一次只办一台），或者这一台正在删。
     public let canAct: Bool
-    /// 点状态那一行进哪一台车机的详情（它名下那几样设置的键，`CastPresentation.wifiKey(for:)`）。这一组在替上次用的
-    /// 那一台说话、又没在办的时候有：它此刻不在清单里，名下的车机热点、屏幕 DPI、帧率上限照样看得见、改得了，
-    /// 不用先开始投屏（`CastPresentation.carDetails(forKey:in:)`）。有 `detailRowID` 时为 nil——那一次的详情里
-    /// 就有这一台的设置；只是蓝牙里听到、认不出是哪一台的也为 nil——它名下什么都没有。
+    /// 点状态那一行进哪一台车机的详情（它名下那几样设置的键，`CastPresentation.wifiKey(for:)`）。这一组说的是一台
+    /// 记着的车机时有：它此刻不在清单里，名下的车机热点、屏幕 DPI、帧率上限照样看得见、改得了，不用先开始投屏
+    /// （`CastPresentation.carDetails(forKey:in:)`）；蓝牙那一头正替它办着的时候也有，那一页顶上说这一组此刻
+    /// 那一句。有 `detailRowID` 时为 nil——那一次的详情里就有这一台的设置；只是蓝牙里听到、认不出是哪一台的
+    /// 也为 nil——它名下什么都没有。
     public let detailCarKey: String?
 
     public init(
@@ -269,11 +271,12 @@ extension CastPresentation {
         _ card: BluetoothCarCard?, home: CastHome, snapshot: CastSnapshot
     ) -> BluetoothCarHome {
         if let card, card.action != .start, let own = Self.rowAskedOverBluetooth(home, snapshot) {
-            // 没要到的时候名字那一行点进这台车机的详情（它在清单里，那一页有它名下的车机热点）：没成之后总有
-            // 地方看、改这台车机的热点。办着的时候不给进。
+            // 名字那一行点进这台车机的详情（它在清单里，那一页有它名下的车机热点）：没成之后总有地方看、改这台
+            // 车机的热点。办着的时候也进得去：那一页顶上说的是这一组此刻那一句、给「停止投屏」
+            // （`castDetail` 的 `asking`）。
             let merged = BluetoothCarCard(
                 title: own.title, subtitle: card.subtitle, state: card.state, action: card.action,
-                footer: card.footer, detailRowID: card.detailRowID ?? (card.state == .failed ? own.id : nil),
+                footer: card.footer, detailRowID: card.detailRowID ?? own.id,
                 fillsHotspotFor: card.state == .failed ? own.receiver : nil)
             return BluetoothCarHome(
                 card: merged, rows: home.rows.filter { $0.id != own.id },
@@ -334,8 +337,10 @@ extension CastPresentation {
     /// - **这一组没成之后的「重试」都走「连接车机热点并投屏」那条路**（`BluetoothCarCard.Action.retryJoin`），蓝牙
     ///   听没听到、是蓝牙那一段没要到还是那一次投屏没成都一样：和「开始投屏」同一条规矩。
     ///
-    /// **这一组替它说话、又没在办的时候，名字那一行点进它的详情**（`BluetoothCarCard.detailCarKey`）：它名下的车机
+    /// **这一组替它说话的时候，名字那一行点进它的详情**（`BluetoothCarCard.detailCarKey`）：它名下的车机
     /// 热点、屏幕 DPI、帧率上限按它的键存取，不靠它此刻在清单里，所以不用先开始投屏、车不在跟前也进得去。
+    /// 蓝牙那一头正替它办着的时候也进得去，那一页顶上说这一组此刻那一句、给「停止投屏」（`castDetail` 的
+    /// `asking`）。
     ///
     /// 这一组替它说话的时候不另画「正在搜索车机」（`BluetoothCarHome.searching`）。两台车的人（上次用的是另一台）
     /// 这一组的名字会是另一台的：蓝牙里听到的和上次那一台对不上是不是同一台，头一下带着存着的热点去连不上，
@@ -418,8 +423,10 @@ extension CastPresentation {
                     standsForLastCar = false
                 }
             case let busy? where busy.action == .stop:
-                // 办着的时候名字那一行不给进：办完它就在清单里了，那时进的是清单里那一行的详情。
-                card = busy.named(last.name)
+                // 办着的时候名字那一行也进得了它的车机页：车机不在跟前时这一组一直是「正在通过蓝牙查找车机」，
+                // 到蓝牙听满为止，这期间它名下的设置要看得到、改得了。那一页顶上说的是这一组此刻那一句
+                // （`castDetail` 的 `asking`）；投屏起来了那一页跟着说那一次（`CarInDetails.hostsTheCast`）。
+                card = busy.named(last.name).openingCar(key)
                 searching = false
             case let failed?:
                 card = failed.named(last.name, fillingHotspotFor: last.row).openingCar(key)
@@ -538,6 +545,33 @@ extension CastPresentation {
     public static func isAskingCarOverBluetooth(_ connection: BluetoothCarConnection?) -> Bool {
         if case .working? = connection { return true }
         return false
+    }
+
+    /// 详情那一页说的这一台，是不是首页上蓝牙那一头正办着的那一组说的那一台；是的话交回那一组，那一页顶上照它
+    /// 说（`castDetail` 的 `asking`）。不是、那一组没在办为 nil。
+    ///
+    /// 认法照那一组自己点进去的去处：进的是哪一行的详情（`BluetoothCarCard.detailRowID`）、哪一台车机的那一页
+    /// （`BluetoothCarCard.detailCarKey`）。那一页是从哪里进来的（`rowID`、`carKey`）和它此刻说的那一行
+    /// （`receiver`）都拿来对：人先进了那一页、蓝牙那一头后办起来的也认。
+    public func bluetoothAsk(
+        inDetailsOf receiver: ReceiverRow?, rowID: String?, carKey: String?, at home: BluetoothCarHome
+    ) -> BluetoothCarCard? {
+        let cards: [BluetoothCarCard] =
+            home.table.map { table in
+                table.compactMap { group in
+                    if case .card(let card) = group.body { return card }
+                    return nil
+                }
+            } ?? [home.card].compactMap { $0 }
+        let rows = Set([rowID, receiver?.peer.id].compactMap { $0 })
+        let ownKey = receiver.flatMap { Self.keepsSettings(of: $0.peer) ? Self.wifiKey(for: $0.peer) : nil }
+        let keys = Set([carKey, ownKey].compactMap { $0 })
+        return cards.first { card in
+            guard card.action == .stop else { return false }
+            if let row = card.detailRowID { return rows.contains(row) }
+            if let key = card.detailCarKey { return keys.contains(key) }
+            return false
+        }
     }
 
     /// 首页主标题右边转不转圈：在找车机就转（`CastHome.lookingForCars`）。正经蓝牙向车机要热点的那一段是在连

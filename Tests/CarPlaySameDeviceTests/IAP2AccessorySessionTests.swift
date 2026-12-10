@@ -2157,13 +2157,13 @@ final class IAP2AccessorySessionTests: XCTestCase {
             wifiIP.set(nil)
             clock.advance(by: .milliseconds(100))
 
-            let sawSkipped = await waitUntil {
+            let sawDeferred = await waitUntil {
                 notes.snapshot().contains {
-                    $0.topic == "carplay.iap2.reassociate" && $0["step"] == "skipped"
+                    $0.topic == "carplay.iap2.reassociate" && $0["step"] == "deferred"
                         && $0["reason"] == "network_changing"
                 }
             }
-            XCTAssertTrue(sawSkipped, "关掉错名观察窗后 en0 掉空应直接记 network_changing，不进错名早判")
+            XCTAssertTrue(sawDeferred, "关掉错名观察窗后 en0 掉空应直接记 network_changing（等落到新网再说），不进错名早判")
 
             // 跨过 8.5 s 与 14 s 重发点并推进到 16 s（前面已推进 300 ms），逐点核实补发且全程不误杀。
             for (step, expectedCount) in [
@@ -2251,6 +2251,242 @@ final class IAP2AccessorySessionTests: XCTestCase {
             wifiIP.set("192.168.43.2")
             await handle.notifyControlAccepted()
             XCTAssertNil(handle.endingBeforeFirstPicture)
+            await handle.deactivate()
+        }
+    }
+
+    /// 蓝牙一键开投的常态是离线起投：发首帧那一刻手机还没连上车机热点（`en0 == nil`）。这时不踢；可也不能就此
+    /// 不踢——手机连上车机热点之后控制连接一直不进来的（真机上见过：连上之后发了三遍 `0x4301` 都没有回应，
+    /// 踢了一次才连入），从**连上那一刻**起等满 8 s 走兜底自动重关联（步 A → 断网 → 步 B），和起点已在车机热点
+    /// 上的那一种一样。连上之后控制连接自己进来了的不踢。
+    func testBluetoothJoinStartingOffWiFiStillFallsBackToReassociateOnceOnTheHotspot() async throws {
+        let bleAuto = IAP2SameDeviceActivator.Timings.forSameDevice(
+            autoReassociate: true, joinsWiFiFirst: true)
+        let carWiFi = try IAP2WiFiParameters(ssid: "CarHotspot_6967", password: "carpassword", channel: 36)
+        let reassociate: @Sendable (NoteRecorder, String) -> [DiagnosticNote] = { notes, step in
+            notes.snapshot().filter { $0.topic == "carplay.iap2.reassociate" && $0["step"] == step }
+        }
+
+        // 1. 连上之后 8 s 控制连接没进来：踢一次。
+        do {
+            let clock = VirtualClock()
+            let host = VirtualIAP2Host()
+            let notes = NoteRecorder()
+            let wifiIP = AtomicBox<String?>(nil)
+            let activator = IAP2SameDeviceActivator(
+                transport: host, signer: StubAuthSigner(), localAddress: "127.0.0.1",
+                wifi: carWiFi, clock: clock, timings: bleAuto,
+                currentWiFiAddress: { wifiIP.get() }, notes: notes)
+            let handle = try await activator.activateIAP2(
+                request: SameDeviceActivationRequest(
+                    deviceName: "CastLink", deviceID: "02:43:4C:53:44:01",
+                    controlPort: 7000, prefer: .hd1080p30, usesPersonalHotspot: false))
+            clock.advance(by: .milliseconds(100))
+            let sawFirst = await waitUntil { await host.startSessionCount() == 1 }
+            XCTAssertTrue(sawFirst)
+            let sawDeferred = await waitUntil {
+                reassociate(notes, "deferred").contains { $0["reason"] == "not_on_wifi_initially" }
+            }
+            XCTAssertTrue(sawDeferred, "离线起投：这一下不踢，记成「等连上再说」")
+            XCTAssertTrue(reassociate(notes, "skipped").isEmpty, "不是就此不踢")
+
+            // 还没连上的那几秒：不踢。
+            let offline = await advanceScheduledSteps(
+                30, of: .milliseconds(100), on: clock, waitAfterLast: true)
+            XCTAssertTrue(offline)
+            XCTAssertTrue(reassociate(notes, "disassociate").isEmpty, "没连上车机热点之前不踢")
+
+            // 手机连上车机热点；之后 8 s 控制连接没进来。
+            wifiIP.set("192.168.43.2")
+            let beforePre = clock.scheduledCount
+            let watched = await advanceScheduledSteps(81, of: .milliseconds(100), on: clock)
+            XCTAssertTrue(watched)
+            let preArmed = await waitForNewTimer(.milliseconds(200), on: clock, after: beforePre)
+            XCTAssertTrue(preArmed, "连上满 8 s：走兜底自动重关联")
+            clock.advance(by: .milliseconds(200))
+            let sawDisassoc = await waitUntil { !reassociate(notes, "disassociate").isEmpty }
+            XCTAssertTrue(sawDisassoc)
+            XCTAssertEqual(reassociate(notes, "disassociate").count, 1)
+            await handle.deactivate()
+        }
+
+        // 2. 连上之后 2 s 控制连接进来了：不踢。
+        do {
+            let clock = VirtualClock()
+            let host = VirtualIAP2Host()
+            let notes = NoteRecorder()
+            let wifiIP = AtomicBox<String?>(nil)
+            let activator = IAP2SameDeviceActivator(
+                transport: host, signer: StubAuthSigner(), localAddress: "127.0.0.1",
+                wifi: carWiFi, clock: clock, timings: bleAuto,
+                currentWiFiAddress: { wifiIP.get() }, notes: notes)
+            let handle = try await activator.activateIAP2(
+                request: SameDeviceActivationRequest(
+                    deviceName: "CastLink", deviceID: "02:43:4C:53:44:01",
+                    controlPort: 7000, prefer: .hd1080p30, usesPersonalHotspot: false))
+            clock.advance(by: .milliseconds(100))
+            let sawFirst = await waitUntil { await host.startSessionCount() == 1 }
+            XCTAssertTrue(sawFirst)
+            let sawDeferred = await waitUntil { !reassociate(notes, "deferred").isEmpty }
+            XCTAssertTrue(sawDeferred)
+            let offline = await advanceScheduledSteps(
+                10, of: .milliseconds(100), on: clock, waitAfterLast: true)
+            XCTAssertTrue(offline)
+            wifiIP.set("192.168.43.2")
+            let joined = await advanceScheduledSteps(
+                20, of: .milliseconds(100), on: clock, waitAfterLast: true)
+            XCTAssertTrue(joined)
+            await handle.notifyControlAccepted()
+            for _ in 0..<100 {
+                clock.advance(by: .milliseconds(100))
+                try? await Task.sleep(nanoseconds: 1_000_000)
+            }
+            XCTAssertTrue(reassociate(notes, "disassociate").isEmpty, "控制连接自己进来了：不踢")
+            XCTAssertNil(handle.endingBeforeFirstPicture)
+            await handle.deactivate()
+        }
+
+        // 3. 起头时手机连着别的 Wi‑Fi（家里的网），随后换到车机热点上：换网的那一下不踢、也不就此不踢，从落到
+        //    车机热点的那一刻起等满 8 s 控制连接还没进来才踢。
+        do {
+            let clock = VirtualClock()
+            let host = VirtualIAP2Host()
+            let notes = NoteRecorder()
+            let wifiIP = AtomicBox<String?>("192.0.2.132")
+            let activator = IAP2SameDeviceActivator(
+                transport: host, signer: StubAuthSigner(), localAddress: "127.0.0.1",
+                wifi: carWiFi, clock: clock, timings: bleAuto,
+                currentWiFiAddress: { wifiIP.get() }, notes: notes)
+            let handle = try await activator.activateIAP2(
+                request: SameDeviceActivationRequest(
+                    deviceName: "CastLink", deviceID: "02:43:4C:53:44:01",
+                    controlPort: 7000, prefer: .hd1080p30, usesPersonalHotspot: false))
+            clock.advance(by: .milliseconds(100))
+            let sawFirst = await waitUntil { await host.startSessionCount() == 1 }
+            XCTAssertTrue(sawFirst)
+            let preDrop = await advanceScheduledSteps(
+                2, of: .milliseconds(100), on: clock, waitAfterLast: true)
+            XCTAssertTrue(preDrop)
+            wifiIP.set(nil)
+            clock.advance(by: .milliseconds(100))
+            let sawDeferred = await waitUntil {
+                reassociate(notes, "deferred").contains { $0["reason"] == "network_changing" }
+            }
+            XCTAssertTrue(sawDeferred)
+            XCTAssertTrue(reassociate(notes, "skipped").isEmpty, "不是就此不踢")
+            let between = await advanceScheduledSteps(
+                20, of: .milliseconds(100), on: clock, waitAfterLast: true)
+            XCTAssertTrue(between)
+            XCTAssertTrue(reassociate(notes, "disassociate").isEmpty, "两张网之间的那几秒不踢")
+
+            wifiIP.set("192.168.43.2")
+            let beforePre = clock.scheduledCount
+            let watched = await advanceScheduledSteps(81, of: .milliseconds(100), on: clock)
+            XCTAssertTrue(watched)
+            let preArmed = await waitForNewTimer(.milliseconds(200), on: clock, after: beforePre)
+            XCTAssertTrue(preArmed, "落到车机热点满 8 s：走兜底自动重关联")
+            clock.advance(by: .milliseconds(200))
+            let sawDisassoc = await waitUntil { !reassociate(notes, "disassociate").isEmpty }
+            XCTAssertTrue(sawDisassoc)
+            await handle.deactivate()
+        }
+
+        // 4. 还没连上就收场了（用户点了停止、连网到点）：之后手机才连上那张网的不踢——那一次已经不在了。
+        do {
+            let clock = VirtualClock()
+            let host = VirtualIAP2Host()
+            let notes = NoteRecorder()
+            let wifiIP = AtomicBox<String?>(nil)
+            let activator = IAP2SameDeviceActivator(
+                transport: host, signer: StubAuthSigner(), localAddress: "127.0.0.1",
+                wifi: carWiFi, clock: clock, timings: bleAuto,
+                currentWiFiAddress: { wifiIP.get() }, notes: notes)
+            let handle = try await activator.activateIAP2(
+                request: SameDeviceActivationRequest(
+                    deviceName: "CastLink", deviceID: "02:43:4C:53:44:01",
+                    controlPort: 7000, prefer: .hd1080p30, usesPersonalHotspot: false))
+            clock.advance(by: .milliseconds(100))
+            let sawFirst = await waitUntil { await host.startSessionCount() == 1 }
+            XCTAssertTrue(sawFirst)
+            let sawDeferred = await waitUntil { !reassociate(notes, "deferred").isEmpty }
+            XCTAssertTrue(sawDeferred)
+            await handle.deactivate()
+            wifiIP.set("192.168.43.2")
+            for _ in 0..<100 {
+                clock.advance(by: .milliseconds(100))
+                try? await Task.sleep(nanoseconds: 1_000_000)
+            }
+            XCTAssertTrue(reassociate(notes, "disassociate").isEmpty, "收场之后不踢")
+            let sent = await host.startSessionCount()
+            XCTAssertEqual(sent, 1, "收场之后也不再发 0x4301")
+        }
+
+        // 5. 普通投屏（不是蓝牙一键开投）离线起投：照旧就此不踢。
+        do {
+            let clock = VirtualClock()
+            let host = VirtualIAP2Host()
+            let notes = NoteRecorder()
+            let wifiIP = AtomicBox<String?>(nil)
+            let activator = IAP2SameDeviceActivator(
+                transport: host, signer: StubAuthSigner(), localAddress: "127.0.0.1",
+                wifi: carWiFi, clock: clock,
+                timings: .forSameDevice(autoReassociate: true, joinsWiFiFirst: false),
+                currentWiFiAddress: { wifiIP.get() }, notes: notes)
+            let handle = try await activator.activateIAP2(
+                request: SameDeviceActivationRequest(
+                    deviceName: "CastLink", deviceID: "02:43:4C:53:44:01",
+                    controlPort: 7000, prefer: .hd1080p30, usesPersonalHotspot: false))
+            clock.advance(by: .milliseconds(100))
+            let sawFirst = await waitUntil { await host.startSessionCount() == 1 }
+            XCTAssertTrue(sawFirst)
+            let sawSkipped = await waitUntil {
+                reassociate(notes, "skipped").contains { $0["reason"] == "not_on_wifi_initially" }
+            }
+            XCTAssertTrue(sawSkipped)
+            XCTAssertTrue(reassociate(notes, "deferred").isEmpty)
+            await handle.deactivate()
+        }
+
+        // 6. 起头时手机已经在一张 Wi‑Fi 上，掉了一下又落回同一个地址（没换成网、或者本来就在车机热点上闪了
+        //    一下）：照样从落回的那一刻起等满 8 s，控制连接还没进来就踢——不是等一个「不一样的地址」等到头。
+        do {
+            let clock = VirtualClock()
+            let host = VirtualIAP2Host()
+            let notes = NoteRecorder()
+            let wifiIP = AtomicBox<String?>("192.168.43.2")
+            let activator = IAP2SameDeviceActivator(
+                transport: host, signer: StubAuthSigner(), localAddress: "127.0.0.1",
+                wifi: carWiFi, clock: clock, timings: bleAuto,
+                currentWiFiAddress: { wifiIP.get() }, notes: notes)
+            let handle = try await activator.activateIAP2(
+                request: SameDeviceActivationRequest(
+                    deviceName: "CastLink", deviceID: "02:43:4C:53:44:01",
+                    controlPort: 7000, prefer: .hd1080p30, usesPersonalHotspot: false))
+            clock.advance(by: .milliseconds(100))
+            let sawFirst = await waitUntil { await host.startSessionCount() == 1 }
+            XCTAssertTrue(sawFirst)
+            let preDrop = await advanceScheduledSteps(
+                2, of: .milliseconds(100), on: clock, waitAfterLast: true)
+            XCTAssertTrue(preDrop)
+            wifiIP.set(nil)
+            clock.advance(by: .milliseconds(100))
+            let sawDeferred = await waitUntil {
+                reassociate(notes, "deferred").contains { $0["reason"] == "network_changing" }
+            }
+            XCTAssertTrue(sawDeferred)
+            let between = await advanceScheduledSteps(
+                10, of: .milliseconds(100), on: clock, waitAfterLast: true)
+            XCTAssertTrue(between)
+
+            wifiIP.set("192.168.43.2")
+            let beforePre = clock.scheduledCount
+            let watched = await advanceScheduledSteps(81, of: .milliseconds(100), on: clock)
+            XCTAssertTrue(watched)
+            let preArmed = await waitForNewTimer(.milliseconds(200), on: clock, after: beforePre)
+            XCTAssertTrue(preArmed, "落回原来那张网满 8 s：走兜底自动重关联")
+            clock.advance(by: .milliseconds(200))
+            let sawDisassoc = await waitUntil { !reassociate(notes, "disassociate").isEmpty }
+            XCTAssertTrue(sawDisassoc)
             await handle.deactivate()
         }
     }

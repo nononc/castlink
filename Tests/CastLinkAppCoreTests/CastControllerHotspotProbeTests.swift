@@ -97,7 +97,7 @@ final class CastControllerHotspotProbeTests: XCTestCase {
         ///   - waits: 连「等它收了场才回来」的那个口子也接上（`HotspotFlow.askCarAndWait`，控制器自己去叫的那一种）。
         init(
             phone: LocalAddress = CastControllerHotspotProbeTests.onTheCarsNetwork, asksCar: Bool = true,
-            reformats: Bool = true, waits: Bool = false
+            reformats: Bool = true, waits: Bool = false, keepAlive: (any CastKeepAlive)? = nil
         ) {
             world = World(reformats: reformats, picturesLater: true)
             addresses = VirtualLocalAddresses([phone])
@@ -122,6 +122,7 @@ final class CastControllerHotspotProbeTests: XCTestCase {
                 applies: { _ in script.applies }, hasSavedHotspot: { _ in script.hasSaved }, askCar: askCar,
                 stopAsking: { script.stopAsking() }, askCarAndWait: askCarAndWait)
             environment.castBegan = { script.castBegan() }
+            environment.keepAlive = keepAlive
             controller = CastController(environment)
         }
 
@@ -234,6 +235,50 @@ final class CastControllerHotspotProbeTests: XCTestCase {
         XCTAssertNil(snapshot.session)
         XCTAssertEqual(snapshot.lastFailure?.reason, .phoneDidNotConnect)
         XCTAssertEqual(snapshot.failedPeer?.id, Self.car.id)
+        rig.sink.releaseConnects()
+    }
+
+    /// 「在后台开始投屏」起的那一回里试投到点、转去经蓝牙向车机要：试投收场的那一下保活跟着收了，可接着还要
+    /// 在后台向车机要热点——把保活再点起来（`shortcut.probe state=held_again`），不然进程几秒里就被挂起。
+    func testInABackgroundRunTheKeepAliveIsHeldAgainWhenATimedOutProbeGoesOnToAskTheCar() async throws {
+        final class KeepAlive: CastKeepAlive, @unchecked Sendable {
+            private let lock = NSLock()
+            private var entries: [String] = []
+            var calls: [String] { lock.withLock { entries } }
+            func castWillStart() async { lock.withLock { entries.append("willStart") } }
+            func castDidEnd() async { lock.withLock { entries.append("didEnd") } }
+            func appDidEnterBackgroundWhileCasting() async -> Bool { true }
+            func appWillEnterForegroundWhileCasting() async {}
+        }
+        let keepAlive = KeepAlive()
+        let rig = Rig(keepAlive: keepAlive)
+        // 这台车以前投成过（那时名下存着热点），用户停了；之后名下不存着了。
+        rig.script.setSaved(true)
+        await rig.controller.startDiscovery()
+        try await waitUntil("车机出现在列表里") { await rig.controller.snapshot.receivers.rows.count == 1 }
+        await rig.controller.cast(to: try unwrap(await rig.controller.snapshot.receivers.rows.first))
+        let world = rig.world
+        try await waitUntil("内容源起来了") { world.captures.latestSource?.isStarted == true }
+        try await world.emitFrame(0)
+        try await waitUntil("出画面了") { isStreaming(await rig.controller.snapshot) }
+        await rig.controller.stopCasting()
+        try await waitUntil("前提：那一次收场、保活收了") { keepAlive.calls == ["willStart", "didEnd"] }
+        rig.script.setSaved(false)
+
+        await rig.controller.applicationDidEnterBackground()
+        rig.sink.holdConnects()
+        let answer = await rig.controller.castInBackgroundForShortcut()
+        XCTAssertEqual(answer, .started, "车机在列表里、名下没存着：试投")
+        try await waitUntil("试投的内容源起来了") {
+            world.captures.count == 2 && world.captures.latestSource?.isStarted == true
+        }
+        try rig.source().report(SourceActivity(hasAskedPhone: true))
+        try await waitUntil("发出去了：开始掐表") { rig.probes.last == "state=asked limitMs=3000" }
+        rig.world.clock.advance(by: .seconds(3))
+        try await waitUntil("到点：收掉这一次，经蓝牙向车机要") { rig.script.asks == 1 }
+        try await waitUntil("保活收了又点起来") { keepAlive.calls.suffix(2) == ["didEnd", "willStart"] }
+        let holds = world.notes.notes(about: "shortcut.probe").map { $0["state"] }
+        XCTAssertTrue(holds.contains("held_again"), "\(holds)")
         rig.sink.releaseConnects()
     }
 

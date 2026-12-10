@@ -1,0 +1,6 @@
+"开始投屏" = "Start Casting";
+"向上次使用的车机开始投屏。" = "Starts casting to the car used last.";
+"后台保活试验" = "Background Keep-Alive Test";
+"在后台开启静音保活 2 分钟并记入诊断信息，用于验证能否在后台开始投屏。" = "Keeps the app alive in the background with silent audio for 2 minutes and notes it in the diagnostics, to verify whether casting can start in the background.";
+"在后台开始投屏" = "Start Casting in Background";
+"不打开 CastLink，在后台向上次使用的车机开始投屏；手机锁定时也可运行。" = "Starts casting to the car used last in the background, without opening CastLink. It also runs while the phone is locked.";

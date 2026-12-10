@@ -56,6 +56,20 @@ public enum SettingsRoute: Hashable, Sendable {
     case experiments
     /// 「实验功能」里几选一的那一项，带着它的标识。
     case experimentChoice(String)
+    /// 「快捷指令」：建自动化的步骤那一页。
+    case shortcuts
+}
+
+/// 「快捷指令」里的一个操作运行一次之后交回去的：那一句话，和算不算没办成。没办成的由「快捷指令」把这一句
+/// 当原因显示出来；办成了的只把这一句当结果交回，不弹（自动化在跑的时候不打扰）。
+public struct ShortcutReply: Equatable, Sendable {
+    public let line: String
+    public let failed: Bool
+
+    public init(line: String, failed: Bool) {
+        self.line = line
+        self.failed = failed
+    }
 }
 
 /// SwiftUI 那层唯一的状态来源：订阅 `CastController.snapshots`、按节拍刷新、转发用户操作。
@@ -396,8 +410,6 @@ public final class CastViewModel: ObservableObject {
         actions.send { await controller.applicationWillEnterForeground() }
     }
 
-    /// 根视图出现时场景已经在前台（或后台）：`.onChange(of: scenePhase)` 不报初始值，不补的话这一次启动一条前后台记录都没有，
-    /// 下一次启动的 `app.previous_exit … state=` 也就说不出来。只补这一笔，不动控制器（`start()` 已经在找）。
     /// 手机此刻的深浅色：接收端没报过昼夜时，车载界面跟着它。值没变控制器不重发，界面出现、
     /// 变了、回到前台时都可以调。
     public func noteAppearance(dark: Bool) {
@@ -410,6 +422,13 @@ public final class CastViewModel: ObservableObject {
         diagnostics?.recorder.launchedInactive()
     }
 
+    /// 根视图出现时场景已经在前台（或后台）：`.onChange(of: scenePhase)` 不报初始值，不补的话这一次启动一条
+    /// 前后台记录都没有，下一次启动的 `app.previous_exit … state=` 也就说不出来。
+    ///
+    /// 已经在前台的那一种还告诉控制器一声「到前台了」（引导没走完时不说，和 `sceneBecameActive` 一样）：进程
+    /// 可能是系统在后台叫起来运行「快捷指令」里的操作的，窗口后到——控制器那一头记着「照那个操作的规矩在后台
+    /// 办事」，要有这一声才知道人已经在看着 App。平常启动多说这一声不碍事（找车机开得好好的，控制器只重读
+    /// 本机地址）。在后台的那一种不动控制器。
     public func noteLaunchScene(foreground: Bool) {
         guard !launchSceneNoted else { return }
         launchSceneNoted = true
@@ -417,6 +436,9 @@ public final class CastViewModel: ObservableObject {
         inForeground = foreground
         updateScreenWake()
         updateTicking(restart: true)
+        guard foreground, onboarding == nil else { return }
+        let controller = self.controller
+        actions.send { await controller.applicationWillEnterForeground() }
     }
 
     /// 退到后台：记一笔（广播期间 App 多半在后台，诊断记录里要看得出那一段 App 不在）；
@@ -767,6 +789,25 @@ public final class CastViewModel: ObservableObject {
     /// 首页摆不摆「添加车机」那一行：组合根接了带着热点去连的那条路才摆。
     public var addsCars: Bool { asksCarForHotspot }
 
+    /// 首页此刻的样子（`CastPresentation.castHome`）。首页照它画；详情页拿同一份去认蓝牙那一头正办着的那一组
+    /// 说的是不是它那一台（`CastPresentation.bluetoothAsk(inDetailsOf:rowID:carKey:at:)`）。
+    public var castHome: CastHome {
+        presentation.castHome(
+            snapshot, receiverProtocol: snapshot.selectedReceiverProtocol,
+            manualProtocols: manualProtocols, order: homeOrder, savedWiFi: savedWiFi,
+            wifiSavedAfter: wifiSavedAfter, waitedForInCar: waitedForInCar,
+            showsPreview: previewOverride, canImportCertificate: certificateImporter != nil,
+            importingCertificate: certificateImport, readingCertificate: certificateReading)
+    }
+
+    /// 首页上车机那几组合在一起摆什么（`CastPresentation.carsAtHome`），同上。
+    public func carsAtHome(_ home: CastHome) -> BluetoothCarHome {
+        presentation.carsAtHome(
+            bluetoothCarConnection, name: bluetoothCarName, home: home, snapshot: snapshot,
+            bluetooth: bluetoothAvailability, savedWiFi: hotspotsOnRecord,
+            addsCars: addsCars, order: carTableOrder)
+    }
+
     /// 「添加车机」表单里的「开始投屏」：带着填的那一组去连、在那张网上找到车机就投；热点在找到它的那一下由
     /// 控制器记到它名下（`CastController.castToANewCar`），这里什么都不存。找到之前首页那一行叫什么由展示层给
     /// （`CastPresentation.newCarRequest`：不是填的热点名称）。
@@ -962,6 +1003,47 @@ public final class CastViewModel: ObservableObject {
         var settings = snapshot.settings
         settings.experiments.choose(id, option)
         update(settings)
+    }
+
+    /// 「快捷指令」里的「开始投屏」运行了一次：问控制器（`CastController.castForShortcut()`），交回要回给
+    /// 「快捷指令」的那一句，和这一次算不算没办成。
+    ///
+    /// 没有投屏在办的时候，界面这一头和用户点「开始投屏」一样收拾：回到投屏那一栏（进度在那里）、图表重记、
+    /// 之前等证书存好 / 等 Wi‑Fi 读完再投的那一下不算了。已经有投屏的不动（控制器会答「正在投屏」「正在连接」）。
+    /// 不记「刚点过开始」（`startTappedAt`）：没有手指落在那个按钮上，紧跟着点的「停止投屏」是真的。
+    /// 问控制器的那一句排在别的操作后面（`OrderedActions`）：先点的停止、先到的前后台那一声都在它前面办完。
+    public func castForShortcut() async -> ShortcutReply {
+        tidyUpForAShortcutCast()
+        let controller = self.controller
+        let answer = await actions.run { await controller.castForShortcut() }
+        return ShortcutReply(line: copy.shortcutAnswer(answer), failed: answer.isFailure)
+    }
+
+    /// 「快捷指令」里的「在后台开始投屏」运行了一次（不把 App 带到前台的那个操作）：问控制器
+    /// （`CastController.castInBackgroundForShortcut()`），答的那一句和「开始投屏」是同一套。界面这一头的收拾也
+    /// 一样——人之后打开 App，看到的是投屏那一栏和这一次的进度。
+    public func castInBackgroundForShortcut() async -> ShortcutReply {
+        tidyUpForAShortcutCast()
+        let controller = self.controller
+        let answer = await actions.run { await controller.castInBackgroundForShortcut() }
+        return ShortcutReply(line: copy.shortcutAnswer(answer), failed: answer.isFailure)
+    }
+
+    private func tidyUpForAShortcutCast() {
+        guard snapshot.session == nil else { return }
+        forgetCastAfterCertificate()
+        history.removeAll()
+        historyOwner = nil
+        tab = .cast
+        castAfterWiFiRead.cancel()
+    }
+
+    /// 「快捷指令」里的「后台保活试验」：叫控制器起一遍（`CastController.probeKeepAliveForShortcut()`），交回
+    /// 要回给「快捷指令」的那一句。
+    public func probeKeepAliveForShortcut() async -> ShortcutReply {
+        let controller = self.controller
+        let answer = await actions.run { await controller.probeKeepAliveForShortcut() }
+        return ShortcutReply(line: copy.shortcutProbeAnswer(answer), failed: answer.isFailure)
     }
 
     /// 首页此刻按设置（或调试参数覆盖）是不是开着预览。

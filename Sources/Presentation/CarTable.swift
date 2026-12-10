@@ -280,8 +280,8 @@ extension CastPresentation {
                         car, name: name, heard: heardIt, searched: searched, why: why, busy: busy)
                     groups.append((group(car, idle.card), idle.saysNotFound))
                 } else {
-                    // 没在网络上发现的那一台：用它的名字，没成之后的「重试」走按车机开投那条路；没成停着的时候
-                    // 名字那一行点进它的车机页（办着的时候不给进）。
+                    // 没在网络上发现的那一台：用它的名字，没成之后的「重试」走按车机开投那条路；名字那一行点进
+                    // 它的车机页，办着的时候也进得去（那一页顶上说这一组此刻那一句，`castDetail` 的 `asking`）。
                     // 那一组进来之前可能并过清单里的另一行（名字、点进哪一次的详情都是那一行的）：只留那一句、
                     // 状态、按钮和页脚。
                     // 按车机开投只对记着的车机：没记过的那一项（那一次投屏起头时还不知道是哪一台车机，占着暂定的
@@ -305,6 +305,8 @@ extension CastPresentation {
                         named = named.fillingHotspot(
                             for: carNotFound || onRecord ? nil : receiverRow(for: car))
                         if let key = car.settingsKey { named = named.openingCar(key) }
+                    } else if named.action == .stop, let key = car.settingsKey {
+                        named = named.openingCar(key)
                     }
                     groups.append((group(car, named), false))
                 }

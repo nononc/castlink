@@ -694,6 +694,36 @@ final class CastControllerReceiverReturnTests: XCTestCase {
         await controller.stopCasting()
     }
 
+    /// 同样是熄火下车、App 被挂起、过了期限——可下一回不是人打开 App，是「快捷指令」在后台运行「在后台开始
+    /// 投屏」（连上车的蓝牙触发的自动化）：没有「回到前台」那一步来收那一次早该收场的投屏。操作自己先照墙上的
+    /// 钟把它收掉，再照常办；不然答的是「正在连接」、什么都不做，那只闹钟又要等进程再活满剩下的时间才响
+    /// ——进程多半先被挂起了，下一回、再下一回都卡在这里。打开 App 的那个操作一样先收（它随后还有回到前台
+    /// 那一步，只是不该先答一句「正在连接」）。
+    func testTheShortcutsSettleACastWhoseReceiverHasBeenAwayPastTheLimitBeforeAnswering() async throws {
+        for inBackground in [true, false] {
+            let rig = Rig()
+            try await rig.castUntilPicture()
+            await rig.controller.applicationDidEnterBackground()
+            try await rig.loseTheLink()
+            let (controller, world) = (rig.controller, rig.world)
+
+            rig.wall.advance(minutes: 3)
+            let answer =
+                inBackground
+                ? await controller.castInBackgroundForShortcut() : await controller.castForShortcut()
+            XCTAssertNotEqual(answer, .connecting, "那一次早该收场了：不照它答（后台 \(inBackground)）")
+            XCTAssertNotEqual(answer, .casting)
+            let end = try XCTUnwrap(rig.ends.first, "那一次当场收掉了（后台 \(inBackground)）")
+            XCTAssertEqual([end["cause"], end["why"]], ["receiverDidNotReturn", "limit"])
+            XCTAssertEqual(rig.clock.now().nanos, 0, "程序的钟一下没走：不是那只闹钟收的")
+            XCTAssertEqual(world.notes.notes(about: "cast.end").count, 1)
+            // 后台那个操作：收掉之后这一回照「没有投屏在办」起头——保活那一段照点（这里没接保活，记的是没点成）。
+            XCTAssertEqual(
+                world.notes.notes(about: "shortcut.probe").isEmpty, !inBackground, "后台 \(inBackground)")
+            await controller.stopCasting()
+        }
+    }
+
     /// 回到前台、按墙上的钟定了「等过了期限，到此为止」的那一步里，这一次投屏正好自己结束了（内容源自己
     /// 收了）：结局是先定下的那一个——「接收端没有再连回来」，只记一笔。
     ///

@@ -57,6 +57,10 @@ public struct BluetoothProbeScript: Sendable {
     public var notThese: [BluetoothCarMarks] = []
     /// 点了名的那一回才有用：点名的那一台没听到时许不许退（`BluetoothCarAim.mayStandIn`）。
     public var mayStandIn = true
+    /// 这一回是许了在后台起的（`BluetoothCarConnector.permitTheNextAskInBackground()`；起的那一刻 App 在不在
+    /// 前台都算）：系统在后台只给带着服务号的那种听法，通道照车机广播里带的那几个服务号听
+    /// （`BluetoothSurveyLog.defaultCarAdvertisedServices`）。连接器在开通道前填。
+    public var listensInBackground = false
 
     public init(
         steps: [Step], makeReader: @escaping @Sendable () -> any BluetoothProbeReader,

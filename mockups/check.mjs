@@ -1687,7 +1687,7 @@ try {
     '车机上的投屏应用开了：还是那一行、位置没动，能投了（开着自动连接时直接开投）', JSON.stringify([flow, noCarTop]));
   // ---------- 上次用的那一台没找到，也进得了它的详情（= BluetoothCarCard.detailCarKey + CastRoute.carDetails） ----------
   // 那一组的名字那一行点进这一台车机的详情：顶上只说「未在投屏」、没有按钮（开始投屏在首页那一组）；下面是它名下的设置——
-  // 车机热点、屏幕 DPI 照它的键读写，不用先开始投屏、车不在跟前也改得了。办着的时候那一行不给进
+  // 车机热点、屏幕 DPI 照它的键读写，不用先开始投屏、车不在跟前也改得了。办着的时候那一行也点得进（见下）
   const awayDetail = async () => JSON.parse(await page.eval(`JSON.stringify((() => {
     const groups = [...document.querySelectorAll('#ios .content .group')], face = groups.find((g) => g.querySelector('.gh')?.innerText.trim() === '车载界面');
     return { title: document.querySelector('#ios .nav-title')?.innerText.trim() ?? null, back: document.querySelector('#ios [data-act="back"]')?.innerText.trim() ?? null,
@@ -1737,12 +1737,31 @@ try {
   await click(`#ios [data-act="back"]`, '返回首页');
   flow = await netGroup();
   check(flow?.text === '上次连接' && flow.button === '开始投屏' && flow.car === carKey, '返回首页：那一组照旧，从头到尾没开始过投屏', JSON.stringify(flow));
-  // 办着的时候（点了「开始投屏」，正请系统去连它的热点）名字那一行不给进
+  // 办着的时候（点了「开始投屏」，正经蓝牙找它、向它要热点，或者正请系统去连它的热点）名字那一行也点得进
+  // （= 办着的那一组的 BluetoothCarCard.detailCarKey）：车机不在跟前时那一行一直是「正在通过蓝牙查找车机」，这期间它名下的
+  // 设置要看得到、改得了。那一页顶上和首页那一行同一句、给「停止投屏」（= castDetail 的 asking）；「删除此车机」灰着
   await manualReconnect();
   await soft(click(`#ios .content [data-act="join-cast"]`, '上次用的那一台的「开始投屏」'));
   await sleep(300);
+  // 虚拟钟停住：下面比的是同一刻首页那一行和那一页顶上各写什么
+  await page.eval(`(() => { speed = 0; return 0; })()`);
   flow = await netGroup();
-  check(flow?.button === '停止投屏' && flow.car === null && flow.plain === true && flow.chevron === false, '正在办：名字那一行不是能点进去的', JSON.stringify(flow));
+  check(flow?.button === '停止投屏' && flow.car === carKey && flow.plain === false && flow.chevron === true, '正在办：名字那一行照样点得进这一台车机的详情', JSON.stringify(flow));
+  await soft(click(nameRow, '正在办的那一台的名字那一行'));
+  away = await awayDetail();
+  const deleteWhileBusy = await page.eval(`(() => { const b = document.querySelector('#ios [data-act="delete-car"]'); return b ? JSON.stringify([b.disabled, b.closest('.group')?.querySelector('.gf')?.innerText.trim() ?? '']) : null; })()`);
+  check(eq([away.title, away.back, away.head, away.buttons, away.stack, away.car], ['我的车', '投屏', flow?.text, ['停止投屏'], 'session', carKey])
+    && away.rows?.length === 3 && away.rows[1][2] === true && away.rows[2][2] === true && deleteWhileBusy === JSON.stringify([true, '正在连接或投屏时无法删除。']),
+    '正在办时点进去：顶上和首页那一行同一句、给「停止投屏」；它名下的车机热点、屏幕 DPI 照样点得开；「删除此车机」灰着', JSON.stringify([away, deleteWhileBusy, flow?.text]));
+  // 紧跟着「开始投屏」点到的「停止投屏」不当真：过了那一秒再点
+  await page.eval(`(() => { live.advance(800); live.emit(); return 1; })()`);
+  await soft(click(`#ios .content [data-act="join-cancel"]`, '那一页上的「停止投屏」'));
+  away = await awayDetail();
+  check(eq([away.head, away.buttons, away.stack], ['未在投屏', [], 'session']) && (await page.eval(`live.ui.joining == null && live.snap.session == null`)) === true,
+    '在那一页点「停止投屏」：这一回停了，人还在这一页，顶上回到「未在投屏」', JSON.stringify(away));
+  await soft(click(`#ios [data-act="back"]`, '返回首页'));
+  flow = await netGroup();
+  check(flow?.button === '开始投屏' && flow.car === carKey, '返回首页：那一组回到没在办的样子', JSON.stringify(flow));
   // ---------- 存着热点、车机不在跟前：等满时限没连上——「未找到车机」，只有「重试」（= CastFailure.Reason.carNotFound） ----------
   // 车机这一回哪里都没露面（网络上没找到、蓝牙里也没听到），人多半不在车旁边：不说热点有问题，不给「填写热点名称和密码」
   // （存着的那一份多半是对的），页脚不叫人去系统设置里连热点。等的那一段照旧说「正在连接车机热点」；车机在跟前的照旧连得上
@@ -3398,6 +3417,39 @@ try {
   await soft(page.waitFor(`document.querySelectorAll('#ios .experiments-group .experiment-row').length === 6`, { what: '自己摆的那一项拿掉之后那一页照表重画了', timeout: 10000 }));
   exper = await experiments();
   check(exper?.rows.length === 6 && eq(exper.rows.map((r) => r.on), [false, false, false, false, true, false]) && exper.rows.every((r) => r.value == null), '自己摆的那一项拿掉之后：还是那六个开关', JSON.stringify(exper?.rows.map((r) => [r.title, r.on, r.value])));
+  // 设置页「快捷指令」那一行（= SettingsView.shortcutsSection + ShortcutsPage）：在「声音」那一组下面，一行、下面一句说明、没有开关；
+  // 点进去最上面一句说明，前台投屏、后台投屏各一组（组头是名字和一句它是什么，下面编了号的六步，只差第五步选哪个操作），
+  // 最后一句补充和系统给的「在快捷指令中打开」；小标题，返回是「设置」。「实验功能」页里没有它
+  const noGuideUnderExperiments = await page.eval(`!document.querySelector('#ios .shortcut-guide-entry') && !document.querySelector('#ios .shortcuts-entry')`);
+  check(noGuideUnderExperiments === true, '「实验功能」页里没有「快捷指令」那一行（它不是实验项）', JSON.stringify(noGuideUnderExperiments));
+  await click(`#ios [data-act="back"]`, '返回设置');
+  const shortcutsEntry = await page.eval(`(() => { const g = document.querySelector('#ios .shortcuts-entry'); if (!g) return null;
+    return { rows: [...g.querySelectorAll('.row')].map((r) => r.querySelector('.t')?.innerText.trim()), footer: g.querySelector('.gf')?.innerText.trim() ?? null,
+      switches: g.querySelectorAll('.switch').length, afterAudio: g.previousElementSibling?.classList.contains('audio-setting-group') ?? false }; })()`);
+  check(!!shortcutsEntry && eq(shortcutsEntry.rows, ['快捷指令']) && shortcutsEntry.footer === '可在「快捷指令」中运行「开始投屏」或「在后台开始投屏」，也可创建自动化在上车时自动开始投屏。'
+    && shortcutsEntry.switches === 0 && shortcutsEntry.afterAudio === true,
+    '设置页「声音」下面有一组「快捷指令」：一行、下面一句说明、没有开关', JSON.stringify(shortcutsEntry));
+  await click(`#ios .shortcuts-entry .row`, '「快捷指令」那一行');
+  const guidePage = await page.eval(`(() => ({ title: document.querySelector('#ios .nav-title')?.innerText.trim(), back: document.querySelector('#ios [data-act="back"]')?.innerText.trim() ?? null,
+    stack: live.ui.settingsStack.join('>'), large: !!document.querySelector('#ios .nav-large'),
+    intro: document.querySelector('#ios .shortcut-guide-intro .t')?.innerText.trim() ?? null,
+    ways: [...document.querySelectorAll('#ios .shortcut-guide')].map((g) => ({ id: g.dataset.way, title: g.querySelector('.guide-way-title')?.innerText.trim() ?? null,
+      summary: g.querySelector('.guide-way-summary')?.innerText.trim() ?? null,
+      steps: [...g.querySelectorAll('.guide-step')].map((r) => r.querySelector('.guide-number').innerText.trim() + ' ' + r.querySelector('.t').innerText.trim()) })),
+    footer: document.querySelector('#ios .shortcut-guide-open .guide-note')?.innerText.trim() ?? null,
+    open: document.querySelector('#ios .shortcut-guide-open .shortcuts-link')?.innerText.trim() ?? null }))()`);
+  const guideSteps = (action) => ['1. 打开「快捷指令」，轻点底部的「自动化」。', '2. 轻点右上角的加号，新建自动化。', '3. 选择「蓝牙」，并选择车辆的蓝牙设备。', '4. 选择「立即运行」。',
+    `5. 添加操作，搜索 CastLink，选择「${action}」。`, '6. 轻点「完成」。'];
+  check(guidePage.title === '快捷指令' && guidePage.back === '设置' && guidePage.stack === 'shortcuts' && guidePage.large === false
+    && guidePage.intro === '在「快捷指令」中创建自动化后，手机连接车辆蓝牙时将自动开始投屏。有前台投屏和后台投屏两种方式，选用一种即可。'
+    && eq(guidePage.ways.map((w) => w.id), ['foreground', 'background']) && eq(guidePage.ways.map((w) => w.title), ['前台投屏', '后台投屏'])
+    && eq(guidePage.ways.map((w) => w.summary), ['运行「开始投屏」：打开 CastLink 并开始投屏。手机锁定时，需先解锁。', '运行「在后台开始投屏」：不打开 CastLink，在后台开始投屏。手机锁定时也可运行。'])
+    && eq(guidePage.ways[0]?.steps, guideSteps('开始投屏')) && eq(guidePage.ways[1]?.steps, guideSteps('在后台开始投屏'))
+    && guidePage.footer === '触发条件也可选择「无线局域网」并选择车机热点。' && guidePage.open === '在快捷指令中打开',
+    '「快捷指令」那一页：一句说明，前台投屏、后台投屏各一组（名字、一句它是什么、编了号的六步），一句补充，最下面是「在快捷指令中打开」；小标题，返回是「设置」', JSON.stringify(guidePage));
+  await click(`#ios [data-act="back"]`, '返回设置');
+  await click(`#ios .experiments-entry .row`, '再进「实验功能」');
+  await soft(page.waitFor(`document.querySelectorAll('#ios .experiments-group .experiment-row').length === 6`, { what: '回到「实验功能」那一页', timeout: 10000 }));
   // 「Siri 使用车机麦克风」靠投屏的声音（= CastPresentation.experimentRows 里置灰的那一种）：「投屏时传输声音」关着时这一行置灰——
   // 标题、说明、开关都灰着，开关照存着的值画、拨不动，说明整句换成为什么用不了；别的项照常。声音开回来就恢复
   const siriRow = async () => (await experiments())?.rows.find((r) => r.title === 'Siri 使用车机麦克风' || r.title === 'Use Car Microphone for Siri') ?? null;
@@ -4297,16 +4349,16 @@ try {
   await page.eval(`(() => { live.advance(12000); live.emit(); return 1; })()`);
   await painted();
   const casting = (await carTable())[0];
-  check(eq([asking.sub, asking.links, asking.buttons, asking.opens], ['正在获取车机热点', ['bluetooth*'], ['停止投屏'], false])
+  check(eq([asking.sub, asking.links, asking.buttons, asking.opens], ['正在获取车机热点', ['bluetooth*'], ['停止投屏'], true])
     && /^正在连接车机热点（\d+ \/ 30 秒）$/.test(joining.sub) && eq([joining.links, joining.buttons], [['wifi*'], ['停止投屏']])
     && casting.sub.startsWith('正在投屏') && eq([casting.links, casting.buttons], [['wifi*'], ['停止投屏']]),
-    '车机表：点了之后那一行原地换字——经蓝牙要热点时蓝牙图标点亮，连它的热点、投着时 Wi‑Fi 图标点亮', JSON.stringify([asking, joining, casting]));
+    '车机表：点了之后那一行原地换字——经蓝牙要热点时蓝牙图标点亮，连它的热点、投着时 Wi‑Fi 图标点亮；办着的时候那一行照样点得进', JSON.stringify([asking, joining, casting]));
   // 一次只办一台：一台正带着热点去连 / 正经蓝牙要热点 / 正投着，别的车机留在表里、按钮是灰的，那一句不下「未发现」的结论
   await tableFrozen('carlist-joining');
   table = await carTable();
   check(eq(column(table, 'name'), ['我的车', '旅行车', '皮卡']) && eq(column(table, 'sub').slice(0, 2), ['上次连接', '未在投屏'])
-    && eq(column(table, 'buttons'), [['开始投屏（灰）'], ['开始投屏（灰）'], ['停止投屏']]) && eq(table[2].links, ['wifi*']) && table[2].opens === false,
-    '车机表 · 正在连一台的热点：别的车机的按钮是灰的，正在办的那一行点不进去', JSON.stringify(table));
+    && eq(column(table, 'buttons'), [['开始投屏（灰）'], ['开始投屏（灰）'], ['停止投屏']]) && eq(table[2].links, ['wifi*']) && table[2].opens === true,
+    '车机表 · 正在连一台的热点：别的车机的按钮是灰的，正在办的那一行照样点得进（那一页顶上说它此刻那一句）', JSON.stringify(table));
   // 连上了、它在网络上露面了：这一行上到搜到的那一段（别的按钮这时都是灰的），接着投
   await page.eval(`(() => { live.advance(12000); live.emit(); return 1; })()`);
   await painted();

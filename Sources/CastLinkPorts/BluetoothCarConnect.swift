@@ -333,6 +333,11 @@ public final class BluetoothCarConnector: BluetoothCarConnecting, @unchecked Sen
     /// 问车机，而它那一头晚一步才知道退了后台——起了就没人收，进程一被挂起就把车机的蓝牙占着。
     /// 在这里记着，和那一下收场同一把锁：先叫的被收掉，后叫的不起。
     private var inForeground = true
+    /// 紧接着的那一回许在后台起（`permitTheNextAskInBackground()`）。只管一回，`begin` 里用掉。
+    private var permitsBackground = false
+    /// 许了在后台起的那一回是第几号；没有为 nil。交给通道的脚本里带着（`BluetoothProbeScript.listensInBackground`）；
+    /// 它正办着时「退到后台了」那一声不收它（`leftForeground()`）。
+    private var backgroundAttempt: Int?
     /// 记录是在状态锁里记的（和改状态同一下）：几处同时改时，记录的先后就是状态改的先后；记一笔不回头叫这里，
     /// 也不叫醒谁。
     /// 往外报用的。报的那一下不拿着状态锁（`StateBroadcast` 开头说的：往流里送东西会去叫醒消费方，和消费方被
@@ -481,7 +486,13 @@ public final class BluetoothCarConnector: BluetoothCarConnecting, @unchecked Sen
     ///
     /// 从这一下起到 `cameToForeground()`，再来叫 `connect()` / `connectEvenIfNotHeard()` 的不起（见 `inForeground`）。
     public func leftForeground() {
-        lock.withLock { inForeground = false }
+        let permittedIsUnderWay = lock.withLock { () -> Bool in
+            inForeground = false
+            guard case .working = state else { return false }
+            return backgroundAttempt == attempt
+        }
+        // 许了在后台起的那一回正办着：不收它，它那条连接也不放（见 `permitTheNextAskInBackground()`）。
+        guard !permittedIsUnderWay else { return }
         stop(why: "background")
         dismiss(keepingWhatWasAskedForAListedCar: false)
         // 留着的那一条：正投着的不放（进程因为投屏活着，之后收场时还管得了它，`castEnded()`）；没在投的放手——
@@ -519,11 +530,32 @@ public final class BluetoothCarConnector: BluetoothCarConnecting, @unchecked Sen
         if unused { ends() }
     }
 
+    /// 紧接着的那一回（`connect()` / `connectEvenIfNotHeard()` / `connectEvenIfNotHeardAndWait()`）App 不在前台
+    /// 也起：「快捷指令」里不打开 App 的那个操作要在后台经蓝牙向车机要热点，说完这一声再叫。只管一回——那一回
+    /// 起没起来都清掉（和 `aim` 一样）。
+    ///
+    /// 许了的那一回：
+    /// - 交给通道的脚本里带着 `listensInBackground`（系统在后台只给带着服务号的那种听法），记录里 `state=started`
+    ///   那一笔多一个 `background=1`。**不看连接器此刻以为在不在前台**：这一声只有那个操作会说，它运行时 App
+    ///   多半真的在后台，而系统那一声「退到后台了」可能还没到这里；点着服务号的听法在前台也听得到车机。
+    /// - 办着的时候「退到后台了」那一声不收它（`leftForeground()`）：它本来就是许在后台办的。用户点停止、照平常
+    ///   那样开投了，照旧收。App 真的到过前台之后（`cameToForeground()`）它就是平常的一回，再离开照旧收。
+    /// - 进程要活到这一回办完，由叫的那一方管（那个操作先把保活点起来）；这里不向系统要后台时间。
+    public func permitTheNextAskInBackground() {
+        lock.withLock { permitsBackground = true }
+    }
+
     /// App 在前台：从这一下起又可以起蓝牙连接。和 `leftForeground()` 成对；组合根漏叫的话，退过一次后台之后
     /// 这条路就再也不起了。所以组合根有两处叫它，互不依赖：回到前台的那一声通知；每回问要不要听一轮蓝牙时，
     /// 系统说 App 此刻是活动的（`testTheCompositionRootWiresTheWholeWay` 拿源码文字钉着这两句）。多叫不碍事。
+    ///
+    /// 许了在后台起的那一回正办着的：从这一下起它就是平常的一回（`backgroundAttempt` 清掉）——人已经在看着
+    /// App，之后再离开，照平常那样当场收（`leftForeground()`）。
     public func cameToForeground() {
-        lock.withLock { inForeground = true }
+        lock.withLock {
+            inForeground = true
+            backgroundAttempt = nil
+        }
     }
 
     /// 照平常那样开投了——用户点了之后的那几秒里车机在网络上露了面，上次用的那一台自动连上了，或者用户点了
@@ -738,10 +770,13 @@ public final class BluetoothCarConnector: BluetoothCarConnecting, @unchecked Sen
     private func open(attempt mine: Int) {
         let made = makeScript { [weak self] answer in self?.answered(answer, attempt: mine) }
         guard var script = made else { return fail(.interrupted, ending: "noScript", attempt: mine) }
-        let named = lock.withLock { attempt == mine ? wanted : nil }
+        let (named, inBackground) = lock.withLock {
+            (attempt == mine ? wanted : nil, backgroundAttempt == mine)
+        }
         script.only = named?.only
         script.notThese = named?.notThese ?? []
         script.mayStandIn = named?.mayStandIn ?? true
+        script.listensInBackground = inBackground
         let run = BluetoothProbeRun(
             script: script, notes: notes, clock: clock, limits: limits,
             askedAgain: { [weak self] _ in self?.carIsStillWorking(attempt: mine) },
@@ -778,8 +813,11 @@ public final class BluetoothCarConnector: BluetoothCarConnecting, @unchecked Sen
         defer { lock.unlock() }
         let only = aimed
         aimed = nil
-        // App 不在前台：不起（见 `inForeground`）。那一行什么都不变；记一笔，好知道有人来叫过。
-        guard inForeground else {
+        let permitted = permitsBackground
+        permitsBackground = false
+        // App 不在前台：不起（见 `inForeground`）。那一行什么都不变；记一笔，好知道有人来叫过。许了在后台起的
+        // 那一回照起（`permitTheNextAskInBackground()`）。
+        guard inForeground || permitted else {
             notes.note(Self.topic, ["state": "not_started", "why": "background"])
             return nil
         }
@@ -807,6 +845,9 @@ public final class BluetoothCarConnector: BluetoothCarConnecting, @unchecked Sen
         if !heardAny { fields.append(.init("heard", "0")) }
         // 点了名的那一种多带一个 `named=1`（是哪一台不进记录）。
         if only != nil { fields.append(.init("named", "1")) }
+        // 许了在后台起的那一回多带一个 `background=1`。
+        backgroundAttempt = permitted ? attempt : nil
+        if permitted { fields.append(.init("background", "1")) }
         notes.record(DiagnosticNote(topic: Self.topic, fields: fields))
         return attempt
     }

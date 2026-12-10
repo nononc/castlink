@@ -8,6 +8,7 @@ CastLink 是一款开源的 iPhone 应用（AGPL-3.0），用于将 iPhone 的 *
 - **EasyConn 车机**：支持画面、声音与触控；可在局域网内自动发现车机，或通过低功耗蓝牙引导接入车机热点
 - **浏览器接收端**：手机提供接收页面，在浏览器中打开即可观看，支持触控与鼠标回传
 - **百度 CarLife 车机**：实验性支持
+- **快捷指令**：提供「开始投屏」与「在后台开始投屏」两个操作，可在系统「快捷指令」中运行，或用于自动化（例如手机连接车辆蓝牙时自动开始投屏）；后者不打开 App，手机锁定时也可运行
 - **仿真测试**：协议内核以纯 Swift 实现，可配合虚拟车机在电脑上运行完整链路，无需手机与车机
 
 ## 程序结构
@@ -107,6 +108,7 @@ Mac with Xcode and your own MFi accessory certificate, either embedded at build 
 under Settings → MFi Certificate; a bundle built with an embedded certificate contains your private key — never share it.
 To only compile the app (no certificate or signing needed), run `Tools/xcode/build-ios.sh`; that unsigned build is the only
 kind to give to others, after checking it with `Tools/xcode/check-release-package.sh <path to CastLink.app>`.
+The app also provides Start Casting and Start Casting in Background actions for the Shortcuts app, which can be used in automations; the latter runs without opening the app, including while the phone is locked.
 
 **Structure.** `App/` holds the Xcode project and the composition root; `Sources/` holds the Swift package: abstract ports
 (`CastLinkPorts`), the core with session orchestration (`CastLinkCore`), protocol modules, content sources, receiver plugins,

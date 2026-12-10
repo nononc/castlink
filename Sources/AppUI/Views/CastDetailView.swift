@@ -18,7 +18,9 @@ struct CastDetailView: View {
     var receiverID: String?
     /// 从首页最前面那一组的名字那一行点进来的那一台车机（它名下那几样设置的键）：它不在清单里也说得了它——
     /// 没在投，下面是它名下的设置；它随后出现在清单里，这一页就换成清单里那一行的详情
-    /// （`CastPresentation.carDetails(forKey:in:)`）。
+    /// （`CastPresentation.carDetails(forKey:in:)`）。蓝牙那一头正替它办着的时候顶上说首页那一组那一句、给
+    /// 「停止投屏」（`CastPresentation.bluetoothAsk(inDetailsOf:rowID:carKey:at:)`）；投屏替它起来了，这一页
+    /// 跟着说那一次（`CarInDetails.hostsTheCast`）。
     var carKey: String?
     @State private var entry: CastHistoryEntry?
     /// 浏览器详情页「投屏 Wi‑Fi」密码默认遮掩；仅在当前页点眼睛时短暂显示明文，离页、退后台或凭据变更立即复原。
@@ -34,15 +36,25 @@ struct CastDetailView: View {
         let copy = model.copy
         let car = carKey.flatMap { model.presentation.carDetails(forKey: $0, in: model.snapshot) }
         let receiver =
-            receiverID.flatMap { id in model.snapshot.receivers.rows.first { $0.peer.id == id } } ?? car?.row
+            receiverID.flatMap { id in model.snapshot.receivers.rows.first { $0.peer.id == id } }
+            ?? car.flatMap { $0.hostsTheCast ? nil : $0.row }
+        let bluetoothIsAsking = CastPresentation.isAskingCarOverBluetooth(model.bluetoothCarConnection)
+        let asking =
+            bluetoothIsAsking
+            ? model.presentation.bluetoothAsk(
+                inDetailsOf: receiver, rowID: receiverID, carKey: carKey, at: model.carsAtHome(model.castHome)
+            )
+            : nil
         let detail = model.presentation.castDetail(
             model.snapshot, history: entry, receiver: receiver, receiverIsListed: car?.isListed ?? true,
             savedWiFi: model.savedWiFi,
             waitedForInCar: model.waitedForInCar, canImportCertificate: model.certificateImporter != nil,
-            bluetoothIsAsking: CastPresentation.isAskingCarOverBluetooth(model.bluetoothCarConnection))
+            bluetoothIsAsking: bluetoothIsAsking, asking: asking)
         let activeSession = Self.activeSession(in: model.snapshot, for: receiver)
         let peer = receiver?.peer ?? model.snapshot.session?.peer ?? model.snapshot.failedPeer
-        let settingsCar = model.presentation.settingsCar(about: receiver, in: model.snapshot)
+        // 顶上跟着那一次投屏（或者 App 自己接着办的那一轮）说的时候，设置那几组还是这台车机自己的。
+        let owner = receiver ?? car?.row
+        let settingsCar = model.presentation.settingsCar(about: owner, in: model.snapshot)
         let wifiPeer = settingsCar?.peer ?? peer
         let browserWiFi =
             model.carWiFi != nil
@@ -54,7 +66,8 @@ struct CastDetailView: View {
         let showsDiagnostics =
             detail.history != nil || !detail.numbers.isEmpty
             || (activeSession != nil && !model.history.isEmpty)
-        let management = model.presentation.carManagement(about: receiver, in: model.snapshot)
+        let management = model.presentation.carManagement(
+            about: owner, in: model.snapshot, bluetoothIsAskingForIt: detail.stopsBluetoothAsk)
         let bluetooth = model.presentation.bluetoothPermissionRow(
             model.bluetoothAvailability, in: model.snapshot)
         List {
@@ -86,7 +99,9 @@ struct CastDetailView: View {
                 }
                 switch detail.action {
                 case .stop?:
-                    RowButton(title: copy.stopCasting, role: .destructive) { model.stopCasting() }
+                    RowButton(title: copy.stopCasting, role: .destructive) {
+                        if detail.stopsBluetoothAsk { model.stopBluetoothCar() } else { model.stopCasting() }
+                    }
                 case .retry?:
                     RowButton(title: wifiFirst ? copy.retryAnyway : copy.retry, quiet: wifiFirst) {
                         model.retry()
@@ -125,7 +140,7 @@ struct CastDetailView: View {
             if let browserWiFi, let peer {
                 browserWiFiSection(browserWiFi, peer: peer)
             }
-            inCarInterfaceSection(model.presentation.settingsCar(about: receiver, in: model.snapshot))
+            inCarInterfaceSection(settingsCar)
             if let management {
                 Section {
                     Toggle(
