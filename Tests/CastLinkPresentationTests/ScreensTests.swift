@@ -1169,7 +1169,7 @@ final class ScreensTests: XCTestCase {
         XCTAssertEqual(home(snapshot).rows.map(\.state), [.idle])
     }
 
-    // MARK: 前台投屏时不自动锁定
+    // MARK: 前台还没出画面时不自动锁定
 
     func testInTheBackgroundTheNumbersAreReadOncePerDiagnosticsWindowNotEverySecond() {
         XCTAssertEqual(CastPresentation.refreshInterval(inForeground: true), 1)
@@ -1249,7 +1249,7 @@ final class ScreensTests: XCTestCase {
         await world.controller.stopCasting()
     }
 
-    func testThePhoneStaysAwakeOnlyWhileCastingInTheForeground() async throws {
+    func testThePhoneStaysAwakeInTheForegroundOnlyUntilThePictureIsOut() async throws {
         let world = DemoWorld(clock: VirtualClock())
         world.startCar()
         await world.controller.startDiscovery()
@@ -1261,8 +1261,23 @@ final class ScreensTests: XCTestCase {
         await world.controller.cast(to: car)
         try await streaming(world)
         let live = await world.controller.snapshot
-        XCTAssertTrue(CastPresentation.keepsScreenAwake(live, inForeground: true))
-        XCTAssertFalse(CastPresentation.keepsScreenAwake(live, inForeground: false), "退到后台：不管")
+        XCTAssertFalse(
+            CastPresentation.keepsScreenAwake(live, inForeground: true), "出了画面：手机照常自动锁定，锁了照样投")
+        XCTAssertFalse(CastPresentation.keepsScreenAwake(live, inForeground: false))
+        // 还在连的那几步自己摆：演示世界里出画可能快过 cast(to:) 之后读快照
+        guard case .streaming(let format) = live.session?.phase else { return XCTFail("没出画") }
+        var connecting = live
+        connecting.session?.phase = .connecting
+        XCTAssertTrue(CastPresentation.keepsScreenAwake(connecting, inForeground: true), "还在连：退到后台连接会停下等人")
+        XCTAssertFalse(CastPresentation.keepsScreenAwake(connecting, inForeground: false), "退到后台：不管")
+        connecting.session?.phase = .starting(format)
+        XCTAssertTrue(CastPresentation.keepsScreenAwake(connecting, inForeground: true), "等第一幅画面")
+        var dropped = live
+        dropped.session?.phase = .reconnecting(
+            attempt: 1, cause: CastFailure(stage: .media, reason: .connectionLost, detail: ""))
+        XCTAssertTrue(CastPresentation.keepsScreenAwake(dropped, inForeground: true), "断了在重连")
+        dropped.session?.phase = .waitingForLink
+        XCTAssertTrue(CastPresentation.keepsScreenAwake(dropped, inForeground: true))
 
         await world.controller.stopCasting()
         try await world.waitUntil("停了") { $0.session == nil }

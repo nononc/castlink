@@ -31,10 +31,6 @@ final class ShortcutsInAppTests: XCTestCase {
         let inBackground = await model.castInBackgroundForShortcut()
         XCTAssertEqual(inBackground, noCar)
         XCTAssertEqual(model.tab, .cast)
-        model.tab = .settings
-        let probe = await model.probeKeepAliveForShortcut()
-        XCTAssertEqual(probe, ShortcutReply(line: "此版本不支持后台保活试验。", failed: true), "仿真里没接保活")
-        XCTAssertEqual(model.tab, .settings, "试验不投屏，不动界面")
     }
 
     /// 「快捷指令」那一页是设置页点进去的一条路，画的内容由展示层给。

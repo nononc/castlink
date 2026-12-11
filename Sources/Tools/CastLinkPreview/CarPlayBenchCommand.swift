@@ -139,7 +139,8 @@ enum CarPlayBenchCommand {
             accessoryLTPK: accessory.publicKey,
             streamConnectionID: 0x8123_4567_89AB_CDEF)
         let format = NegotiatedFormat(width: 1920, height: 1080, fps: 60, videoCodec: .h264, hasAudio: false)
-        let expected = clip.pictures.count + 1  // 加上开流时那一条参数集
+        // 开流时单独来的那一条参数集不算：内容源记下它、补在关键帧前面，不当一帧往下交。
+        let expected = clip.pictures.count
 
         // 接收端：只数收到了几帧画面。直接读帧流的那一段没有它。
         let counter = FrameCounter()

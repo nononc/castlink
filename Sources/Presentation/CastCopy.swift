@@ -1584,33 +1584,6 @@ public struct CastCopy: Sendable, Equatable {
                 + "It also runs while the phone is locked.")
     }
 
-    /// 「后台保活试验」那个操作的名字和说明：只为在真机上验「不打开 App 能不能在后台撑住」，验完就撤。
-    public var shortcutProbeTitle: String { pick("后台保活试验", "Background Keep-Alive Test") }
-    public var shortcutProbeDescription: String {
-        pick(
-            "在后台开启静音保活 2 分钟并记入诊断信息，用于验证能否在后台开始投屏。",
-            "Keeps the app alive in the background with silent audio for 2 minutes and notes it in the "
-                + "diagnostics, to verify whether casting can start in the background.")
-    }
-
-    /// 「后台保活试验」运行一次之后回给「快捷指令」的那一句。
-    public func shortcutProbeAnswer(_ answer: ShortcutProbeAnswer) -> String {
-        switch answer {
-        case .unavailable:
-            return pick(
-                "此版本不支持后台保活试验。", "This build doesn’t support the background keep-alive test.")
-        case .busy:
-            return pick(
-                "投屏或上一次试验尚未结束，未开始新的试验。",
-                "A cast or an earlier test is still under way. No new test was started.")
-        case .started:
-            return pick(
-                "已开始后台保活试验，持续 2 分钟，结果记入诊断信息。",
-                "The background keep-alive test has started. It runs for 2 minutes and is noted in the "
-                    + "diagnostics.")
-        }
-    }
-
     /// 「开始投屏」运行一次之后回给「快捷指令」的那一句。
     public func shortcutAnswer(_ answer: ShortcutCastAnswer) -> String {
         switch answer {

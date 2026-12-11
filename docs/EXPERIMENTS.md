@@ -78,4 +78,4 @@
 
 | 标识 | 状态 | 模块 | 说明 |
 |---|---|---|---|
-| `shortcutCast` | 转正 | 控制器 / App | 系统「快捷指令」中的「开始投屏」与「在后台开始投屏」两个操作默认可用，不设开关；设置页「快捷指令」一页分别给出前台投屏、后台投屏创建自动化的步骤。「开始投屏」把 App 带到前台，诊断记录 `shortcut.run`（`action=cast`、`outcome=`；开始投屏时附 `n=`）。「在后台开始投屏」不打开 App、手机锁定时也可运行（iOS 16 按 `AudioStartingIntent` 登记，iOS 17 及以上另按 `AudioPlaybackIntent` 登记）：在后台开启静音保活并经蓝牙向车机获取热点，诊断记录 `shortcut.run action=cast_background`。另保留用于验证的「后台保活试验」操作，诊断记录 `shortcut.probe` |
+| `shortcutCast` | 转正 | 控制器 / App | 系统「快捷指令」中的「开始投屏」与「在后台开始投屏」两个操作默认可用，不设开关；设置页「快捷指令」一页分别给出前台投屏、后台投屏创建自动化的步骤。「开始投屏」把 App 带到前台，诊断记录 `shortcut.run`（`action=cast`、`outcome=`；开始投屏时附 `n=`）。「在后台开始投屏」不打开 App、手机锁定时也可运行（iOS 16 按 `AudioStartingIntent` 登记，iOS 17 及以上另按 `AudioPlaybackIntent` 登记）：在后台开启静音保活并经蓝牙向车机获取热点，诊断记录 `shortcut.run action=cast_background`；静音保活的开启、定时探询与结束记入 `shortcut.probe` |

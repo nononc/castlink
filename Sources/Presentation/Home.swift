@@ -198,9 +198,12 @@ extension CastPresentation {
         return now - startTappedAt < stopIgnoredAfterStart
     }
 
-    /// App 在前台且正在投屏时不让手机自动锁定：开车时手机放着不动，自动锁定可能打断投屏。
+    /// App 在前台、这一次投屏还没出画面（在连、等第一幅画面、断了在重连、等网络）时不让手机自动锁定：锁屏就是退到
+    /// 后台，等 Wi‑Fi、排着的再试在后台是停下等人的。出了画面就不管了：锁屏之后照样投，屏幕不必陪着亮一路。
     public static func keepsScreenAwake(_ snapshot: CastSnapshot, inForeground: Bool) -> Bool {
-        inForeground && snapshot.session != nil
+        guard inForeground, let session = snapshot.session else { return false }
+        if case .streaming = session.phase { return false }
+        return true
     }
 
     /// 投着时读数多久刷新一次（秒）。前台每秒；退到后台界面不在屏上，只为诊断里每 10 秒一条的发送速率汇总读一次

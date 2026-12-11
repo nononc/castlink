@@ -459,7 +459,7 @@ public final class CastViewModel: ObservableObject {
     private var launchSceneNoted = false
     private var keepsScreenAwake = false
 
-    /// 前台投屏时关掉自动锁定，停止或退到后台时复原。
+    /// 前台还没出画面时关掉自动锁定，出了画面、停止或退到后台时复原（`CastPresentation.keepsScreenAwake`）。
     private func updateScreenWake() {
         let wanted = CastPresentation.keepsScreenAwake(snapshot, inForeground: inForeground)
         guard wanted != keepsScreenAwake else { return }
@@ -1036,14 +1036,6 @@ public final class CastViewModel: ObservableObject {
         historyOwner = nil
         tab = .cast
         castAfterWiFiRead.cancel()
-    }
-
-    /// 「快捷指令」里的「后台保活试验」：叫控制器起一遍（`CastController.probeKeepAliveForShortcut()`），交回
-    /// 要回给「快捷指令」的那一句。
-    public func probeKeepAliveForShortcut() async -> ShortcutReply {
-        let controller = self.controller
-        let answer = await actions.run { await controller.probeKeepAliveForShortcut() }
-        return ShortcutReply(line: copy.shortcutProbeAnswer(answer), failed: answer.isFailure)
     }
 
     /// 首页此刻按设置（或调试参数覆盖）是不是开着预览。

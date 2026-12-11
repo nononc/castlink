@@ -57,22 +57,6 @@ struct StartCastInBackgroundIntent: AudioStartingIntent {
 @available(iOS 17.0, *)
 extension StartCastInBackgroundIntent: AudioPlaybackIntent {}
 
-/// 「后台保活试验」：不投屏，只在后台把静音保活点起来保两分钟、每 10 秒记一笔
-/// （`CastController.probeKeepAliveForShortcut()`）。拿来在真机上验系统在后台把 App 叫起来之后撑不撑得住；
-/// 所以不把 App 带到前台，也不放进现成的快捷指令里（要用的人在操作列表里搜得到）。
-struct KeepAliveProbeIntent: AppIntent {
-    static let title: LocalizedStringResource = "后台保活试验"
-    static let description = IntentDescription("在后台开启静音保活 2 分钟并记入诊断信息，用于验证能否在后台开始投屏。")
-    static let openAppWhenRun = false
-
-    @MainActor
-    func perform() async throws -> some IntentResult & ReturnsValue<String> {
-        let reply = await Startup.shared.answerShortcut { await $0.probeKeepAliveForShortcut() }
-        if reply.failed { throw ShortcutFailure(line: reply.line) }
-        return .result(value: reply.line)
-    }
-}
-
 /// 随安装包带的一条现成的快捷指令：装上之后「快捷指令」里 CastLink 那一栏就有，不用用户自己建。
 /// 口令的英文在 `en.lproj/AppShortcuts.strings`（那个文件里只放口令）；短标题的英文和操作的名字一起在
 /// `en.lproj/Localizable.strings`。

@@ -121,8 +121,6 @@ final class ShortcutGuideTests: XCTestCase {
             (chinese.shortcutCastDescription, english.shortcutCastDescription),
             (chinese.shortcutBackgroundCastTitle, english.shortcutBackgroundCastTitle),
             (chinese.shortcutBackgroundCastDescription, english.shortcutBackgroundCastDescription),
-            (chinese.shortcutProbeTitle, english.shortcutProbeTitle),
-            (chinese.shortcutProbeDescription, english.shortcutProbeDescription),
         ]
         for (zh, en) in pairs {
             XCTAssertTrue(intents.contains("\"\(zh)\""), "操作里没有「\(zh)」")
@@ -131,7 +129,14 @@ final class ShortcutGuideTests: XCTestCase {
         let declared = "static let title: LocalizedStringResource = "
         XCTAssertTrue(intents.contains("\(declared)\"\(chinese.shortcutCastTitle)\""))
         XCTAssertTrue(intents.contains("\(declared)\"\(chinese.shortcutBackgroundCastTitle)\""))
-        XCTAssertTrue(intents.contains("\(declared)\"\(chinese.shortcutProbeTitle)\""))
+        // 「后台保活试验」那个操作撤了：登记操作的文件、两份译文里都没有它。
+        XCTAssertEqual(intents.components(separatedBy: declared).count - 1, 2, "只登记两个操作")
+        let chineseNames = try text("App/CastLinkApp/zh-Hans.lproj/Localizable.strings")
+        for file in [intents, translations, chineseNames] {
+            XCTAssertFalse(file.contains("保活试验"))
+            XCTAssertFalse(file.contains("静音保活 2 分钟"))
+            XCTAssertFalse(file.contains("Keep-Alive Test"))
+        }
 
         // 随安装包带的一条现成的快捷指令：口令的英文在 `en.lproj/AppShortcuts.strings`（那个文件里只放口令：短标题
         // 放进去的话构建工具把每一行都报成「没有用到的口令」）；短标题和操作的名字是同样的字，英文在上面那张表里。
@@ -147,8 +152,8 @@ final class ShortcutGuideTests: XCTestCase {
         XCTAssertFalse(intents.contains("投屏状态"), "「投屏状态」那个操作撤了")
     }
 
-    /// 操作运行时问的是进程里唯一的那一份启动对象（窗口用的也是它），三个操作各问各的那一句；「开始投屏」
-    /// 先把 App 带到前台，「在后台开始投屏」「后台保活试验」不带。
+    /// 操作运行时问的是进程里唯一的那一份启动对象（窗口用的也是它），两个操作各问各的那一句；「开始投屏」
+    /// 先把 App 带到前台，「在后台开始投屏」不带。
     func testTheIntentsAskTheOneStartupObject() throws {
         let app = try text("App/CastLinkApp/CastLinkApp.swift")
         XCTAssertTrue(app.contains("@StateObject private var startup = Startup.shared"))
@@ -157,20 +162,21 @@ final class ShortcutGuideTests: XCTestCase {
         let intents = try text("App/CastLinkApp/CastLinkIntents.swift")
         let asks = "await Startup.shared.answerShortcut { await $0."
         XCTAssertTrue(intents.contains("\(asks)castForShortcut() }"))
-        XCTAssertTrue(intents.contains("\(asks)probeKeepAliveForShortcut() }"))
         XCTAssertTrue(intents.contains("\(asks)castInBackgroundForShortcut() }"))
         let start = try XCTUnwrap(intents.range(of: "struct StartCastIntent"))
         let background = try XCTUnwrap(intents.range(of: "struct StartCastInBackgroundIntent"))
-        let probe = try XCTUnwrap(intents.range(of: "struct KeepAliveProbeIntent"))
+        XCTAssertNil(intents.range(of: "struct KeepAliveProbeIntent"), "「后台保活试验」那个操作撤了")
+        XCTAssertEqual(intents.components(separatedBy: asks).count - 1, 2, "只有这两个操作问它")
+        let shortcuts = try XCTUnwrap(intents.range(of: "struct CastLinkShortcuts"))
         XCTAssertLessThan(start.lowerBound, background.lowerBound)
-        XCTAssertLessThan(background.lowerBound, probe.lowerBound)
+        XCTAssertLessThan(background.lowerBound, shortcuts.lowerBound)
         let startIntent = intents[start.lowerBound..<background.lowerBound]
         XCTAssertTrue(startIntent.contains("static let openAppWhenRun = true"))
         // 「在后台开始投屏」：不把 App 带到前台（锁着屏也运行）；登记成会开始播放声音的操作，系统才许它在后台把
         // 保活点起来；后台里用蓝牙要在 Info.plist 里登记。那个登记法在 iOS 16 上叫 `AudioStartingIntent`，iOS 17
         // 起改名 `AudioPlaybackIntent`：操作本身不设版本下限（App 最低 iOS 16），两个名字都登记，新名字那一个
         // 标 iOS 17 起。
-        let backgroundIntent = intents[background.lowerBound..<probe.lowerBound]
+        let backgroundIntent = intents[background.lowerBound..<shortcuts.lowerBound]
         XCTAssertTrue(backgroundIntent.contains("static let openAppWhenRun = false"))
         XCTAssertTrue(intents.contains("\nstruct StartCastInBackgroundIntent: AudioStartingIntent {"))
         XCTAssertFalse(
@@ -193,9 +199,7 @@ final class ShortcutGuideTests: XCTestCase {
         // 办成了只交回那一句、不弹；没办成的抛出去，「快捷指令」把原因显示出来（自动化在跑的时候不打扰）。
         XCTAssertFalse(intents.contains("ProvidesDialog"))
         let thrown = "if reply.failed { throw ShortcutFailure(line: reply.line) }"
-        XCTAssertEqual(intents.components(separatedBy: thrown).count - 1, 3, "三个操作都这样")
-        XCTAssertEqual(intents.components(separatedBy: "return .result(value: reply.line)").count - 1, 3)
-        // 「后台保活试验」验的就是没到过前台时的情形：不能把 App 带到前台。
-        XCTAssertTrue(intents[probe.lowerBound...].contains("static let openAppWhenRun = false"))
+        XCTAssertEqual(intents.components(separatedBy: thrown).count - 1, 2, "两个操作都这样")
+        XCTAssertEqual(intents.components(separatedBy: "return .result(value: reply.line)").count - 1, 2)
     }
 }

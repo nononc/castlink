@@ -23,17 +23,6 @@ public enum ShortcutCastAnswer: String, Sendable, Equatable, CaseIterable {
     case notStarted = "not_started"
 }
 
-/// 「快捷指令」里的「后台保活试验」运行一次之后的答复（`CastController.probeKeepAliveForShortcut()`）。
-/// 原始值是没办的那一笔记录里的原因（`shortcut.probe state=not_taken reason=`）。
-public enum ShortcutProbeAnswer: String, Sendable, Equatable, CaseIterable {
-    /// 这个组合里没接保活：试不了。
-    case unavailable = "unwired"
-    /// 有一次投屏、正等车机出现，或者上一遍试验还没完：不另起一遍。
-    case busy
-    /// 开始了：之后的两分钟里每 10 秒记一笔。
-    case started
-}
-
 extension ShortcutCastAnswer {
     /// 这一种答复是不是「没办成」。「快捷指令」只在没办成时把原因显示出来：自动化在跑的时候，办成了（开了投、
     /// 正在找车机、正等它出现、本来就在投）不打扰。
@@ -43,9 +32,4 @@ extension ShortcutCastAnswer {
         case .casting, .connecting, .started, .searching, .waiting: return false
         }
     }
-}
-
-extension ShortcutProbeAnswer {
-    /// 没起成（没接保活、有别的在办）都算没办成。
-    public var isFailure: Bool { self != .started }
 }

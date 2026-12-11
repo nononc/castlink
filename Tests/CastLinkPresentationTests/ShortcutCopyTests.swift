@@ -23,7 +23,6 @@ final class ShortcutCopyTests: XCTestCase {
     func testOnlyTheAnswersThatMeanNothingWasDoneCountAsFailures() {
         let failures = ShortcutCastAnswer.allCases.filter(\.isFailure)
         XCTAssertEqual(failures, [.noCar, .locked, .noCertificate, .notStarted])
-        XCTAssertEqual(ShortcutProbeAnswer.allCases.filter(\.isFailure), [.unavailable, .busy])
     }
 
     func testTheChineseAnswersReadAsFollows() {
@@ -55,31 +54,7 @@ final class ShortcutCopyTests: XCTestCase {
         XCTAssertEqual(copy.shortcutAnswer(.notStarted), "Couldn’t start casting. Open CastLink for details.")
     }
 
-    /// 「后台保活试验」的每一种答复。
-    func testTheProbeAnswersReadAsFollows() {
-        let chinese = CastCopy.chineseSimplified
-        XCTAssertEqual(chinese.shortcutProbeAnswer(.unavailable), "此版本不支持后台保活试验。")
-        XCTAssertEqual(chinese.shortcutProbeAnswer(.busy), "投屏或上一次试验尚未结束，未开始新的试验。")
-        XCTAssertEqual(
-            chinese.shortcutProbeAnswer(.started), "已开始后台保活试验，持续 2 分钟，结果记入诊断信息。")
-        let english = CastCopy.english
-        XCTAssertEqual(
-            english.shortcutProbeAnswer(.unavailable),
-            "This build doesn’t support the background keep-alive test.")
-        XCTAssertEqual(
-            english.shortcutProbeAnswer(.busy),
-            "A cast or an earlier test is still under way. No new test was started.")
-        XCTAssertEqual(
-            english.shortcutProbeAnswer(.started),
-            "The background keep-alive test has started. It runs for 2 minutes and is noted in the diagnostics."
-        )
-        for copy in languages {
-            let lines = ShortcutProbeAnswer.allCases.map(copy.shortcutProbeAnswer)
-            XCTAssertEqual(Set(lines).count, lines.count, "\(lines)")
-        }
-    }
-
-    /// 三个操作在「快捷指令」里的名字和那一句说明。
+    /// 两个操作在「快捷指令」里的名字和那一句说明。
     func testTheActionsAreNamedAndDescribed() {
         let chinese = CastCopy.chineseSimplified
         XCTAssertEqual(chinese.shortcutCastTitle, "开始投屏")
@@ -87,9 +62,6 @@ final class ShortcutCopyTests: XCTestCase {
         XCTAssertEqual(chinese.shortcutBackgroundCastTitle, "在后台开始投屏")
         XCTAssertEqual(
             chinese.shortcutBackgroundCastDescription, "不打开 CastLink，在后台向上次使用的车机开始投屏；手机锁定时也可运行。")
-        XCTAssertEqual(chinese.shortcutProbeTitle, "后台保活试验")
-        XCTAssertEqual(
-            chinese.shortcutProbeDescription, "在后台开启静音保活 2 分钟并记入诊断信息，用于验证能否在后台开始投屏。")
         let english = CastCopy.english
         XCTAssertEqual(english.shortcutCastTitle, "Start Casting")
         XCTAssertEqual(english.shortcutCastDescription, "Starts casting to the car used last.")
@@ -98,10 +70,5 @@ final class ShortcutCopyTests: XCTestCase {
             english.shortcutBackgroundCastDescription,
             "Starts casting to the car used last in the background, without opening CastLink. "
                 + "It also runs while the phone is locked.")
-        XCTAssertEqual(english.shortcutProbeTitle, "Background Keep-Alive Test")
-        XCTAssertEqual(
-            english.shortcutProbeDescription,
-            "Keeps the app alive in the background with silent audio for 2 minutes and notes it in the "
-                + "diagnostics, to verify whether casting can start in the background.")
     }
 }
