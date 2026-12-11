@@ -4,12 +4,15 @@ import XCTest
 
 @testable import CarPlayCrypto
 
-/// pair-setup 的 SRP 各量，和照参考实现的写法独立算出来的值逐个比。
+/// pair-setup 的 SRP 各量，和另一份脚本照公式独立算出来的值逐个比。
 ///
-/// 期望值不是用我们的实现生成的：是照参考的公式用另一份独立的实现算的
+/// 期望值不是用我们的实现生成的：是照公式用另一份独立的实现算的
 /// （`Tools/reference-vectors/srp_vectors.py`）。四组的盐相同，私钥不同，挑的是四种情形：两个公钥和共享值都不以零字节开头；
 /// 客户端公钥 A 以零字节开头；服务端公钥 B 以零字节开头；共享值 S 以零字节开头。后三种各约 256 次才撞到
 /// 一次，靠随机数的往返用例几乎测不到，而「定长」和「去掉前导零」两种写法正是在这里算得不一样。
+///
+/// 手机那份证明（M1）里它自己的公钥 A 照线上的字节算：真手机上 A 以零字节开头的那一回，线上发的是 383 个字节，
+/// 照定长算的证明和它给的对不上。B、配件回的那份证明（M2）里的 A 照定长算。
 final class SRPReferenceVectorTests: XCTestCase {
     private struct Vector {
         let name: String
@@ -43,10 +46,10 @@ final class SRPReferenceVectorTests: XCTestCase {
             firstBytes: (0x00, 0x05),
             sessionKey: "a222ebd5ba554ab458a64bf18233b341e79fd906db7c0910bfe23bddcae835ec"
                 + "2bc300f651b8ea5edf297c1d32b21ce08180b9ddb57ccacf768c722859745448",
-            clientProof: "3ed596ef90ab4269c9869beea7b78cf4f6fd27638c158179909c98b3445acd5e"
-                + "32c29e404a62294b2cf1d1092b91b2c3817d02e258fcacd354eee020798c9b20",
-            serverProof: "5445f6f77cf1247103620b73ccc71679369d501ca79bc57558123e40b5d0b056"
-                + "b32c33b1ad4252c08c161401f8de7256a163e89855669c58b14f8c79d37d9b1d"),
+            clientProof: "1d92bfbdd23e7c48dacdd61855c801e41492ae0cbfd56c9ce64cce134c82017c"
+                + "3363f6e6f941a18edba2fd89af6ecb44d12adcf211486aad8be5ed483aa1d2dd",
+            serverProof: "ede4edd66441c0a9bc21e856de5a05f6f1a810bfdef5f060194ce82e050e0697"
+                + "4e27efd3e33fdd43a5768554e9119b58b26be43ecb16a0557c8a4aff042911d2"),
         Vector(
             name: "B 以零字节开头",
             clientPrivate: "5609d14c60105181506d05b5b68348d5a05b04ddc196c25f8d8d98265526720a",
@@ -81,14 +84,15 @@ final class SRPReferenceVectorTests: XCTestCase {
             let serverPublic = server.serverPublic(verifier: verifier, serverPrivate: b)
             XCTAssertEqual(serverPublic.bytes(minCount: 384).first, vector.firstBytes.b, vector.name)
 
-            // 手机这一侧（仿真里的虚拟手机用的就是它）。
+            // 手机这一侧（仿真里的虚拟手机用的就是它）：公钥在线上不带前导零——以零字节开头的那一种是 383 个字节。
             let phone = client.compute(pin: "3939", salt: salt, serverPublic: serverPublic, clientPrivate: a)
-            XCTAssertEqual(phone.clientPublic.count, 384, vector.name)
-            XCTAssertEqual(phone.clientPublic.first, vector.firstBytes.a, vector.name)
+            XCTAssertEqual(phone.clientPublic.count, vector.firstBytes.a == 0 ? 383 : 384, vector.name)
+            let paddedA = BigUInt(bigEndian: phone.clientPublic).bytes(minCount: 384)
+            XCTAssertEqual(paddedA.first, vector.firstBytes.a, vector.name)
             XCTAssertEqual(hex(phone.sessionKey), vector.sessionKey, "\(vector.name)：手机算的会话密钥")
             XCTAssertEqual(hex(phone.clientProof), vector.clientProof, "\(vector.name)：手机算的证明")
 
-            // 配件这一侧（真机上跑的就是它）：公钥照线上的 384 字节收进来。
+            // 配件这一侧（真机上跑的就是它）：公钥照线上的那几个字节收进来。
             let clientPublic = BigUInt(bigEndian: phone.clientPublic)
             XCTAssertTrue(server.accepts(clientPublic: clientPublic, serverPublic: serverPublic), vector.name)
             let session = server.session(
@@ -97,6 +101,38 @@ final class SRPReferenceVectorTests: XCTestCase {
             XCTAssertEqual(hex(session.sessionKey), vector.sessionKey, "\(vector.name)：配件算的会话密钥")
             XCTAssertEqual(hex(session.expectedClientProof), vector.clientProof, "\(vector.name)：配件等的证明")
             XCTAssertEqual(hex(session.serverProof), vector.serverProof, "\(vector.name)：配件回的证明")
+        }
+    }
+
+    /// 真手机上撞见过的那一种从头走一遍：手机的公钥以零字节开头，线上只有 383 个字节。配件收下、口令证明对得上；
+    /// 回给手机的那份证明照旧（A 补成 384 个字节算）。配件这一头的盐和私钥是它自己随机取的。
+    func testAPhoneWhosePublicKeyStartsWithAZeroByteStillPairs() throws {
+        let a = try XCTUnwrap(BigUInt(hex: vectors[1].clientPrivate))
+        for _ in 0..<3 {
+            let accessory = CarPlaySetupCrypto(
+                pin: "3939", accessoryID: Data("accessory".utf8), accessoryLTSK: Data(count: 32),
+                accessoryLTPK: Data(count: 32))
+            let opening = try accessory.begin()
+            XCTAssertEqual(opening.serverPublicKey.count, 384, "配件的公钥在线上是定长的")
+            let phone = SRP6aClient().compute(
+                pin: "3939", salt: opening.salt, serverPublic: BigUInt(bigEndian: opening.serverPublicKey),
+                clientPrivate: a)
+            XCTAssertEqual(phone.clientPublic.count, 383, "前提：手机的公钥以零字节开头，线上少一个字节")
+            let serverProof = try accessory.verifyClient(
+                publicKey: phone.clientPublic, proof: phone.clientProof)
+            let padded = Data([0]) + phone.clientPublic
+            let expected = SRP6aClient.sha512(padded + phone.clientProof + phone.sessionKey)
+            XCTAssertEqual(hex(serverProof), hex(expected), "配件回的证明：H(A | M1 | K)，A 是定长的")
+            // 同一把公钥补成 384 个字节送来（前面多一个零字节）是同一个数：照样收。
+            let again = CarPlaySetupCrypto(
+                pin: "3939", accessoryID: Data("accessory".utf8), accessoryLTSK: Data(count: 32),
+                accessoryLTPK: Data(count: 32))
+            let reopened = try again.begin()
+            let second = SRP6aClient().compute(
+                pin: "3939", salt: reopened.salt, serverPublic: BigUInt(bigEndian: reopened.serverPublicKey),
+                clientPrivate: a)
+            XCTAssertNoThrow(
+                try again.verifyClient(publicKey: Data([0]) + second.clientPublic, proof: second.clientProof))
         }
     }
 

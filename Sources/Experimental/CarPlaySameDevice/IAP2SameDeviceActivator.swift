@@ -1958,6 +1958,7 @@ extension IAP2ActivationHandle {
                     "linked": session.isLinked ? "1" : "0",
                     "auth": session.isAuthenticated ? "1" : "0",
                     "identified": session.isIdentified ? "1" : "0",
+                    "accepted": everControlAccepted ? "1" : "0",
                 ])
             await finishWithReason("session_start_timeout")
         }

@@ -78,6 +78,8 @@ public enum Experiments {
     public static let ignoreActivation = "ignoreActivation"
     public static let quietWhenSilent = "quietWhenSilent"
     public static let siriCarMic = "siriCarMic"
+    /// 「车机热点信道」：请手机来连车机热点的那一包（`0x4301`）里带哪个信道（`wifiChannelNumber`）。
+    public static let wifiChannel = "wifiChannel"
 
     /// 先后就是设置页上的先后。
     public static let all: [Experiment] = [
@@ -87,7 +89,21 @@ public enum Experiments {
         Experiment(audioFeedbackV2, effect: .nextCast),
         Experiment(ignoreActivation, defaultOn: true, effect: .nextCast),
         Experiment(siriCarMic, effect: .nextCast),
+        Experiment(wifiChannel, choices: ["ch36", "ch149", "ch153", "ch157", "ch161"], effect: .nextCast),
     ]
+
+    /// 「车机热点信道」选的那一档是几号信道：档的名字是 `ch` 接信道号。没选过（nil）、不是表里那一项的档的，
+    /// 一律是现在的做法 36。
+    ///
+    /// 这个数只是给手机的提示。真机上见过的是：系统先在它选的信道上找那个网络（多半就是这一个），几秒之后
+    /// 才扫别的信道。车机热点实际在哪个信道 App 读不到（系统不给），所以是让用户选、拿真机对比连上热点的用时。
+    public static func wifiChannelNumber(_ option: String?) -> UInt8 {
+        let standard: UInt8 = 36
+        guard let option, case .choice(let options)? = find(wifiChannel)?.kind, options.contains(option),
+            option.hasPrefix("ch"), let number = UInt8(option.dropFirst(2))
+        else { return standard }
+        return number
+    }
 
     public static func find(_ id: String, in table: [Experiment] = all) -> Experiment? {
         table.first { $0.id == id }

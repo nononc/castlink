@@ -350,6 +350,31 @@ final class ShortcutCastTests: XCTestCase {
         try await waitUntil("投屏收场时才收保活") { rig.keepAlive.calls.last == "didEnd" }
     }
 
+    /// 「在后台开始投屏」当场开了投屏、先点起来的那一段保活还没轮到下一格让开，人就点了停止：保活只由那一次
+    /// 投屏收一回——停止不另替先点的那一段收（不记 `state=released`），那一段到下一格自己让开。
+    func testStoppingACastTheRunJustStartedEndsTheKeepAliveOnce() async throws {
+        let rig = Rig()
+        try await rig.usedTheCarOnceAndStopped()
+        try await waitUntil("前提：头一次投屏收场、保活收了") { rig.keepAlive.calls == ["willStart", "didEnd"] }
+
+        let answer = await rig.controller.castInBackgroundForShortcut()
+        XCTAssertEqual(answer, .started)
+        try await rig.waitUntilStreaming(frame: 1)
+        try await waitUntil("保活点过两回：先点的那一段、这一次投屏自己的") {
+            rig.keepAlive.calls.filter { $0 == "willStart" }.count == 3
+        }
+        await rig.controller.stopCasting()
+        try await waitUntil("投屏收场时收了保活") { rig.keepAlive.calls.last == "didEnd" }
+        XCTAssertFalse(rig.probes.contains("state=released"), "那一段保活已经归了这一次投屏")
+        let notes = rig.world.notes
+        try await waitUntil("先点的那一段办完了「要开始了」") {
+            notes.notes(about: "shortcut.probe").contains { $0["state"] == "ready" }
+        }
+        rig.world.clock.advance(by: CastController.shortcutProbeTick)
+        try await waitUntil("下一格让开") { rig.probes.last == "state=yielded" }
+        XCTAssertEqual(rig.keepAlive.calls.filter { $0 == "didEnd" }.count, 2, "头一次投屏一回、这一次一回")
+    }
+
     /// 「许在后台起」跟着这一回走：这一回里后来再经蓝牙去要的（头一遍被收掉了、试投到点转去蓝牙……）照样先说；
     /// 过了保着进程的那一段（`shortcutProbeLimit`）就不说了——那时候再来要的不是这一回的事，照在后台的老规矩办。
     func testThePermissionCoversLaterAsksOfTheSameRunButNotBeyondItsLimit() async throws {
@@ -365,15 +390,41 @@ final class ShortcutCastTests: XCTestCase {
         XCTAssertEqual(rig.flow.saidToBluetooth, ["background", "ask"])
 
         // 这一回里又要了一遍。
-        await rig.controller.stopCasting()
         await rig.controller.cast(toCar: rig.key)
         XCTAssertEqual(rig.flow.saidToBluetooth, ["background", "ask", "background", "ask"])
 
         // 过了那一段再要：不说了。
-        await rig.controller.stopCasting()
         rig.world.clock.advance(by: CastController.shortcutProbeLimit)
         await rig.controller.cast(toCar: rig.key)
         XCTAssertEqual(rig.flow.saidToBluetooth, ["background", "ask", "background", "ask", "ask"])
+    }
+
+    /// 人点了停止，这一回就到此为止：时限还没过，之后再经蓝牙去要的也不说「许在后台起」了；操作先点起来的
+    /// 那一段保活当场收掉，不接着播到时限。
+    func testStoppingEndsTheRunItsPermissionAndItsKeepAlive() async throws {
+        let rig = Rig()
+        try await rig.usedTheCarOnceAndStopped()
+        rig.sink.goOffline()
+        try await waitUntil("车机不在列表里了") { await rig.controller.snapshot.receivers.rows.isEmpty }
+        rig.addresses.set([Self.atHome])
+        await rig.controller.refreshLocalAddresses()
+        rig.flow.setApplies(true)
+        await rig.controller.applicationDidEnterBackground()
+        let endedBefore = rig.keepAlive.calls.filter { $0 == "didEnd" }.count
+        _ = await rig.controller.castInBackgroundForShortcut()
+        XCTAssertEqual(rig.flow.saidToBluetooth, ["background", "ask"])
+
+        await rig.controller.stopCasting()
+        XCTAssertEqual(rig.probes.last, "state=released")
+        try await waitUntil("先点起来的那一段保活收掉了") {
+            rig.keepAlive.calls.filter { $0 == "didEnd" }.count == endedBefore + 1
+        }
+        await rig.controller.cast(toCar: rig.key)
+        XCTAssertEqual(rig.flow.saidToBluetooth, ["background", "ask", "ask"], "停止之后再要的不算这一回的")
+        let probes = rig.probes.count
+        rig.world.clock.advance(by: CastController.shortcutProbeLimit)
+        for _ in 0..<50 { await Task.yield() }
+        XCTAssertEqual(rig.probes.count, probes, "不再一格一格地问保活")
     }
 
     /// 已经有一次投屏时运行「在后台开始投屏」：不动它，也不留下「许在后台起」——这一回什么都没起。
@@ -662,8 +713,8 @@ final class ShortcutCastTests: XCTestCase {
         rig.world.clock.advance(by: TimeSpan(nanos: left - TimeSpan.seconds(8).nanos))
         rig.sink.releaseConnects()
         try await waitUntil("第二遍排上了，保活又点起来") { scheduled() == 2 && heldAgain() == 2 }
-        let ready: @Sendable () -> Int = { rig.probes.filter { $0 == "state=ready" }.count }
-        try await waitUntil("保活那一头办完了") { ready() == 3 }
+        // 最新点起来的那一段办完了「要开始了」（前面被顶掉的那几段办没办完、记没记都不管）。
+        try await waitUntil("保活那一头办完了") { rig.probes.last == "state=ready" }
 
         // 又点起来的那一段 10 秒后问一次：这一回已经过了点，收掉——排着的第二遍作罢。
         rig.world.clock.advance(by: CastController.shortcutProbeTick)

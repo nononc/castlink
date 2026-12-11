@@ -789,7 +789,10 @@ public actor CastController {
     private var awaiting: (since: Instant, timer: any CancelToken, round: Int)?
     /// 「快捷指令」里的「后台保活试验」正在走的那一遍（`probeKeepAliveForShortcut`）：第几遍、几时起的、起头时
     /// 投屏的编号数到几（之后变了就是来过一次投屏）、下一次问的那只闹钟。没在试为 nil。
-    private var shortcutProbe: (round: Int, started: Instant, casts: Int, timer: (any CancelToken)?)?
+    /// `forABackgroundRun`：这一段保活是「在后台开始投屏」点的（不是「后台保活试验」）——用户点停止时当场收掉
+    /// （`stopCasting`）。
+    private var shortcutProbe:
+        (round: Int, started: Instant, casts: Int, forABackgroundRun: Bool, timer: (any CancelToken)?)?
     /// 「快捷指令」里不打开 App 的那个操作起的这一回算到几时（`castInBackgroundForShortcut`；起头那一刻加上
     /// `shortcutProbeLimit`，和先点起来的那一段保活一样长）：这期间控制器经蓝牙向车机要之前，先对蓝牙那一头说
     /// 「这一回许在后台起」（`theAskMayRunInBackground`）——头一遍要、试投到点转去要、没成之后再要，都是这一回
@@ -1301,8 +1304,18 @@ public actor CastController {
     /// 再点一次。这期间他点过停止、点过别的（`intent` 变过）、有一次投屏起来了、那一台删掉了的不接。名下存着
     /// 热点的那一种不走这里：它退回用存着的那一份接着连（`theAskBeforeJoiningEnded`）。记一笔
     /// `cast.join state=ask_car after=background`。
+    ///
+    /// 回来时那一回还在办的不接：「被收掉」是退到后台那一下照「连接器随后会收它」记的，许在后台办的那一回
+    /// （「快捷指令」里不打开 App 的那个操作起的）连接器不收——那一声晚到、人中途打开过又离开，它都办着。再起
+    /// 一遍起不来（连接器正办着），只会把清单里那一台挂着的进度、随后没要到的原因丢掉。记号清掉；之后它真被
+    /// 收掉了，照旧从头记。
     private func resumeTheUsersAskCalledOffInBackground() async {
-        guard let ask = usersAsk, ask.resumesInFront else { return }
+        guard var ask = usersAsk, ask.resumesInFront else { return }
+        if bluetoothNow.isWorking {
+            ask.resumesInFront = false
+            usersAsk = ask
+            return
+        }
         usersAsk = nil
         guard ask.intent == intent, !inBackground, state.session == nil, active == nil, queued == nil,
             teardown == nil, retryRound == nil, automaticAsk == nil, fetchingFirst == nil,
@@ -2568,7 +2581,7 @@ public actor CastController {
     }
 
     /// 「后台保活试验」保多久、隔多久问一次。「在后台开始投屏」借的也是这一段：到点时经蓝牙向车机要的那一回
-    /// 还在办的，等它收了场再收（`shortcutProbeAnswered`）。
+    /// 还在办的，等它收了场再收，最多保到两倍这么久（`shortcutProbeAnswered`）。
     static let shortcutProbeLimit: TimeSpan = .seconds(120)
     static let shortcutProbeTick: TimeSpan = .seconds(10)
 
@@ -2584,8 +2597,9 @@ public actor CastController {
     ///
     /// 当场回来，不等那两分钟。记录 `shortcut.probe`：`state=started limitS=`、`state=ready`（保活那一头办完了
     /// 「要开始了」）、`state=tick t=<秒> alive=0|1`、`state=done`、`state=yielded`；没办的
-    /// `state=not_taken reason=unwired|busy`。「在后台开始投屏」借这一套保活时另有两笔：这一回没有可办的当场收
-    /// 掉 `state=released`，投屏没成之后又点起来 `state=held_again`（见 `castInBackgroundForShortcut()`）。
+    /// `state=not_taken reason=unwired|busy`。「在后台开始投屏」借这一套保活时另有两笔：这一回没有可办的、
+    /// 还没投上用户就点了停止的，当场收掉 `state=released`；投屏没成之后又点起来 `state=held_again`（见
+    /// `castInBackgroundForShortcut()`、`stopCasting()`）。
     public func probeKeepAliveForShortcut() -> ShortcutProbeAnswer {
         let notTaken = {
             [runtime = environment.runtime] (answer: ShortcutProbeAnswer) -> ShortcutProbeAnswer in
@@ -2600,7 +2614,7 @@ public actor CastController {
         environment.runtime.note(
             "shortcut.probe",
             ["state": "started", "limitS": "\(Self.shortcutProbeLimit.nanos / 1_000_000_000)"])
-        holdTheKeepAlive(on: keepAliveLane, since: environment.runtime.clock.now())
+        holdTheKeepAlive(on: keepAliveLane, since: environment.runtime.clock.now(), forABackgroundRun: false)
         return .started
     }
 
@@ -2620,15 +2634,18 @@ public actor CastController {
         environment.runtime.note(
             "shortcut.probe",
             ["state": "started", "limitS": "\(Self.shortcutProbeLimit.nanos / 1_000_000_000)"])
-        holdTheKeepAlive(on: keepAliveLane, since: environment.runtime.clock.now())
+        holdTheKeepAlive(on: keepAliveLane, since: environment.runtime.clock.now(), forABackgroundRun: true)
         return true
     }
 
     /// 把保活点起来、从 `started` 起数满 `shortcutProbeLimit`（每 `shortcutProbeTick` 问一次、记一笔）。
-    private func holdTheKeepAlive(on keepAliveLane: KeepAliveLane, since started: Instant) {
+    /// `forABackgroundRun`：是「在后台开始投屏」点的，不是「后台保活试验」。
+    private func holdTheKeepAlive(
+        on keepAliveLane: KeepAliveLane, since started: Instant, forABackgroundRun: Bool
+    ) {
         shortcutProbeRounds += 1
         let round = shortcutProbeRounds
-        shortcutProbe = (round, started, nextSessionNumber, nil)
+        shortcutProbe = (round, started, nextSessionNumber, forABackgroundRun, nil)
         let ready = keepAliveLane.castWillStart()
         // 另起的任务（照 Tools/ci/tasks-baseline.txt 开头那三条看过；下面两处闹钟、保活回话里换回控制器线程的
         // 那两个也一样）：① 不属于哪一次投屏，没有人取消它，所以不看取消；② 句柄不留——保活那一头办完「要开始
@@ -2651,7 +2668,8 @@ public actor CastController {
         shortcutProbe?.timer?.cancel()
         environment.runtime.note("shortcut.probe", ["state": "held_again"])
         holdTheKeepAlive(
-            on: keepAliveLane, since: Instant(nanos: until.nanos &- Self.shortcutProbeLimit.nanos))
+            on: keepAliveLane, since: Instant(nanos: until.nanos &- Self.shortcutProbeLimit.nanos),
+            forABackgroundRun: true)
     }
 
     /// 「在后台开始投屏」那一回到头了，保活不再保（先点起来的那一段数满收了；过了点之后一次投屏没成；又运行
@@ -2714,8 +2732,10 @@ public actor CastController {
             return
         }
         // 到点了，可经蓝牙向车机要的那一回还在办（车机冷启动得慢：后台里听得久，听到之后连上、要到热点还要
-        // 一阵）：不收，下一格再看——收了进程就被挂起，要到一半的热点没人接。那一回自己有时限，总会收场。
-        guard elapsed < Self.shortcutProbeLimit || aBluetoothAskIsUnderWay else {
+        // 一阵）：不收，下一格再看——收了进程就被挂起，要到一半的热点没人接。那一回自己有时限，总会收场；
+        // 万一它一直报着「在办」，多保也只到两倍时限为止，不让静音在后台一直播下去。
+        let holdsOn = aBluetoothAskIsUnderWay && elapsed.nanos < 2 * Self.shortcutProbeLimit.nanos
+        guard elapsed < Self.shortcutProbeLimit || holdsOn else {
             shortcutProbe = nil
             keepAliveLane.castDidEnd()
             environment.runtime.note("shortcut.probe", ["state": "done"])
@@ -3505,6 +3525,16 @@ public actor CastController {
         let wasGoingOn = state.autoRetry != nil
         theUserTookOver(why: "stop")
         if wasGoingOn { publish() }
+        // 「在后台开始投屏」起的那一回、人点了停止：这一回到此为止。操作先点起来的那一段保活还归它自己的
+        // （这期间没有开始过哪一次投屏）当场收掉——不然静音接着播到时限，人离开 App 之后进程还在后台撑着；
+        // 已经归了一次投屏的不动，那一次下面收场时自己收。人打开过 App 的（那一回的时限在那一下已经作废，
+        // 保活留着是为了他再离开时蓝牙那一问还办得完）也一样收。「后台保活试验」点的那一段不归这里管。
+        if let probe = shortcutProbe, probe.forABackgroundRun, active == nil,
+            nextSessionNumber == probe.casts
+        {
+            endTheShortcutProbe(noting: "released")
+        }
+        theBackgroundRunIsOver()
         // 正投着的那一次当场收（`endNow` 里没有等待），排在下面那一句等待前面。那一句要等蓝牙那一头回话，等的
         // 工夫里别的事进得来：这一次还「在」的话，它正好这时自己收了场（连接没成、等车机等到了点），走的就是
         // 「不是用户停的」那一路——排上自动再试、给自动连接上膛，用户点了停止，过几秒它自己又投起来。

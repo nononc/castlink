@@ -6064,6 +6064,51 @@ final class BluetoothOneTapCastScenarioTests: XCTestCase {
         }
     }
 
+    /// 同上的开头，可蓝牙那一头没把那一回收掉（许在后台办的那一回：「快捷指令」里不打开 App 的那个操作起的，
+    /// 「退到后台」那一声晚到、人中途打开过又离开都是这样）。回到前台时它还在办，不是被收掉的：不再要一遍、
+    /// 不记 `after=background`，清单里那一台照旧挂着蓝牙的进度；这一回随后没要到，原因照样挂在它名下。还在办
+    /// 的时候再退一回后台、这一回真被收掉了的，回前台照旧接着要。
+    func testAnAskStillBeingMadeWhenTheAppComesBackIsNotMadeAgain() async throws {
+        for ending in ["fails", "calledOffLater"] {
+            let rig = Rig(flow: true, listsCars: true)
+            defer { rig.monitor.stop() }
+            try await theUserAsksTheCarWithNothingSaved(rig)
+            let controller = rig.controller
+            let key = ReceiverInterfaceSize.key(for: Self.car)
+            let activity = { @Sendable () async -> CarActivity? in
+                await controller.snapshot.cars.first { $0.settingsKey == key }?.activity
+            }
+            await controller.bluetoothConnection(.working(.reaching))
+            let before = await activity()
+            XCTAssertEqual(before, .bluetooth(.reaching), "前提：那一台名下挂着蓝牙的进度")
+            await controller.applicationDidEnterBackground()
+            rig.clock.advance(by: .seconds(2))
+            await controller.applicationWillEnterForeground()
+            XCTAssertEqual(rig.asks.all.count, 1, "还在办：不再要一遍（\(ending)）")
+            XCTAssertEqual(joins(rig), ["state=ask_car"], ending)
+            let shown = await activity()
+            XCTAssertEqual(shown, .bluetooth(.reaching), "那一台照旧挂着蓝牙的进度（\(ending)）")
+
+            if ending == "fails" {
+                await controller.bluetoothConnection(.failed(.carNotReached))
+                guard case .ended(let how)? = await activity(), how.cause == .bluetooth(.carNotReached) else {
+                    XCTFail("没要到的原因挂在那一台名下")
+                    continue
+                }
+                await controller.applicationDidEnterBackground()
+                await controller.applicationWillEnterForeground()
+                XCTAssertEqual(rig.asks.all.count, 1, "没要到的不接着要")
+            } else {
+                await controller.applicationDidEnterBackground()
+                await controller.bluetoothConnection(.heard(name: "车机"))
+                rig.clock.advance(by: .seconds(10))
+                await controller.applicationWillEnterForeground()
+                XCTAssertEqual(rig.asks.all.count, 2, "这一回是被后台收掉的：回前台接着要")
+                XCTAssertEqual(joins(rig), ["state=ask_car", "state=ask_car after=background"])
+            }
+        }
+    }
+
     /// 头一趟（这台车机还没用过）：蓝牙里要到热点、带着去连，没在网络上找到车机，这一次没成；清单里那一次算在
     /// 暂定的那一行名下（没记过）。点它的「重试」——按车机开投的入口，带的是暂定那一行的标识：不知道是哪一台，
     /// 再经蓝牙向车机要一遍（用户点的那个口子，不点名；蓝牙里此刻没听到它也去，通道自己先听一段）。原先这

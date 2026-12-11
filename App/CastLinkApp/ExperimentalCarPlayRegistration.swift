@@ -122,12 +122,9 @@ enum ExperimentalCarPlayRegistration {
         let lastReportedWiFi = store.map { CarPlayLastReportedWiFiStore(store: $0) }
         return SourceOption(id: SourceID("carplay.same-device")) { (request: SourceRequest) in
             #if DEBUG
-            let debugChannel: UInt8 = {
-                guard let parsed = Self.debugUInt8Argument("-CastLinkWiFiChannel"),
-                    (0...196).contains(parsed)
-                else { return 36 }
-                return parsed
-            }()
+            let debugChannel: UInt8? = Self.debugUInt8Argument("-CastLinkWiFiChannel").flatMap {
+                (0...196).contains($0) ? $0 : nil
+            }
             let debugSecurityType = Self.debugUInt8Argument("-CastLinkWiFiSecurityType")
             let debugLocalAddress = Self.debugStringArgument("-CastLinkIAP2LocalAddress")
             let debugTransportType =
@@ -139,7 +136,7 @@ enum ExperimentalCarPlayRegistration {
             let debugDropPhoneAfter = Self.debugPositiveSecondsArgument("-CastLinkDropPhoneAfter")
             var debugConfig = Self.debugDisplayConfig(notes: notes)
             #else
-            let debugChannel: UInt8 = 36
+            let debugChannel: UInt8? = nil
             let debugSecurityType: UInt8? = nil
             let debugLocalAddress: String? = nil
             let debugTransportType = IAP2SameDeviceActivator.wifiTransportType
@@ -172,15 +169,20 @@ enum ExperimentalCarPlayRegistration {
             // 「不带凭据、只请手机来连」的那一次试投（`probesWithoutCredentials`）：带试投那一组（系统会整个忽略），
             // 不查存着的；下面不自动重关联、不给上次报过的 Wi‑Fi 那份记录（护栏不拦它，试投的名称不进网段表）。
             let probing = CarWiFiForCast.probes(request, override: wifiOverride, notes: notes)
+            // 请手机来连的那一包里带的信道：「实验功能」里「车机热点信道」选的那一档（没选过是 36），调试启动
+            // 参数给了的盖过它。带了几号记在 `carplay.iap2.session_requested channel=` 里。
+            let channel =
+                debugChannel
+                ?? Experiments.wifiChannelNumber(experiments?.option(Experiments.wifiChannel))
             let wifi =
                 probing
-                ? IAP2WiFiParameters.probe(channel: debugChannel)
+                ? IAP2WiFiParameters.probe(channel: channel)
                 : CarWiFiForCast.credentials(
                     for: request.receiverKey, in: carWiFi, forThisCast: request.wifiForThisCast,
                     override: wifiOverride, notes: notes
                 ).flatMap {
                     try? IAP2WiFiParameters(
-                        ssid: $0.networkName, password: $0.password, channel: debugChannel,
+                        ssid: $0.networkName, password: $0.password, channel: channel,
                         securityType: debugSecurityType)
                 }
             // 每次投屏造一个新的：配件通道只能用一次，本机地址也可能变了；不带证书的包每次现从钥匙串取。

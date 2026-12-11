@@ -33,6 +33,7 @@
 | `audioFeedbackV2` | 测试中 | 同机源 | 下次投屏 | 音频反馈包改用浮点采样率并附带收包时刻，验证是否消除系统音频时间戳告警 | `-CastLinkAudioFeedbackV2` | 系统日志中音频时间戳相关日志 | 待在设备上验证 |
 | `ignoreActivation` | 测试中 | 亿连协议 | 下次投屏 | **默认开**：接收端发来授权校验（`0x103B0`）时改为返回空应答（`0x103B1`），不返回「不支持」；用户可手动关闭（关闭后记 `ignoreActivation=off`）。只修改本端应答，不联网、不替车机激活、不读取或记录车机校验载荷 | `-CastLinkIgnoreActivation`（与开关取或，可强制开） | `easyconn.license.ignored`、`experiments.on` | 已通过仿真用例；待在未激活的车机上验证 |
 | `siriCarMic` | 测试中 | 同机源 / 亿连 | 下次投屏 | 「Siri 使用车机麦克风」（默认关）：仅针对 Siri 语音识别流（`speechRecognition`，电话流保持原样）开启车机麦克风上行与 Siri 回复下行转车机，即便车机握手声明不支持麦克风仍尝试请求录音（`0x200F0`）；发出请求后 2.5 秒内未收到车机音频包时发送 `0x20100` 停止录音，且本次 Siri 不再重新请求。「投屏时传输声音」关闭时不生效并在设置页置灰 | `-CastLinkCarMicUplink`、`-CastLinkForwardVoiceAudio`（与开关取或；调试参数同时覆盖通话流） | `carplay.same_device.started … siriCarMic=1`、`carplay.receiver.microphone`、`carplay.udp_audio.started`、`easyconn.mic`、`easyconn.mic.reply`、`session.microphone` | 已通过仿真用例与单元测试；待在车机上验证强制请求录音、回声及无音频时的自动停止 |
+| `wifiChannel` | 测试中 | 同机源 | 下次投屏 | 「车机热点信道」（几选一，默认 36）：请手机连接车机热点的消息（`0x4301`）中所带的信道，可选 36、149、153、157、161。该信道仅作为手机查找该网络时的提示，应用无法读取车机热点实际所用的信道，故由使用者选择；用于验证所带信道与实际信道一致时，手机连接车机热点的用时是否缩短 | `-CastLinkWiFiChannel`（给出时优先于所选档位） | `carplay.iap2.session_requested channel=`、`experiments.on`（`wifiChannel=ch<信道>`） | 已通过单元测试；待在车机上对比手机连接车机热点的用时（`ble.cast.stage stage=wifi_joined afterMs=`） |
 
 ## 仅作为调试启动参数的项
 

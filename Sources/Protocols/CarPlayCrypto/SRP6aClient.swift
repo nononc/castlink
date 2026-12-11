@@ -3,7 +3,7 @@ import Crypto
 import Foundation
 
 /// SRP-6a 客户端（CarPlay/AirPlay pair-setup，HAP 变体：3072-bit 群、g=5、SHA-512）。
-/// 公式有两组向量验着（CarPlayCryptoTests）：srptools 生成的一组，和照参考实现的写法独立算的一组（含公钥以零字节
+/// 公式有两组向量验着（CarPlayCryptoTests）：srptools 生成的一组，和另一份脚本照公式独立算的一组（含公钥以零字节
 /// 开头的情形）。用户名固定 "Pair-Setup"，口令为 PIN。
 public struct SRP6aClient {
     /// RFC 5054 / RFC 3526 的 3072-bit 安全素数（HAP 用）。
@@ -36,7 +36,8 @@ public struct SRP6aClient {
     }
 
     public struct Result: Equatable, Sendable {
-        public let clientPublic: Data  // A（定长大端）
+        /// A，线上的写法：大端、不带前导零（手机就是这样发的——以零字节开头的那一种是 383 个字节）。
+        public let clientPublic: Data
         public let clientProof: Data  // M1
         public let sessionKey: Data  // K
     }
@@ -65,22 +66,20 @@ public struct SRP6aClient {
         let premaster = base.modPow(exponent, modulus)
         let sessionKey = Self.sha512(premaster.bytes())
         let proof = Self.clientProof(
-            modulus: modulus, generator: generator, salt: salt,
-            clientPublic: clientPub.bytes(minCount: padLength),
+            modulus: modulus, generator: generator, salt: salt, clientPublic: clientPub.bytes(),
             serverPublic: serverPublic.bytes(minCount: padLength), sessionKey: sessionKey)
 
-        return Result(
-            clientPublic: clientPub.bytes(minCount: padLength), clientProof: proof,
-            sessionKey: sessionKey)
+        return Result(clientPublic: clientPub.bytes(), clientProof: proof, sessionKey: sessionKey)
     }
 
     // MARK: - 私有
 
     /// M1 = H(H(N) XOR H(g) | H(用户名) | 盐 | A | B | K)。
     ///
-    /// A、B 用线上的那 384 个字节（定长，前面的零留着），和参考实现一样。
-    /// 去掉前导零的写法只在 A 或 B 恰好以零字节开头时
-    /// 算得不一样，大约每 128 次配对一次，所以平时看不出来。
+    /// A 用手机在线上发来的那几个字节（不带前导零），B 用线上的那 384 个字节（定长，前面的零留着）。两种写法
+    /// 只在那个数恰好以零字节开头时算得不一样，各约 256 次配对一次，平时看不出来——真手机上撞见过一回：它的
+    /// A 以零字节开头，线上发来的是 383 个字节，照定长算的证明和它给的对不上，那一条连接的配对没过（它随后
+    /// 重连、重新配了一遍才成）。
     static func clientProof(
         modulus: BigUInt, generator: BigUInt, salt: Data, clientPublic: Data, serverPublic: Data,
         sessionKey: Data
@@ -159,12 +158,12 @@ public struct SRP6aServer {
         let base = (clientPublic * v.modPow(u, modulus)) % modulus
         let premaster = base.modPow(serverPrivate, modulus)
         let sessionKey = SRP6aClient.sha512(premaster.bytes())
-        let paddedA = clientPublic.bytes(minCount: padLength)
+        // M1 里的 A 照手机在线上发的写法（不带前导零，见 `SRP6aClient.clientProof`）。
         let m1 = SRP6aClient.clientProof(
-            modulus: modulus, generator: generator, salt: salt, clientPublic: paddedA,
+            modulus: modulus, generator: generator, salt: salt, clientPublic: clientPublic.bytes(),
             serverPublic: serverPublic.bytes(minCount: padLength), sessionKey: sessionKey)
-        // M2 = H(A | M1 | K)，A 同样是定长的。
-        let m2 = SRP6aClient.sha512(paddedA + m1 + sessionKey)
+        // M2 = H(A | M1 | K)，A 是定长的。
+        let m2 = SRP6aClient.sha512(clientPublic.bytes(minCount: padLength) + m1 + sessionKey)
         return Session(sessionKey: sessionKey, expectedClientProof: m1, serverProof: m2)
     }
 }

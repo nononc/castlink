@@ -164,18 +164,30 @@ final class ExperimentRowsTests: XCTestCase {
     func testTheCountOnTheSettingsRowMatchesTheSwitchesDrawnOn() {
         let chinese = CastPresentation(copy: .chineseSimplified)
         let toggles = Experiments.all.filter { $0.kind == .toggle }.map(\.id)
-        XCTAssertEqual(toggles.count, Experiments.all.count, "前提：现在在试的都是开关")
+        // 几选一的只有「车机热点信道」一项：选了别的档也算一项（那一页上它行尾写的不是默认那一档）。
+        XCTAssertEqual(
+            Experiments.all.filter { $0.kind != .toggle }.map(\.id), [Experiments.wifiChannel],
+            "前提：现在在试的除了开关只有这一项几选一")
         for mask in 0..<(1 << toggles.count) {
-            var choices = ExperimentChoices()
-            for (index, id) in toggles.enumerated() {
-                choices.set(id, on: mask & (1 << index) != 0)
-            }
-            for sendsAudio in [true, false] {
-                let rows = chinese.experimentRows(CastSettings(sendsAudio: sendsAudio, experiments: choices))
-                let drawnOn = rows.filter { $0.control == .toggle(isOn: true) }.count
-                XCTAssertEqual(
-                    chinese.experimentsEntry(choices)?.value, drawnOn == 0 ? nil : "已开启 \(drawnOn) 项",
-                    "拨法 \(mask)，传输声音 \(sendsAudio)")
+            for channel in ["ch36", "ch161"] {
+                var choices = ExperimentChoices()
+                for (index, id) in toggles.enumerated() {
+                    choices.set(id, on: mask & (1 << index) != 0)
+                }
+                choices.choose(Experiments.wifiChannel, channel)
+                for sendsAudio in [true, false] {
+                    let rows = chinese.experimentRows(
+                        CastSettings(sendsAudio: sendsAudio, experiments: choices))
+                    let picked = rows.filter {
+                        guard case .choice(let options, let selected) = $0.control else { return false }
+                        return selected != options.first?.id
+                    }.count
+                    let drawnOn = rows.filter { $0.control == .toggle(isOn: true) }.count + picked
+                    XCTAssertEqual(picked, channel == "ch36" ? 0 : 1)
+                    XCTAssertEqual(
+                        chinese.experimentsEntry(choices)?.value, drawnOn == 0 ? nil : "已开启 \(drawnOn) 项",
+                        "拨法 \(mask)，信道 \(channel)，传输声音 \(sendsAudio)")
+                }
             }
         }
         var greyed = ExperimentChoices()
@@ -297,6 +309,68 @@ final class ExperimentRowsTests: XCTestCase {
             liveEnv.contains(
                 "asksForMicrophoneEvenIfTheCarSaysNone: experiments.isOn(Experiments.siriCarMic)"),
             "亿连接收端须按 siriCarMic 每次开投现读决定是否硬请")
+    }
+
+    /// 「车机热点信道」那一行：几选一，各档叫「信道 N」，头一档带「（默认）」；说明说的是请手机连车机热点时
+    /// 告知的信道、拿来验什么，后面接生效那一句。
+    func testTheCarHotspotChannelRowListsItsChannelsWithTheDefaultMarked() throws {
+        let zh = CastPresentation(copy: .chineseSimplified)
+        let en = CastPresentation(copy: .english)
+        var choices = ExperimentChoices()
+        let row = try XCTUnwrap(zh.experimentRows(choices).first { $0.id == Experiments.wifiChannel })
+        XCTAssertEqual(row.title, "车机热点信道")
+        XCTAssertEqual(
+            row.note,
+            "请手机连接车机热点时告知的信道。用于验证与车机热点实际所用信道一致时，能否缩短连接用时。下次投屏时生效。")
+        XCTAssertTrue(row.isEnabled)
+        XCTAssertEqual(
+            row.control,
+            .choice(
+                options: [
+                    .init(id: "ch36", label: "信道 36（默认）"), .init(id: "ch149", label: "信道 149"),
+                    .init(id: "ch153", label: "信道 153"), .init(id: "ch157", label: "信道 157"),
+                    .init(id: "ch161", label: "信道 161"),
+                ], selected: "ch36"))
+        XCTAssertEqual(Experiments.all.last?.id, Experiments.wifiChannel, "排在那一页的最后")
+
+        choices.choose(Experiments.wifiChannel, "ch161")
+        let english = try XCTUnwrap(en.experimentRows(choices).first { $0.id == Experiments.wifiChannel })
+        XCTAssertEqual(english.title, "Car Hotspot Channel")
+        XCTAssertEqual(
+            english.note,
+            "The channel given to the phone when it is asked to join the car’s hotspot. Used to verify whether "
+                + "the phone joins sooner when it matches the channel the hotspot actually uses. "
+                + "Takes effect at the next cast.")
+        guard case .choice(let options, let selected) = english.control else { return XCTFail("不是几选一") }
+        XCTAssertEqual(selected, "ch161")
+        XCTAssertEqual(
+            options.map(\.label),
+            ["Channel 36 (Default)", "Channel 149", "Channel 153", "Channel 157", "Channel 161"])
+        XCTAssertNil(CastCopy.chineseSimplified.experimentOption(Experiments.wifiChannel, "ch165"))
+        XCTAssertNil(CastCopy.chineseSimplified.experimentOption(Experiments.cornerMasks, "ch36"))
+    }
+
+    /// 苹果端入口接线（Linux 不编 `App/`，拿源码文字钉死）：请手机来连的那一包（`0x4301`）里的信道照
+    /// 「车机热点信道」选的那一档带；调试启动参数给了信道的盖过它。试投那一包（不带凭据）用的是同一个数。
+    func testAppCompositionRootTakesTheHotspotChannelFromTheExperiment() throws {
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let registration = try String(
+            contentsOf: root.appendingPathComponent("App/CastLinkApp/ExperimentalCarPlayRegistration.swift"),
+            encoding: .utf8)
+        XCTAssertTrue(
+            registration.contains(
+                """
+                            let channel =
+                                debugChannel
+                                ?? Experiments.wifiChannelNumber(experiments?.option(Experiments.wifiChannel))
+                """), "信道：调试参数给了的用它，否则照实验功能里选的那一档")
+        XCTAssertTrue(registration.contains("? IAP2WiFiParameters.probe(channel: channel)"))
+        XCTAssertTrue(
+            registration.contains(
+                "ssid: $0.networkName, password: $0.password, channel: channel,"))
+        XCTAssertFalse(registration.contains("channel: debugChannel"), "不再直接拿调试参数那一个数")
+        XCTAssertTrue(registration.contains("let debugChannel: UInt8? = nil"), "正式构建里没有调试参数")
     }
 
     /// 上一条说的那一行是展示层给的；设置页（只在 Apple 平台上编）得真照它画：拿整份设置去要各行（不是只拿实验功能的

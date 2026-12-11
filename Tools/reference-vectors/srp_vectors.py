@@ -7,9 +7,10 @@
   k = H(PAD(N) | PAD(g))                 x = H(盐 | H("Pair-Setup:" | 口令))        v = g^x
   B = k·v + g^b                           A = g^a                                    u = H(PAD(A) | PAD(B))
   S = (A · v^u)^b                         K = H(MIN(S))
-  M1 = H( H(MIN(N)) xor H(MIN(g)) | H("Pair-Setup") | 盐 | PAD(A) | PAD(B) | K )
+  M1 = H( H(MIN(N)) xor H(MIN(g)) | H("Pair-Setup") | 盐 | MIN(A) | PAD(B) | K )
   M2 = H( PAD(A) | M1 | K )
-要盯的是 M1、M2 里的 A、B 用定长：去掉前导零的写法只在 A 或 B 以零字节开头时算得不一样。
+要盯的是 M1 里的 A 去掉前导零（手机在线上发的 A 不带前导零，它的证明照那几个字节算），B 和 M2 里的 A 用定长：
+两种写法只在 A 或 B 以零字节开头时算得不一样。
 """
 import hashlib
 
@@ -56,7 +57,7 @@ def run(a, b):
     assert shared == pow((server_public - K_MULTIPLIER * V) % N, a + u * X, N), "两头算的共享值不一样"
     key = digest(minimal(shared))
     mask = bytes(p ^ q for p, q in zip(digest(minimal(N)), digest(minimal(G))))
-    client_proof = digest(mask, digest(b"Pair-Setup"), SALT, pad(client_public), pad(server_public), key)
+    client_proof = digest(mask, digest(b"Pair-Setup"), SALT, minimal(client_public), pad(server_public), key)
     server_proof = digest(pad(client_public), client_proof, key)
     first = lambda value: pad(value)[0]
     return {

@@ -94,6 +94,32 @@ final class ExperimentsTests: XCTestCase {
         }
     }
 
+    /// 「车机热点信道」：几选一，头一档（默认）是现在的做法 36；各档对它自己的信道号。没选过、认不出的词、
+    /// 表里没有的档一律按 36——请手机来连的那一包里不能带一个没人选过的信道。
+    func testTheCarHotspotChannelStartsAt36AndEachOptionNamesItsChannel() throws {
+        let row = try XCTUnwrap(Experiments.find(Experiments.wifiChannel))
+        guard case .choice(let options) = row.kind else { return XCTFail("不是几选一：\(row.kind)") }
+        XCTAssertEqual(row.effect, .nextCast)
+        XCTAssertEqual(row.defaultValue, "ch36")
+        XCTAssertEqual(options.map { Experiments.wifiChannelNumber($0) }, [36, 149, 153, 157, 161])
+        XCTAssertEqual(Experiments.wifiChannelNumber(nil), 36)
+        XCTAssertEqual(Experiments.wifiChannelNumber("bogus"), 36)
+        XCTAssertEqual(Experiments.wifiChannelNumber("ch165"), 36, "表里没有的档不认")
+        XCTAssertEqual(Experiments.wifiChannelNumber("ch"), 36)
+
+        var choices = ExperimentChoices()
+        XCTAssertEqual(Experiments.wifiChannelNumber(choices.option(Experiments.wifiChannel)), 36)
+        XCTAssertEqual(choices.summary(), [])
+        choices.choose(Experiments.wifiChannel, "ch161")
+        XCTAssertEqual(Experiments.wifiChannelNumber(choices.option(Experiments.wifiChannel)), 161)
+        XCTAssertEqual(choices.summary(), ["wifiChannel=ch161"], "选了别的档记进诊断记录")
+        let box = CurrentExperiments()
+        box.replace(with: choices)
+        XCTAssertEqual(Experiments.wifiChannelNumber(box.option(Experiments.wifiChannel)), 161)
+        choices.choose(Experiments.wifiChannel, "ch36")
+        XCTAssertEqual(choices, ExperimentChoices(), "选回默认那一档的不再记着")
+    }
+
     // MARK: 用户拨的
 
     func testTurningTogglesOnAndBackOff() {

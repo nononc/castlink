@@ -44,6 +44,7 @@ PlayPort 的相关部分源自 DiPlay / xcertplay。本项目未直接对照这�
 | `IOHIDFamily` | <https://github.com/apple-oss-distributions/IOHIDFamily> | APSL-2.0 | 公开 `IOHIDUserDeviceTest.c` / `IOUserHIDEventDriver.cpp` 多点触控 HID 描述符规范 |
 | `LIVI` | <https://github.com/f-io/LIVI> | GPL-3.0 | 车机端多点触控 HID 描述符行为交叉印证 |
 | `carplayd` | <https://github.com/lvalen91/carplayd> | Unlicense | CarPlay 接收端能力声明与控制面行为参考 |
+| `HomeKitADK` | <https://github.com/apple/HomeKitADK> | Apache-2.0 | pair-setup 中 SRP-6a 双方证明里客户端公钥的前导零处理对照 |
 | `usbmuxd` / `libusbmuxd` | <https://github.com/libimobiledevice/usbmuxd> / <https://github.com/libimobiledevice/libusbmuxd> | GPL-2.0 / LGPL-2.1 | `Sources/Tools/CableHost/UsbmuxProtocol.swift` 的 16 字节头 + XML 属性列表线上格式参照其公开协议说明独立编写，未复制代码 |
 
 ## 四、测试向量交叉核对工具

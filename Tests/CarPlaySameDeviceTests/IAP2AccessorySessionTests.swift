@@ -364,6 +364,51 @@ final class IAP2AccessorySessionTests: XCTestCase {
         XCTAssertEqual(CarPlayDiagnosticCode.classify(ArbitrarySecretError()), "other")
     }
 
+    /// 画面格式对不上、内容源拆了重起时，手机照上一个的请求已经连进来了：新起的这一个还没发过请求，控制连接
+    /// 先接入，`0x4300` 到了也不再发 `0x4301`（不去打断正连着的那一条）。真机上见过的这一种是声音流要完了、
+    /// 画面一直不来：等满启动时限收场。这不是「手机没提供车载界面」（它说了可用，连都连进来了），归到「手机连
+    /// 过来了、没走完」——上头照这一种会自己再试一次，界面也不叫人去查 Siri 和访问限制。
+    func testAPhoneThatCameUnaskedAndNeverStartsEndsAsStalledRatherThanNotOffered() async throws {
+        let clock = VirtualClock()
+        let host = VirtualIAP2Host()
+        let notes = NoteRecorder()
+        let activator = IAP2SameDeviceActivator(
+            transport: host, signer: StubAuthSigner(), localAddress: "192.168.43.2",
+            wifi: nil, clock: clock, notes: notes)
+        let handle = try await activator.activateIAP2(
+            request: SameDeviceActivationRequest(
+                deviceName: "CastLink", deviceID: "11:22:33:44:55:66",
+                controlPort: 7000, prefer: .hd1080p30, usesPersonalHotspot: false))
+        await handle.notifyControlAccepted()
+
+        clock.advance(by: .milliseconds(100))
+        let heard = await waitUntil {
+            notes.snapshot().contains { $0.topic == "carplay.iap2.carplay_available" }
+        }
+        XCTAssertTrue(heard, "手机说了「车载界面可用」")
+        let requested = await host.startSessionCount()
+        XCTAssertEqual(requested, 0, "控制连接已经接入：不再发 0x4301")
+        // 「可用」那一下办完了再拨钟。
+        for _ in 0..<100 { await Task.yield() }
+
+        for (step, total) in [(5_200, "5.3"), (14_600, "19.9")] {
+            clock.advance(by: .milliseconds(Int64(step)))
+            for _ in 0..<100 { await Task.yield() }
+            let stoppedEarly = await host.stopCount()
+            XCTAssertEqual(stoppedEarly, 0, "\(total) 秒：还没到启动时限，不另掐短的")
+            guard stoppedEarly == 0 else { return }
+        }
+        clock.advance(by: .milliseconds(200))
+        var endedReason: String?
+        for await event in handle.events {
+            if case .ended(let reason) = event { endedReason = reason }
+        }
+        XCTAssertEqual(endedReason, "session_start_timeout")
+        XCTAssertEqual(handle.endingBeforeFirstPicture, .stalledAfterPhoneConnected)
+        let timeout = notes.snapshot().last { $0.topic == "carplay.iap2.session_start_timeout" }
+        XCTAssertEqual(timeout?.fields.first { $0.name == "accepted" }?.value, "1", "记录里看得出手机连进来过")
+    }
+
     // MARK: - 5. 故障注入：20 秒启动超时与 45 秒控制连接超时（VirtualClock）
 
     func testActivatorTriggers20SecondStartTimeoutWhenHostStalls() async throws {
@@ -1567,6 +1612,8 @@ final class IAP2AccessorySessionTests: XCTestCase {
                 .wifiRejoinedWithoutConnection
             ),
             ("session_start_timeout", true, true, true, false, false, false, .carPlayNotOffered),
+            // 手机的控制连接已经接入过（上一个内容源请来的那一条）：不是「没提供车载界面」。
+            ("session_start_timeout", true, true, true, true, false, false, .stalledAfterPhoneConnected),
             ("session_start_timeout", false, false, false, false, false, false, .accessoryLinkNotOpened),
             ("session_start_timeout", true, false, false, false, false, false, .identityRejected),
             ("auth_rejected", true, false, false, false, false, false, .identityRejected),

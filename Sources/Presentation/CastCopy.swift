@@ -1289,6 +1289,7 @@ public struct CastCopy: Sendable, Equatable {
         case Experiments.ignoreActivation: return pick("车机未激活时继续投屏", "Keep Casting to an Unactivated Car")
         case Experiments.quietWhenSilent: return pick("无声时不发送声音数据", "Send No Audio Data While Silent")
         case Experiments.siriCarMic: return pick("Siri 使用车机麦克风", "Use Car Microphone for Siri")
+        case Experiments.wifiChannel: return pick("车机热点信道", "Car Hotspot Channel")
         default: return nil
         }
     }
@@ -1328,6 +1329,11 @@ public struct CastCopy: Sendable, Equatable {
                 "Send the car’s microphone to the phone and play Siri responses through the car. "
                     + "Attempts recording even when the car does not advertise a microphone, "
                     + "and stops automatically if no audio arrives.")
+        case Experiments.wifiChannel:
+            return pick(
+                "请手机连接车机热点时告知的信道。用于验证与车机热点实际所用信道一致时，能否缩短连接用时。",
+                "The channel given to the phone when it is asked to join the car’s hotspot. Used to verify whether "
+                    + "the phone joins sooner when it matches the channel the hotspot actually uses.")
         default: return nil
         }
     }
@@ -1341,10 +1347,18 @@ public struct CastCopy: Sendable, Equatable {
         }
     }
 
-    /// 「几选一」的那一种，各档在界面上的叫法。现在没有这一种的项（双指的三档转正成一档、连开关删了）；
-    /// 再加几选一的项时在这里给各档起名字。
+    /// 「几选一」的那一种，各档在界面上的叫法。这一项没有这一档的是 nil。
+    ///
+    /// 「车机热点信道」：各档叫「信道 N」，头一档（现在的做法）后面带「（默认）」。
     public func experimentOption(_ id: String, _ option: String) -> String? {
-        nil
+        guard id == Experiments.wifiChannel, case .choice(let options)? = Experiments.find(id)?.kind,
+            options.contains(option)
+        else { return nil }
+        let number = Experiments.wifiChannelNumber(option)
+        if option == options.first {
+            return pick("信道 \(number)（默认）", "Channel \(number) (Default)")
+        }
+        return pick("信道 \(number)", "Channel \(number)")
     }
 
     public var about: String { pick("关于", "About") }

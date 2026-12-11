@@ -538,8 +538,8 @@ public final class BluetoothCarConnector: BluetoothCarConnecting, @unchecked Sen
     /// - 交给通道的脚本里带着 `listensInBackground`（系统在后台只给带着服务号的那种听法），记录里 `state=started`
     ///   那一笔多一个 `background=1`。**不看连接器此刻以为在不在前台**：这一声只有那个操作会说，它运行时 App
     ///   多半真的在后台，而系统那一声「退到后台了」可能还没到这里；点着服务号的听法在前台也听得到车机。
-    /// - 办着的时候「退到后台了」那一声不收它（`leftForeground()`）：它本来就是许在后台办的。用户点停止、照平常
-    ///   那样开投了，照旧收。App 真的到过前台之后（`cameToForeground()`）它就是平常的一回，再离开照旧收。
+    /// - 办着的时候「退到后台了」那一声不收它（`leftForeground()`）：它本来就是许在后台办的——那一声晚到的、
+    ///   人中途打开 App 又离开的，都一样。用户点停止、照平常那样开投了，照旧收。
     /// - 进程要活到这一回办完，由叫的那一方管（那个操作先把保活点起来）；这里不向系统要后台时间。
     public func permitTheNextAskInBackground() {
         lock.withLock { permitsBackground = true }
@@ -549,13 +549,10 @@ public final class BluetoothCarConnector: BluetoothCarConnecting, @unchecked Sen
     /// 这条路就再也不起了。所以组合根有两处叫它，互不依赖：回到前台的那一声通知；每回问要不要听一轮蓝牙时，
     /// 系统说 App 此刻是活动的（`testTheCompositionRootWiresTheWholeWay` 拿源码文字钉着这两句）。多叫不碍事。
     ///
-    /// 许了在后台起的那一回正办着的：从这一下起它就是平常的一回（`backgroundAttempt` 清掉）——人已经在看着
-    /// App，之后再离开，照平常那样当场收（`leftForeground()`）。
+    /// 许了在后台起的那一回正办着的不动：人中途打开 App 看一眼、再离开，它照旧办下去（`leftForeground()` 不收
+    /// 它）——要到了热点，控制器在后台也接（交给投屏的那一下不看前后台），进程由那个操作点着的保活撑着。
     public func cameToForeground() {
-        lock.withLock {
-            inForeground = true
-            backgroundAttempt = nil
-        }
+        lock.withLock { inForeground = true }
     }
 
     /// 照平常那样开投了——用户点了之后的那几秒里车机在网络上露了面，上次用的那一台自动连上了，或者用户点了

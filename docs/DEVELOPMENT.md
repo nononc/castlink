@@ -307,7 +307,8 @@ Tools/xcode/build-ios.sh        # 针对 iOS 构建应用，不签名
 
 面向使用者的功能应通过设置中的「实验功能」提供开关，见 [EXPERIMENTS.md](EXPERIMENTS.md)。启动参数用于自动化与测试台；
 与实验功能同名的参数（`-CastLinkVideoBackpressure`、`-CastLinkQuietWhenSilent`、`-CastLinkCornerMasks`、
-`-CastLinkAudioFeedbackV2`、`-CastLinkIgnoreActivation`）优先于设置中的开关。
+`-CastLinkAudioFeedbackV2`、`-CastLinkIgnoreActivation`）优先于设置中的开关；`-CastLinkWiFiChannel` 优先于实验功能
+「车机热点信道」所选的档位。
 
 分类：**甲**——用于截图、演示、自动化与协议对照；**乙**——面向使用者的试验项（多数另有实验功能开关，参数与开关取或）；
 **丙**——用于对照或探测。
@@ -329,7 +330,7 @@ Tools/xcode/build-ios.sh        # 针对 iOS 构建应用，不签名
 | `-CastLinkWiFiPassword <密码>` | 单进程盖过车载 Wi‑Fi 密码，不落盘（不给按开放网络） | 否（`#if DEBUG`） | 甲 | 苹果平台 | 同上 |
 | `-CastLinkWiFiFor <键>` | 配名称/密码写入指定接收端钥匙串，或配 `-CastLinkWiFiClear` 只清那一台（键形如 `协议\|身份`） | 否（`#if DEBUG`） | 甲 | 苹果平台 | `debug.wifi_seed status=saved\|failed\|unavailable\|bad_key secured=`（不记键） |
 | `-CastLinkWiFiClear` | 清掉钥匙串存着的 Wi‑Fi（配 `-CastLinkWiFiFor` 清单台，否则清全部；**会删用户数据，测试慎用**） | 否（`#if DEBUG`） | 甲 | 苹果平台 | `debug.wifi_seed status=cleared\|clear_failed scope=one\|all` |
-| `-CastLinkWiFiChannel <0–196>` | 请手机来连时 `0x4301` 报的信道（默认 36） | 否（`#if DEBUG`） | 乙（未进实验组） | 同机源 | 看 `carplay.iap2.session_requested channel=` |
+| `-CastLinkWiFiChannel <0–196>` | 请手机来连时 `0x4301` 报的信道（默认 36） | 否（`#if DEBUG`） | 乙（已进：`wifiChannel`） | 同机源 | 看 `carplay.iap2.session_requested channel=`；给出时优先于实验功能中所选的档位 |
 | `-CastLinkWiFiSecurityType <数>` | `0x4301` 报的 Wi‑Fi 安全类型调试覆写 | 否（`#if DEBUG`） | 甲 | 同机源 | 看 `carplay.iap2.session_requested` |
 | `-CastLinkHotspotWithWiFi` | 个人热点模式下仍在 `0x4301` 带保存的车机热点凭据（热点路对照） | 否（`#if DEBUG`） | 丙 | 同机源 | `debug.display param=hotspotWithWiFi status=applied value=1` |
 | `-CastLinkAudioFeedbackV2` | 音频 `/feedback` 改用浮点 `"sr"` 并附 `"timestampRawNs"` | 否（`#if DEBUG`） | 乙（已进：`audioFeedbackV2`） | 同机源 | `debug.display param=audioFeedbackV2 status=applied value=1`；与实验开关 OR 合并 |

@@ -25,6 +25,19 @@ final class CarFoundByProbingThroughControllerTests: XCTestCase {
         func change(_ work: (inout Value) -> Void) { lock.withLock { work(&value) } }
     }
 
+    /// 被叫了哪几样记着的保活（「在后台开始投屏」先点起来的那一段、每一次投屏各叫各的）。
+    private final class KeepAlive: CastKeepAlive, @unchecked Sendable {
+        private let entries = Box<[String]>([])
+        var calls: [String] { entries.now }
+        func castWillStart() async { entries.change { $0.append("willStart") } }
+        func castDidEnd() async { entries.change { $0.append("didEnd") } }
+        func appDidEnterBackgroundWhileCasting() async -> Bool {
+            entries.change { $0.append("background") }
+            return true
+        }
+        func appWillEnterForegroundWhileCasting() async { entries.change { $0.append("foreground") } }
+    }
+
     /// 一台车机：蓝牙里的那一半、它自己热点网络上的那一半，用的是成套的同一份身份。
     private struct Car: Sendable {
         let identity: VirtualCarIdentity
@@ -105,6 +118,7 @@ final class CarFoundByProbingThroughControllerTests: XCTestCase {
         let addresses = VirtualLocalAddresses([])
         let wall = Box(Date(timeIntervalSince1970: 1_800_000_000))
         let source = ScriptedSource()
+        let keepAlive = KeepAlive()
         let monitor: LocalLinkMonitor
         let vault: CarWiFiVault
         let controller: CastController
@@ -162,7 +176,10 @@ final class CarFoundByProbingThroughControllerTests: XCTestCase {
                 askCar: { await late.now?.connectEvenIfNotHeard() },
                 stopAsking: { await late.now?.cancel() },
                 askCarAndWait: { await late.now?.connectEvenIfNotHeardAndWait() ?? .calledOff },
-                carIsHeard: { late.now?.hearsACar ?? false })
+                carIsHeard: { late.now?.hearsACar ?? false },
+                appIsInFront: { late.now?.cameToForeground() },
+                asksInBackground: { late.now?.permitTheNextAskInBackground() })
+            environment.keepAlive = keepAlive
             environment.castBegan = { late.now?.castBegan() }
             environment.castEnded = { late.now?.castEnded() }
             environment.bluetoothCarLocated = { receiver in late.now?.carLocated(as: receiver) }
@@ -331,6 +348,16 @@ final class CarFoundByProbingThroughControllerTests: XCTestCase {
         /// 连接器新建的那条通道没连上车机（听到了、连不上）。
         func theNewestLinkFailsToConnect() {
             links.now.last?.send(.connecting)
+            links.now.last?.send(.closed(.connectFailed))
+        }
+
+        /// 连接器最近建的那条通道听到了车机、正在连它。
+        func theNewestLinkStartsToConnect() {
+            links.now.last?.send(.connecting)
+        }
+
+        /// 正在连的那条通道没连上（接着 `theNewestLinkStartsToConnect()`）。
+        func theNewestLinkDropsBeforeItConnects() {
             links.now.last?.send(.closed(.connectFailed))
         }
 
@@ -904,5 +931,547 @@ final class CarFoundByProbingThroughControllerTests: XCTestCase {
         XCTAssertEqual(snapshot.session?.peer.identity, camper.identity.announcedHUID)
         await controller.stopCasting()
         await controller.applicationDidEnterBackground()
+    }
+
+    // MARK: 在后台开始投屏
+
+    /// 「在后台开始投屏」从头串到尾：这台车以前用过、名下存着热点；人又上了车，手机没连着哪张网，App 在后台。
+    /// 运行操作 → 保活点起来 → 经蓝牙点名去找它（许在后台起的那一回）→ 车机给了热点 → 手机连上去 → 在那张
+    /// 网上找到它 → 出画面。保活先由操作点着，投屏起来之后归那一次。
+    func testTheBackgroundShortcutCastsTheCarUsedBeforeFromEndToEnd() async throws {
+        let chain = Chain()
+        defer { chain.monitor.stop() }
+        let controller = chain.controller
+        await controller.startDiscovery()
+        try await chain.useOnce(.wagon)
+        await chain.theAppGoesToTheBackground()
+        // 过了一阵人才又上车（紧挨着上一条蓝牙连接再连的话，连接器先歇几秒，那是另一条规矩）。
+        chain.idle(minutes: 5)
+        let (startsBefore, keptBefore) = (chain.starts.count, chain.keepAlive.calls.count)
+        let linksBefore = chain.linkCount
+
+        let mark = chain.clock.scheduledCount
+        let answer = await controller.castInBackgroundForShortcut()
+        XCTAssertEqual(answer, .searching)
+        let started = chain.notes.notes(about: "ble.connect").last { $0["state"] == "started" }
+        XCTAssertEqual(started?["background"], "1", "这一回是许在后台起的")
+        XCTAssertEqual(started?["named"], "1", "点名找上次用的那一台")
+        XCTAssertEqual(chain.linkCount, linksBefore + 1, "连接器建了一条新的通道")
+        XCTAssertEqual(chain.newestLinkIsTo, chain.identity)
+        try await waitUntil("操作先把保活点起来") {
+            Array(chain.keepAlive.calls.dropFirst(keptBefore)) == ["willStart"]
+        }
+
+        try await chain.theNewestLinkOpensAndTheCarGivesItsHotspot(since: mark)
+        try await chain.thePhoneJoinsAndTheSilentCarIsProbed()
+        try await chain.untilThePicture("后台起的那一次出画面了")
+        XCTAssertEqual(chain.starts.count, startsBefore + 1)
+        XCTAssertEqual(chain.starts.last, "user", "明说了要投：和点它那一行一样")
+        let runs = chain.notes.notes(about: "shortcut.run").map {
+            "\($0["action"] ?? "") \($0["outcome"] ?? "")"
+        }
+        XCTAssertEqual(runs, ["cast_background searching"])
+        let snapshot = await controller.snapshot
+        XCTAssertEqual(snapshot.session?.peer.identity, chain.identity.announcedHUID)
+        XCTAssertFalse(
+            chain.notes.notes(about: "ble.connect").contains { $0["state"] == "cancelled" },
+            "从头到尾没有哪一回被收掉")
+        await controller.stopCasting()
+    }
+
+    /// 同一条路，这一回操作运行在前、「退到后台了」在后（人刚离开 App 自动化就触发了）：连接器不把许了的那一回
+    /// 收掉，控制器不把这一回停下，照样投上。
+    func testTheBackgroundShortcutCarriesOnWhenLeavingTheFrontIsReportedLate() async throws {
+        let chain = Chain()
+        defer { chain.monitor.stop() }
+        let controller = chain.controller
+        await controller.startDiscovery()
+        try await chain.useOnce(.wagon)
+        chain.idle(minutes: 5)
+        let linksBefore = chain.linkCount
+
+        let mark = chain.clock.scheduledCount
+        let answer = await controller.castInBackgroundForShortcut()
+        XCTAssertEqual(answer, .searching)
+        XCTAssertEqual(chain.linkCount, linksBefore + 1)
+        await chain.theAppGoesToTheBackground()
+        XCTAssertFalse(
+            chain.notes.notes(about: "ble.connect").contains { $0["state"] == "cancelled" },
+            "晚到的那一声不收许了在后台起的那一回")
+
+        try await chain.theNewestLinkOpensAndTheCarGivesItsHotspot(since: mark)
+        try await chain.thePhoneJoinsAndTheSilentCarIsProbed()
+        try await chain.untilThePicture("照样投上了")
+        XCTAssertEqual(chain.starts.last, "user")
+        await controller.stopCasting()
+    }
+
+    /// 后台那一回正经蓝牙找车机时，人打开 App 看了一眼又离开：那一回照旧办下去（连接器不收它），要到了热点
+    /// 控制器在后台也接，照样投上——不用等人再回到 App。
+    func testOpeningTheAppMidwayAndLeavingAgainDoesNotStopTheBackgroundRun() async throws {
+        let chain = Chain()
+        defer { chain.monitor.stop() }
+        let controller = chain.controller
+        await controller.startDiscovery()
+        try await chain.useOnce(.wagon)
+        await chain.theAppGoesToTheBackground()
+        chain.idle(minutes: 5)
+
+        let linksBefore = chain.linkCount
+        let mark = chain.clock.scheduledCount
+        let answer = await controller.castInBackgroundForShortcut()
+        XCTAssertEqual(answer, .searching)
+        XCTAssertEqual(chain.linkCount, linksBefore + 1)
+        // 连接器每走一步是另起的一下报给控制器的；人的一来一回隔着几秒，先等它报到。
+        try await waitUntil("控制器看到蓝牙那一回在办") {
+            await controller.snapshot.cars.contains { car in
+                if case .bluetooth = car.activity { return true }
+                return false
+            }
+        }
+        await chain.theAppComesBackToTheFront()
+        await chain.theAppGoesToTheBackground()
+        XCTAssertFalse(
+            chain.notes.notes(about: "ble.connect").contains { $0["state"] == "cancelled" },
+            "一来一回都不收许了在后台起的那一回")
+        XCTAssertEqual(chain.linkCount, linksBefore + 1, "还是那一条通道")
+
+        try await chain.theNewestLinkOpensAndTheCarGivesItsHotspot(since: mark)
+        try await chain.thePhoneJoinsAndTheSilentCarIsProbed()
+        try await chain.untilThePicture("人不在 App 里，照样投上了")
+        XCTAssertEqual(chain.starts.last, "user")
+        XCTAssertTrue(chain.keepAlive.calls.contains("background"), "在后台开始的那一次问了保活一声")
+        await controller.stopCasting()
+    }
+
+    /// 后台那一回正经蓝牙连车机时人打开了 App——之前系统那一声「退到后台了」晚到过，或者他已经打开过又离开过
+    /// 一回。那一回一直在办（连接器不收许在后台起的那一回），不是被后台收掉的：控制器不当成「回前台接着要」再
+    /// 起一遍——不记 `cast.join state=ask_car after=background`，清单里那一行照旧挂着蓝牙的进度，还是那一条
+    /// 通道。这一回随后没连上车机：原因照样挂在那一行上。
+    func testOpeningTheAppWhileTheBackgroundAskIsStillBeingMadeDoesNotMakeItAgain() async throws {
+        for path in ["leavingReportedLate", "openedAndLeftBefore"] {
+            let chain = Chain()
+            defer { chain.monitor.stop() }
+            let controller = chain.controller
+            await controller.startDiscovery()
+            try await chain.useOnce(.wagon)
+            if path == "openedAndLeftBefore" { await chain.theAppGoesToTheBackground() }
+            chain.idle(minutes: 5)
+            let linksBefore = chain.linkCount
+
+            let answer = await controller.castInBackgroundForShortcut()
+            XCTAssertEqual(answer, .searching, path)
+            XCTAssertEqual(chain.linkCount, linksBefore + 1, path)
+            chain.theNewestLinkStartsToConnect()
+            let step = { @Sendable () async -> BluetoothCarConnection.Step? in
+                for car in await controller.snapshot.cars {
+                    if case .bluetooth(let step) = car.activity { return step }
+                }
+                return nil
+            }
+            try await waitUntil("控制器看到蓝牙那一回在连车机（\(path)）") { await step() == .reaching }
+            if path == "openedAndLeftBefore" { await chain.theAppComesBackToTheFront() }
+            await chain.theAppGoesToTheBackground()
+            await chain.theAppComesBackToTheFront()
+
+            let again = chain.notes.notes(about: "cast.join").filter { $0["after"] == "background" }
+            XCTAssertTrue(again.isEmpty, "那一回没被收掉：不当成回前台接着要（\(path)）")
+            let shown = await step()
+            XCTAssertEqual(shown, .reaching, "那一行照旧挂着蓝牙的进度（\(path)）")
+            XCTAssertEqual(chain.linkCount, linksBefore + 1, "还是那一条通道（\(path)）")
+            XCTAssertFalse(
+                chain.notes.notes(about: "ble.connect").contains { $0["state"] == "cancelled" }, path)
+
+            chain.theNewestLinkDropsBeforeItConnects()
+            try await waitUntil("没连上车机的原因挂在那一行上（\(path)）") {
+                await controller.snapshot.cars.contains { car in
+                    if case .ended(let how) = car.activity, case .bluetooth = how.cause { return true }
+                    return false
+                }
+            }
+        }
+    }
+
+    /// 车不在跟前（自动化在别处被触发了）：蓝牙听满没听到，以「未通过蓝牙发现车机」收场，不带着存着的热点去连、
+    /// 手机不离开当前的网。保活点满时限收掉，之后不留下排着的事。等人真的上了车再运行一回，照样投上。
+    func testTheBackgroundShortcutFindsNoCarThenWorksOnTheNextRun() async throws {
+        let chain = Chain()
+        defer { chain.monitor.stop() }
+        let controller = chain.controller
+        await controller.startDiscovery()
+        try await chain.useOnce(.wagon)
+        await chain.theAppGoesToTheBackground()
+        chain.idle(minutes: 5)
+        chain.nearby.change { $0 = [] }
+        let (startsBefore, linksBefore) = (chain.starts.count, chain.linkCount)
+
+        let first = await controller.castInBackgroundForShortcut()
+        XCTAssertEqual(first, .searching)
+        // 运行第二遍（自动化连着触发两次）：还是那一回，不另起一条通道。
+        let again = await controller.castInBackgroundForShortcut()
+        XCTAssertEqual(again, .searching)
+        XCTAssertEqual(chain.linkCount, linksBefore + 1)
+        chain.theNewestLinkHearsNoCar()
+        try await waitUntil("没听到车机：那一回收了场") {
+            chain.notes.notes(about: "ble.connect").last?["state"] == "failed"
+        }
+        XCTAssertEqual(chain.notes.notes(about: "ble.connect").last?["reason"], "carNotHeard")
+        let probes: @Sendable () -> [String?] = {
+            chain.notes.notes(about: "shortcut.probe").map { $0["state"] }
+        }
+        for _ in 0..<14 where probes().last != "done" {
+            let before = probes().count
+            chain.idle(seconds: 10)
+            try await waitUntil("保活那一段又记了一笔") { probes().count > before }
+        }
+        try await waitUntil("保活点满时限收掉") { probes().last == "done" }
+        let idle = await controller.snapshot
+        XCTAssertNil(idle.session)
+        XCTAssertNil(idle.autoRetry)
+        XCTAssertEqual(chain.starts.count, startsBefore, "没有哪一次投屏")
+        XCTAssertEqual(chain.keepAlive.calls.last, "didEnd")
+
+        // 人上了车：再运行一回。
+        chain.idle(minutes: 10)
+        chain.nearby.change { $0 = [.wagon] }
+        let mark = chain.clock.scheduledCount
+        let second = await controller.castInBackgroundForShortcut()
+        XCTAssertEqual(second, .searching)
+        XCTAssertEqual(chain.linkCount, linksBefore + 2)
+        try await chain.theNewestLinkOpensAndTheCarGivesItsHotspot(since: mark)
+        try await chain.thePhoneJoinsAndTheSilentCarIsProbed()
+        try await chain.untilThePicture("这一回投上了")
+        XCTAssertEqual(chain.starts.count, startsBefore + 1)
+        await controller.stopCasting()
+    }
+
+    /// 后台起的那一次投着，人熄火下车：手机离开了车机的网，App 等车机回来；进程随后被挂起（程序的钟不走），
+    /// 等过了期限也没有闹钟来收场。人再上车、操作又运行：先照墙上的钟把那一次收掉，再从头找车机、照样投上
+    /// ——不答一句「正在连接」了事。
+    func testAfterTheCarWentAwayTheNextBackgroundRunStartsOver() async throws {
+        let chain = Chain()
+        defer { chain.monitor.stop() }
+        let controller = chain.controller
+        await controller.startDiscovery()
+        try await chain.useOnce(.wagon)
+        await chain.theAppGoesToTheBackground()
+        chain.idle(minutes: 5)
+
+        var mark = chain.clock.scheduledCount
+        let first = await controller.castInBackgroundForShortcut()
+        XCTAssertEqual(first, .searching)
+        try await chain.theNewestLinkOpensAndTheCarGivesItsHotspot(since: mark)
+        try await chain.thePhoneJoinsAndTheSilentCarIsProbed()
+        try await chain.untilThePicture("后台起的那一次出画面了")
+        let endsBefore = chain.notes.notes(about: "cast.end").count
+
+        // 熄火下车：手机离开车机的网，留着的那条蓝牙连接也断了。
+        chain.addresses.set([])
+        chain.monitor.recheck()
+        await controller.refreshLocalAddresses()
+        chain.theCarDropsTheBluetoothLink()
+        chain.idle(seconds: 3)
+        try await waitUntil("在等车机回来") {
+            if case .streaming? = await controller.snapshot.session?.phase { return false }
+            return await controller.snapshot.session != nil
+        }
+        // 进程被挂起：只有墙上的钟在走。被叫醒的那一下，早该响的短闹钟先响（宿留着的那几条旧连接到了时限关掉）；
+        // 等车机回来的那只长闹钟按程序的钟还远没到点。
+        chain.wall.change { $0.addTimeInterval(30 * 60) }
+        chain.clock.advance(by: .seconds(10))
+        try await waitUntil("留着的旧连接到时限关了") {
+            chain.notes.notes(about: "easyconn.held.closed").contains { $0["by"] == "limit" }
+        }
+        let waiting = await controller.snapshot
+        XCTAssertNotNil(waiting.session, "前提：按程序的钟还在等车机回来")
+
+        mark = chain.clock.scheduledCount
+        let linksBefore = chain.linkCount
+        let second = await controller.castInBackgroundForShortcut()
+        XCTAssertEqual(second, .searching, "那一次早该收场了：不照它答「正在连接」")
+        let ends = chain.notes.notes(about: "cast.end")
+        XCTAssertEqual(ends.count, endsBefore + 1)
+        XCTAssertEqual(ends.last?["cause"], "receiverDidNotReturn")
+        // 紧挨着上一条蓝牙连接（刚断的那一条）：连接器先歇几秒再连。
+        chain.idle(seconds: 5)
+        try await waitUntil("连接器又建了一条通道") { chain.linkCount == linksBefore + 1 }
+        try await chain.theNewestLinkOpensAndTheCarGivesItsHotspot(since: mark)
+        try await chain.thePhoneJoinsAndTheSilentCarIsProbed()
+        try await chain.untilThePicture("这一回又投上了")
+        await controller.stopCasting()
+    }
+
+    /// 操作运行时手机已经在车机的网上（系统自己连上了它存着的那张网）：不用蓝牙，带着存着的热点照「已经在
+    /// 它的网上」那条路去找它、投上。保活先由操作点着，投屏起来之后归那一次。
+    func testTheBackgroundShortcutCastsWithoutBluetoothWhenThePhoneIsAlreadyOnTheCarsNetwork() async throws {
+        let chain = Chain()
+        defer { chain.monitor.stop() }
+        let controller = chain.controller
+        await controller.startDiscovery()
+        try await chain.useOnce(.wagon)
+        await chain.theAppGoesToTheBackground()
+        chain.idle(minutes: 5)
+        chain.addresses.set([Car.wagon.phoneOnItsNetwork])
+        chain.monitor.recheck()
+        let (startsBefore, linksBefore) = (chain.starts.count, chain.linkCount)
+        let (mark, stagesBefore) = (chain.clock.scheduledCount, chain.stages.count)
+        let answer = await controller.castInBackgroundForShortcut()
+        XCTAssertEqual(answer, .started)
+        XCTAssertEqual(chain.linkCount, linksBefore, "没去找蓝牙")
+        XCTAssertEqual(chain.notes.notes(about: "cast.join").last?["state"], "saved")
+        XCTAssertEqual(chain.starts.count, startsBefore + 1)
+        XCTAssertEqual(chain.starts.last, "user")
+        // 内容源带着那张网的名称密码请手机来连，手机连进来了：它就在车机的网上，不用等「新连上的网」。
+        chain.source.report(SourceActivity(phoneHasConnected: true))
+        try await waitUntil("认出手机本来就在车机的网上，在找车机") {
+            chain.stages.dropFirst(stagesBefore).contains("wifi_joined")
+        }
+        XCTAssertEqual(
+            Array(chain.stages.dropFirst(stagesBefore)), ["joining_wifi", "phone_connected", "wifi_joined"])
+        let probing = await chain.clock.newTimer(since: mark, lasting: CastController.bluetoothProbeAfter)
+        XCTAssertTrue(probing, "车机不宣告：挂着试连的那只闹钟")
+        chain.clock.advance(by: CastController.bluetoothProbeAfter)
+        try await chain.untilThePicture("没用蓝牙也投上了")
+        try await waitUntil("先点起来的那一段保活让给了这一次投屏") {
+            chain.notes.notes(about: "shortcut.probe").last?["state"] != "started"
+        }
+        await controller.stopCasting()
+    }
+
+    /// 后台那一回没找到车机（车机还没启动好，蓝牙听满了没听到）：这一回到此为止。之后人解锁、打开 App，车机这时
+    /// 起来了——听的那一圈听到它，App 自己去向它要热点、投上，不用人再点。
+    func testAfterABackgroundRunFoundNoCarOpeningTheAppCastsOnceTheCarIsHeard() async throws {
+        let chain = Chain()
+        defer { chain.monitor.stop() }
+        let controller = chain.controller
+        await controller.startDiscovery()
+        try await chain.useOnce(.wagon)
+        await chain.theAppGoesToTheBackground()
+        chain.idle(minutes: 11)
+        chain.nearby.change { $0 = [] }
+
+        let answer = await controller.castInBackgroundForShortcut()
+        XCTAssertEqual(answer, .searching)
+        chain.theNewestLinkHearsNoCar()
+        try await waitUntil("没听到车机：那一回收了场") {
+            chain.notes.notes(about: "ble.connect").last?["state"] == "failed"
+        }
+        chain.idle(seconds: 30)
+        let startsBefore = chain.starts.count
+
+        // 人打开了 App；车机这时起来了，在广播。
+        chain.nearby.change { $0 = [.wagon] }
+        let listening = chain.startListening()
+        defer { listening.forEach { $0.cancel() } }
+        await chain.theAppComesBackToTheFront()
+        try await waitUntil("听上了") { chain.listening.isListening && chain.listening.isCaughtUp }
+        let linksBefore = chain.linkCount
+        let mark = chain.clock.scheduledCount
+        chain.air.advertise(chain.identity.heard)
+        try await waitUntil("听到了认得出的车机：自己去要热点") { chain.linkCount == linksBefore + 1 }
+        try await chain.theNewestLinkOpensAndTheCarGivesItsHotspot(since: mark)
+        try await chain.thePhoneJoinsAndTheSilentCarIsProbed()
+        try await chain.untilThePicture("打开 App 之后自己投上了")
+        XCTAssertEqual(chain.starts.count, startsBefore + 1)
+        XCTAssertEqual(chain.starts.last, "heard", "这一次是蓝牙听到起的头，没有人点")
+        await controller.stopCasting()
+    }
+
+    /// 两条自动化都留着、一起触发：「在后台开始投屏」先运行，「开始投屏」紧跟着运行（它把 App 带到前台，系统
+    /// 那一声「到前台了」随后才到）。只找一遍车机、只投一次——后一个看到前一个已经在找，不另起；到前台的那一下
+    /// 不把正办着的那一回收掉。
+    func testBothShortcutActionsFiringTogetherAskTheCarOnceAndCastOnce() async throws {
+        let chain = Chain()
+        defer { chain.monitor.stop() }
+        let controller = chain.controller
+        await controller.startDiscovery()
+        try await chain.useOnce(.wagon)
+        await chain.theAppGoesToTheBackground()
+        chain.idle(minutes: 5)
+        let (startsBefore, linksBefore) = (chain.starts.count, chain.linkCount)
+
+        let mark = chain.clock.scheduledCount
+        let inBackground = await controller.castInBackgroundForShortcut()
+        XCTAssertEqual(inBackground, .searching)
+        let inFront = await controller.castForShortcut()
+        XCTAssertEqual(inFront, .searching, "已经在找了：不另起一遍")
+        await chain.theAppComesBackToTheFront()
+        XCTAssertEqual(chain.linkCount, linksBefore + 1, "还是那一条通道")
+        XCTAssertFalse(
+            chain.notes.notes(about: "ble.connect").contains { $0["state"] == "cancelled" },
+            "到前台的那一下不收正办着的那一回")
+
+        try await chain.theNewestLinkOpensAndTheCarGivesItsHotspot(since: mark)
+        try await chain.thePhoneJoinsAndTheSilentCarIsProbed()
+        try await chain.untilThePicture("投上了")
+        XCTAssertEqual(chain.starts.count, startsBefore + 1, "只投一次")
+        XCTAssertEqual(chain.linkCount, linksBefore + 1)
+        await controller.stopCasting()
+    }
+
+    /// 同样两条一起触发，先后倒过来：「开始投屏」先运行、已经在经蓝牙找车机，「在后台开始投屏」随后运行。也只
+    /// 找一遍、只投一次；后一个点起来的那一段保活在投屏起来之后让开。
+    func testTheBackgroundActionRunningRightAfterTheForegroundOneDoesNotStartOver() async throws {
+        let chain = Chain()
+        defer { chain.monitor.stop() }
+        let controller = chain.controller
+        await controller.startDiscovery()
+        try await chain.useOnce(.wagon)
+        await chain.theAppGoesToTheBackground()
+        chain.idle(minutes: 5)
+        let (startsBefore, linksBefore) = (chain.starts.count, chain.linkCount)
+
+        let mark = chain.clock.scheduledCount
+        let inFront = await controller.castForShortcut()
+        XCTAssertEqual(inFront, .searching)
+        XCTAssertEqual(chain.linkCount, linksBefore + 1)
+        let inBackground = await controller.castInBackgroundForShortcut()
+        XCTAssertEqual(inBackground, .searching, "已经在找了：不另起一遍")
+        await chain.theAppComesBackToTheFront()
+        XCTAssertEqual(chain.linkCount, linksBefore + 1, "还是那一条通道")
+        XCTAssertFalse(
+            chain.notes.notes(about: "ble.connect").contains { $0["state"] == "cancelled" },
+            "后一个操作、到前台的那一下都不收正办着的那一回")
+
+        try await chain.theNewestLinkOpensAndTheCarGivesItsHotspot(since: mark)
+        try await chain.thePhoneJoinsAndTheSilentCarIsProbed()
+        try await chain.untilThePicture("投上了")
+        XCTAssertEqual(chain.starts.count, startsBefore + 1, "只投一次")
+        let probes: @Sendable () -> [String?] = {
+            chain.notes.notes(about: "shortcut.probe").map { $0["state"] }
+        }
+        for _ in 0..<3 where probes().last != "yielded" {
+            chain.idle(seconds: 10)
+            for _ in 0..<100 { await Task.yield() }
+        }
+        try await waitUntil("先点起来的那一段保活让给了这一次投屏") { probes().last == "yielded" }
+        if case .streaming? = await controller.snapshot.session?.phase {} else { XCTFail("还投着") }
+        await controller.stopCasting()
+    }
+
+    /// 后台那一回车机给了热点，手机却一直没连上去（车机的热点起得慢、系统那一头没连成）：等满时限，这一次以
+    /// 「手机没连上」收场，不自己再试，之后不留下排着的事、保活收掉。操作再运行一回（自动化又触发了、人又点了
+    /// 一次）：从头经蓝牙去要，这一回手机连上了，照样投上。
+    func testAfterThePhoneNeverJoinedTheNextBackgroundRunAsksAgainAndCasts() async throws {
+        let chain = Chain()
+        defer { chain.monitor.stop() }
+        let controller = chain.controller
+        await controller.startDiscovery()
+        try await chain.useOnce(.wagon)
+        await chain.theAppGoesToTheBackground()
+        chain.idle(minutes: 5)
+        let (startsBefore, linksBefore) = (chain.starts.count, chain.linkCount)
+        let endsBefore = chain.notes.notes(about: "cast.end").count
+
+        var mark = chain.clock.scheduledCount
+        let first = await controller.castInBackgroundForShortcut()
+        XCTAssertEqual(first, .searching)
+        try await chain.theNewestLinkOpensAndTheCarGivesItsHotspot(since: mark)
+        XCTAssertEqual(chain.starts.count, startsBefore + 1)
+        // 手机一直没连上去：一秒一秒地过，到时限为止。
+        for _ in 0..<40 where chain.notes.notes(about: "cast.end").count == endsBefore {
+            chain.idle(seconds: 1)
+            for _ in 0..<50 { await Task.yield() }
+        }
+        try await waitUntil("等满时限收场了") { chain.notes.notes(about: "cast.end").count == endsBefore + 1 }
+        XCTAssertEqual(chain.notes.notes(about: "cast.end").last?["reason"], "phoneHasNoLocalNetwork")
+        try await waitUntil("没有投屏了") { await controller.snapshot.session == nil }
+        let after = await controller.snapshot
+        XCTAssertNil(after.autoRetry, "这一种不自己再试")
+        chain.theCarDropsTheBluetoothLink()
+        // 这一回剩下的工夫过去：保活收掉，没有再起什么。
+        chain.idle(minutes: 3)
+        for _ in 0..<100 { await Task.yield() }
+        XCTAssertEqual(chain.starts.count, startsBefore + 1)
+        XCTAssertEqual(chain.keepAlive.calls.last, "didEnd")
+
+        // 再运行一回。
+        mark = chain.clock.scheduledCount
+        let second = await controller.castInBackgroundForShortcut()
+        XCTAssertEqual(second, .searching)
+        try await waitUntil("连接器又建了一条通道") { chain.linkCount == linksBefore + 2 }
+        try await chain.theNewestLinkOpensAndTheCarGivesItsHotspot(since: mark)
+        try await chain.thePhoneJoinsAndTheSilentCarIsProbed()
+        try await chain.untilThePicture("这一回投上了")
+        XCTAssertEqual(chain.starts.count, startsBefore + 2)
+        await controller.stopCasting()
+    }
+
+    /// 后台那一回正经蓝牙找车机时，人打开 App 点了停止：蓝牙那一回收掉，操作先点起来的那一段保活当场收掉
+    /// （不接着在后台把静音播满两分钟），这一回到此为止——之后两分钟里什么都不再发生。
+    func testStoppingFromTheAppEndsTheBackgroundRunAndItsKeepAlive() async throws {
+        let chain = Chain()
+        defer { chain.monitor.stop() }
+        let controller = chain.controller
+        await controller.startDiscovery()
+        try await chain.useOnce(.wagon)
+        await chain.theAppGoesToTheBackground()
+        chain.idle(minutes: 5)
+        let (startsBefore, keptBefore) = (chain.starts.count, chain.keepAlive.calls.count)
+        let held: @Sendable () -> [String] = {
+            chain.keepAlive.calls.dropFirst(keptBefore).filter { $0 == "willStart" || $0 == "didEnd" }
+        }
+
+        let answer = await controller.castInBackgroundForShortcut()
+        XCTAssertEqual(answer, .searching)
+        try await waitUntil("操作先把保活点起来") { held() == ["willStart"] }
+        try await waitUntil("控制器看到蓝牙那一回在办") {
+            await controller.snapshot.cars.contains { car in
+                if case .bluetooth = car.activity { return true }
+                return false
+            }
+        }
+        await chain.theAppComesBackToTheFront()
+        await controller.stopCasting()
+        try await waitUntil("蓝牙那一回收掉了") {
+            chain.notes.notes(about: "ble.connect").last?["state"] == "cancelled"
+        }
+        try await waitUntil("保活当场收掉") { held() == ["willStart", "didEnd"] }
+        XCTAssertEqual(chain.notes.notes(about: "shortcut.probe").last?["state"], "released")
+
+        let probesBefore = chain.notes.notes(about: "shortcut.probe").count
+        chain.idle(seconds: 130)
+        for _ in 0..<100 { await Task.yield() }
+        XCTAssertEqual(chain.notes.notes(about: "shortcut.probe").count, probesBefore, "不再一格一格地问保活")
+        XCTAssertEqual(held(), ["willStart", "didEnd"])
+        XCTAssertEqual(chain.starts.count, startsBefore, "没有哪一次投屏")
+        let idle = await controller.snapshot
+        XCTAssertNil(idle.session)
+        XCTAssertNil(idle.autoRetry)
+    }
+
+    /// 「开始投屏」（把 App 带到前台的那个操作）从头串到尾：操作运行的那一下，系统那一声「到前台了」还没到——
+    /// 控制器、连接器都还当 App 在后台。操作自己先算到前台、先告诉蓝牙那一头，照样点名去找车机、投上；那一声
+    /// 随后才到，不另起一遍。
+    func testTheForegroundShortcutCastsEvenBeforeTheSceneSaysTheAppIsInFront() async throws {
+        let chain = Chain()
+        defer { chain.monitor.stop() }
+        let controller = chain.controller
+        await controller.startDiscovery()
+        try await chain.useOnce(.wagon)
+        await chain.theAppGoesToTheBackground()
+        chain.idle(minutes: 5)
+        let (startsBefore, linksBefore) = (chain.starts.count, chain.linkCount)
+
+        let mark = chain.clock.scheduledCount
+        let answer = await controller.castForShortcut()
+        XCTAssertEqual(answer, .searching)
+        let connects = chain.notes.notes(about: "ble.connect")
+        XCTAssertFalse(connects.contains { $0["state"] == "not_started" }, "蓝牙那一头没有因为「在后台」不接")
+        let started = connects.last { $0["state"] == "started" }
+        XCTAssertNil(started?["background"], "这一回是在前台起的")
+        XCTAssertEqual(started?["named"], "1")
+        XCTAssertEqual(chain.linkCount, linksBefore + 1)
+        // 系统那一声随后才到。
+        await chain.theAppComesBackToTheFront()
+        XCTAssertEqual(chain.linkCount, linksBefore + 1, "不另起一遍")
+
+        try await chain.theNewestLinkOpensAndTheCarGivesItsHotspot(since: mark)
+        try await chain.thePhoneJoinsAndTheSilentCarIsProbed()
+        try await chain.untilThePicture("投上了")
+        XCTAssertEqual(chain.starts.count, startsBefore + 1)
+        XCTAssertEqual(chain.starts.last, "user")
+        XCTAssertTrue(chain.notes.notes(about: "shortcut.probe").isEmpty, "前台那个操作不点保活")
+        await controller.stopCasting()
     }
 }

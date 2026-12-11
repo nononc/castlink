@@ -2423,9 +2423,10 @@ final class BluetoothCarConnectTests: XCTestCase {
         XCTAssertEqual(story.last, "state=cancelled why=background")
     }
 
-    /// 许了在后台起的那一回办到一半，人打开了 App（真的到了前台），随后又离开：从到前台那一下起它就是平常的
-    /// 一回——离开时照旧当场收（控制器那一头这时照平常的「退到后台」办，交来的热点它不接；回到前台由它接着要）。
-    func testAPermittedAskIsAnOrdinaryOneOnceTheAppHasComeToTheFront() async throws {
+    /// 许了在后台起的那一回办到一半，人打开了 App（真的到了前台），随后又离开：它照旧办下去，哪一下都不收它
+    /// ——要到了热点控制器在后台也接，进程由那个操作点着的保活撑着；收了的话这一回就停在半路，要等人再回到
+    /// App 才接着办。
+    func testAPermittedAskSurvivesTheAppComingToTheFrontAndLeavingAgain() async throws {
         let connector = connector(VirtualEasyConnBluetoothCar())
         connector.leftForeground()
         connector.permitTheNextAskInBackground()
@@ -2438,9 +2439,11 @@ final class BluetoothCarConnectTests: XCTestCase {
         XCTAssertEqual(still, .working(.reaching), "到前台不打断它")
 
         connector.leftForeground()
-        let gone = await now(connector)
-        XCTAssertEqual(gone, .none)
-        XCTAssertEqual(story.last, "state=cancelled why=background")
+        let after = await now(connector)
+        XCTAssertEqual(after, .working(.reaching), "再离开也不收它")
+        XCTAssertEqual(link.closes, 0)
+        XCTAssertFalse(story.contains("state=cancelled why=background"))
+        await connector.cancel()
     }
 
     /// 连上车机不到 2 秒 App 就退到后台：那一行照样当场收起来，**蓝牙连接照样保满 2 秒**——向系统要一小段后台
@@ -2766,7 +2769,7 @@ final class BluetoothCarConnectTests: XCTestCase {
         // （跨网段的护栏不拦它，试投的名称不进网段表）。
         for wired in [
             "let probing = CarWiFiForCast.probes(request, override: wifiOverride, notes: notes)",
-            "? IAP2WiFiParameters.probe(channel: debugChannel)",
+            "? IAP2WiFiParameters.probe(channel: channel)",
             "lastReportedWiFi: probing ? nil : lastReportedWiFi,",
             "autoReassociate: debugAutoReassociate && !probing,",
         ] {

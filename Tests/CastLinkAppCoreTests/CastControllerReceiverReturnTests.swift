@@ -457,6 +457,11 @@ final class CastControllerReceiverReturnTests: XCTestCase {
         let (controller, sink, clock) = (rig.controller, rig.sink, rig.clock)
         let dropped = clock.scheduledCount
         rig.sink.dropSession()
+        // 先等控制器看到掉线、挂上两分钟的期限，再拨钟（机器挤着跑时它看到得晚，期限会从拨完之后才起算）。
+        try await waitUntil("会话掉了，在重连") {
+            guard case .reconnecting? = await controller.snapshot.session?.phase else { return false }
+            return true
+        }
         await clock.passEveryBackoff(of: once, since: dropped)
         await rig.settle()
         let stillTrying = await controller.snapshot.session
@@ -920,7 +925,8 @@ final class CastControllerReceiverReturnTests: XCTestCase {
         guard case .reconnecting? = await controller.snapshot.session?.phase else {
             return XCTFail("跨过 maxReconnects 后应继续在重连，不提前收场")
         }
-        XCTAssertGreaterThanOrEqual(rig.sink.connectsBegun, 5, "已跨过 maxReconnects 继续重试")
+        // 第四只退避响过之后的那一次重连是另起的一下去连的：等它起头（机器挤着跑时晚一步）。
+        try await waitUntil("已跨过 maxReconnects 继续重试") { rig.sink.connectsBegun >= 5 }
 
         // 等满控制器的两分钟期限才收场。
         let remaining = droppedAt.nanos + CastController.receiverReturnLimit.nanos - rig.clock.now().nanos
@@ -1006,8 +1012,10 @@ final class CastControllerReceiverReturnTests: XCTestCase {
             mark = await rig.clock.pass(nap, armedSince: mark, "第 \(failures) 次退避")
         }
         let controller = rig.controller
-        guard case .reconnecting? = await controller.snapshot.session?.phase else {
-            return XCTFail("停前应在重连")
+        // 控制器是另起的一下得知「在重连」的：等它看到（机器挤着跑时晚一步）。
+        try await waitUntil("停前应在重连") {
+            guard case .reconnecting? = await controller.snapshot.session?.phase else { return false }
+            return true
         }
         await controller.stopCasting()
         let snapshot = await controller.snapshot
@@ -1052,6 +1060,13 @@ final class CastControllerReceiverReturnTests: XCTestCase {
             rig.sink.failEveryConnect(way.error)
             let dropped = rig.clock.scheduledCount
             rig.sink.dropSession()
+            // 先等控制器看到掉线、挂上两分钟的期限（钟还没动），再拨钟：机器挤着跑时它看到得晚，期限会从拨完
+            // 之后才起算，下面拨满两分钟也等不到收场。
+            let controller = rig.controller
+            try await waitUntil("\(way.reason)：会话掉了，在重连") {
+                guard case .reconnecting? = await controller.snapshot.session?.phase else { return false }
+                return true
+            }
             var extended = Self.impatient
             extended.maxReconnects = 3
             await rig.clock.passEveryBackoff(of: extended, since: dropped)

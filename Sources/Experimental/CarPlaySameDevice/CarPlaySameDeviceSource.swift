@@ -929,6 +929,10 @@ public final class CarPlaySameDeviceSource: ProjectionSource, Sendable {
         case "session_start_timeout":
             if !linked { return .accessoryLinkNotOpened }
             if !authenticated { return .identityRejected }
+            // 手机的控制连接接入过，请求却一直没从这一个内容源发出去（画面格式对不上、拆了重起的那一种：手机
+            // 照上一个的请求先连了进来，这一个见它已经接入就不再发 `0x4301`）：手机是连过来了、没走完，不是
+            // 「没提供车载界面」——那一种说的是手机一直不说「可用」，建议去查 Siri 和访问限制，也不自动再试。
+            if identified, controlAccepted { return .stalledAfterPhoneConnected }
             if identified { return .carPlayNotOffered }
             return nil
         case "auth_rejected":

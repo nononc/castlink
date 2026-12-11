@@ -95,6 +95,55 @@ final class SameDeviceControllerEndingIntegrationTests: XCTestCase {
             CastCopy.chineseSimplified.reasonSuggestion(failure.reason).contains("证书"))
     }
 
+    /// 手机没等请就先连了进来（控制连接在「车载界面可用」之前接入，这一个内容源没发过请求），之后一直不起流：
+    /// 启动时限到了收场，控制器拿到的是「手机连过来了、没走完」（不是「未提供车载界面」），这一种原因控制器会
+    /// 自己再试。
+    func testAPhoneThatCameUnaskedAndStallsReachesControllerAsRetryable() async throws {
+        let rig = try await startCast(host: IntegrationIAP2Host(mode: .normal))
+        let client = try await rig.fabric.connect(to: rig.config.controlEndpoint)
+        defer { Task { await client.close() } }
+        let accepted = await waitUntil {
+            rig.notes.snapshot().contains { $0.topic == "carplay.iap2.retries_stopped" }
+        }
+        XCTAssertTrue(accepted, "控制连接接入了")
+
+        rig.clock.advance(by: .milliseconds(100))
+        let heard = await waitUntil {
+            rig.notes.snapshot().contains { $0.topic == "carplay.iap2.carplay_available" }
+        }
+        XCTAssertTrue(heard)
+        let asked = await rig.host.hasStartSession()
+        XCTAssertFalse(asked, "控制连接已经接入：不发 0x4301")
+        // 「可用」那一下办完了再拨钟。
+        for _ in 0..<100 { await Task.yield() }
+
+        rig.clock.advance(by: .seconds(10))
+        for _ in 0..<100 { await Task.yield() }
+        XCTAssertFalse(
+            rig.notes.snapshot().contains { $0.topic == "carplay.iap2.session_start_timeout" },
+            "还没到启动时限：不另掐短的")
+        let midway = await rig.controller.snapshot.session
+        XCTAssertNotNil(midway, "这一次还在")
+        rig.clock.advance(by: .seconds(10))
+        let ended = await waitUntil { await rig.controller.snapshot.session == nil }
+        XCTAssertTrue(ended, "启动时限到了没起流：收场")
+
+        let snapshot = await rig.controller.snapshot
+        let failure = try XCTUnwrap(snapshot.lastEnding?.failure)
+        XCTAssertEqual(failure.reason, .stalledAfterPhoneConnected)
+        let castEnd = rig.notes.snapshot().last { $0.topic == "cast.end" }
+        XCTAssertEqual(castEnd?["reason"], "stalledAfterPhoneConnected")
+        // 这一种原因算「过一会儿可能就好」，控制器不因为原因不试（归到「未提供车载界面」的时候记的是
+        // `why=reason reason=carPlayNotOffered`）。这里摆的车机没有身份，所以这一回记的是 `why=no_identity`；
+        // 有身份的车机照 `CastFailure.Reason.mayPassByItself` 排上再试（那一头另有用例）。
+        XCTAssertTrue(failure.reason.mayPassByItself)
+        let retry = rig.notes.snapshot().last { $0.topic == "cast.retry" }
+        XCTAssertEqual(retry?["state"], "not_tried")
+        XCTAssertEqual(retry?["why"], "no_identity", "不是因为原因不试")
+        XCTAssertFalse(CastCopy.chineseSimplified.reasonSuggestion(failure.reason).contains("Siri"))
+        await rig.controller.stopCasting()
+    }
+
     func testSessionStartTimeoutWithoutLinkReachesControllerAsAccessoryLinkNotOpened() async throws {
         let rig = try await startCast(host: IntegrationIAP2Host(mode: .silentNoLink))
 

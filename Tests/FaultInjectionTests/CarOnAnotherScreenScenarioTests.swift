@@ -960,7 +960,11 @@ final class CarOnAnotherScreenScenarioTests: XCTestCase {
         for (topic, count) in total.sorted(by: { $0.key < $1.key }) {
             let first = afterFirstLap[topic] ?? 0
             table.append("\(topic) \(first)→\(count)")
-            let allowed = topic == "easyconn.progress" ? max(first * laps, 60) : max(first, 1) * laps + 4
+            // 每圈放一笔的余量：有的主题一圈里记几笔看时序（「画面的口关了」那两样，同一圈有时两笔、有时三笔——
+            // 车机切走的那一下谁先看到）。头一圈恰好是少的那一种时，光照它乘出来的上限会被后面多的那几圈顶破
+            // （机器挤着跑时碰到过 47 对 44）。越记越快的（一圈比一圈多）照样远远超出去。
+            let allowed =
+                topic == "easyconn.progress" ? max(first * laps, 60) : (max(first, 1) + 1) * laps + 4
             XCTAssertLessThanOrEqual(count, allowed, "\(topic)：头一圈 \(first) 笔，\(rounds) 轮之后 \(count) 笔")
         }
         XCTAssertEqual(

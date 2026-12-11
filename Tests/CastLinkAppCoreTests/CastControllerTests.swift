@@ -1220,7 +1220,9 @@ final class CastControllerTests: XCTestCase {
             [ended["cause"], ended["why"]],
             ["receiverDidNotReturn", "limit"],
             "出过画面后按两分钟期限收场")
-        XCTAssertTrue(try XCTUnwrap(world.encoders.encoders.first).isFinished)
+        // 收尾是另起的：快照里没有这一次投屏了的那一刻它不一定做完，等它做到编码器停下。
+        let encoders = world.encoders
+        try await waitUntil("收尾做完：编码器停了") { encoders.encoders.first?.isFinished == true }
     }
 
     // MARK: 记住上次的接收端

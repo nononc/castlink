@@ -63,7 +63,7 @@ final class CastControllerAudioTests: XCTestCase {
         return controller
     }
 
-    /// 投上并出画面；这一个控制器的墙上的钟归用例拨，好摆「过了十分钟」。
+    /// 投上并出画面；这一个控制器的墙上的钟归用例拨，好摆「过了一阵」。
     private func startCasting(_ world: World, wall: WallClock) async throws -> CastController {
         var environment = CastEnvironment(
             runtime: world.runtime, sinks: [world.sink, SelfSizedSink()], sources: world.sources,
@@ -75,14 +75,17 @@ final class CastControllerAudioTests: XCTestCase {
         return controller
     }
 
-    /// 用户点了停止之后要再自动连上，只有一条路：满了十分钟，回到前台重新找（见
-    /// `CastControllerAutoConnectAfterStopTests`）。车机一直在广播。
-    private func comeBackTenMinutesLaterAndGetAutoConnected(
+    /// 用户点了停止之后再自动连上：App 退到后台、过半分钟又回到前台——回来的那一下「先不自动连」全部放开，
+    /// 重新找、自动连上（见 `CastControllerAutoConnectAfterStopTests`）。车机一直在广播。隔的工夫故意短于
+    /// 「接着上一次的静音」记着的那两分钟（`CastController.displacedAudioMemory`）：隔得比它久的话，那份记忆
+    /// 自己就过期了，「用户动过手就不带着它」那一句有没有都一样，用例看不出来。
+    private func comeBackToTheAppShortlyAndGetAutoConnected(
         _ world: World, _ controller: CastController, _ wall: WallClock
     ) async throws {
+        XCTAssertLessThan(30, Double(CastController.displacedAudioMemory.nanos) / 1_000_000_000)
         let mark = world.clock.scheduledCount
         await controller.applicationDidEnterBackground()
-        wall.advance(by: 11 * 60)
+        wall.advance(by: 30)
         await controller.applicationWillEnterForeground()
         await world.passTheInviteCooldown(since: mark)
         try await waitUntil("自动连上并出画面") { isStreaming(await controller.snapshot) }
@@ -495,8 +498,9 @@ final class CastControllerAudioTests: XCTestCase {
         await controller.stopCasting()
     }
 
-    /// 那样结束之后，用户自己投了一次、又自己停了；之后（满了十分钟）又自动连上：照常出声。
-    /// （「被占用」的记忆只管紧接着的那一次自动连接，用户自己投过就清了。）
+    /// 那样结束之后，用户自己投了一次、又自己停了；紧接着（半分钟后回到 App）又自动连上：照常出声。
+    /// （「被占用」的记忆只管紧接着的那一次自动连接，用户自己投过就清了——那份记忆这时还没过期，不清的话
+    /// 这一次会跟着静音。）
     func testACastByHandInBetweenForgetsTheDisplacement() async throws {
         let world = World(withAudio: true)
         let car = world.startCar()
@@ -516,13 +520,14 @@ final class CastControllerAudioTests: XCTestCase {
         try await waitUntil("用户自己投的这一次出画面") { isStreaming(await controller.snapshot) }
         await controller.stopCasting()
 
-        try await comeBackTenMinutesLaterAndGetAutoConnected(world, controller, wall)
+        try await comeBackToTheAppShortlyAndGetAutoConnected(world, controller, wall)
         let fresh = await audio(controller)
         XCTAssertEqual(fresh, .idle, "不带着更早那一次的「被占用」")
         await controller.stopCasting()
     }
 
-    /// 用户自己停的那一次不算数：停止之后（满了十分钟）又自动连上，照常出声。
+    /// 用户自己停的那一次不算数：停止之后紧接着（半分钟后回到 App）又自动连上，照常出声——停的那一刻声音
+    /// 正被占着也不记。
     func testAUserStopForgetsTheDisplacement() async throws {
         let world = World(withAudio: true)
         let car = world.startCar()
@@ -534,7 +539,7 @@ final class CastControllerAudioTests: XCTestCase {
         try await waitUntil("车机在放别的") { await audio(controller) == .displaced }
         await controller.stopCasting()
 
-        try await comeBackTenMinutesLaterAndGetAutoConnected(world, controller, wall)
+        try await comeBackToTheAppShortlyAndGetAutoConnected(world, controller, wall)
         let fresh = await audio(controller)
         XCTAssertEqual(fresh, .idle)
         await controller.stopCasting()

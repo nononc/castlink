@@ -79,6 +79,20 @@ final class ShortcutKeepAliveProbeTests: XCTestCase {
         XCTAssertEqual(rig.probes.count, 2)
     }
 
+    /// 试验那一段保活不归「停止」管：点停止收的是「在后台开始投屏」点起来的那一段（`stopCasting`），试验照旧
+    /// 保满、一格一格地记。
+    func testStoppingDoesNotEndTheProbeOfTheKeepAliveTrial() async throws {
+        let rig = Rig()
+        let answer = await rig.controller.probeKeepAliveForShortcut()
+        XCTAssertEqual(answer, .started)
+        try await waitUntil("办完了「要开始了」") { rig.probes.contains("state=ready") }
+        await rig.controller.stopCasting()
+        XCTAssertFalse(rig.probes.contains("state=released"))
+        XCTAssertEqual(rig.keepAlive.calls, ["willStart"], "没有替试验收保活")
+        try await rig.tick(expecting: 3)
+        XCTAssertEqual(rig.probes.last, "state=tick t=10 alive=1", "照旧一格一格地问")
+    }
+
     /// 没接保活：不办，记一笔为什么。
     func testItIsNotTakenWithoutAKeepAlive() async throws {
         let unwired = Rig(wiresKeepAlive: false)
@@ -137,6 +151,22 @@ final class ShortcutKeepAliveProbeTests: XCTestCase {
         try await waitUntil("保活收了") { rig.keepAlive.calls.last == "didEnd" }
     }
 
+    /// 多保的那一段有个头：蓝牙那一回万一一直报着「在办」不收场，到两倍时限也收——不让静音在后台一直播下去。
+    func testTheExtraHoldForABluetoothAskIsCappedAtTwiceTheLimit() async throws {
+        let rig = Rig()
+        _ = await rig.controller.probeKeepAliveForShortcut()
+        try await waitUntil("保活点起来了") { rig.probes.count == 2 }
+        await rig.controller.theUserAsksTheCarHeardOverBluetooth()
+        await rig.controller.bluetoothConnection(.working(.searching))
+
+        for step in 1...23 { try await rig.tick(expecting: 2 + step) }
+        XCTAssertFalse(rig.probes.contains("state=done"), "\(rig.probes.suffix(3))")
+        rig.world.clock.advance(by: CastController.shortcutProbeTick)
+        try await waitUntil("两倍时限到了：收掉") { rig.probes.last == "state=done" }
+        XCTAssertEqual(rig.probes.suffix(2), ["state=tick t=240 alive=1", "state=done"])
+        try await waitUntil("保活收了") { rig.keepAlive.calls.last == "didEnd" }
+    }
+
     /// 保活说没保着（静音没播上）：照实记 `alive=0`，试验接着走完。
     func testWhenTheKeepAliveSaysItIsNotAliveTheNoteSaysSo() async throws {
         let rig = Rig()
@@ -156,7 +186,8 @@ final class ShortcutKeepAliveProbeTests: XCTestCase {
         _ = await probing.controller.probeKeepAliveForShortcut()
         let second = await probing.controller.probeKeepAliveForShortcut()
         XCTAssertEqual(second, .busy)
-        XCTAssertEqual(probing.probes.last, "state=not_taken reason=busy")
+        // 头一遍「保活那一头办完了」那一笔是另起的一下记的，落在这一笔前面还是后面不一定：只看有没有。
+        XCTAssertTrue(probing.probes.contains("state=not_taken reason=busy"), "\(probing.probes)")
         try await waitUntil("头一遍照常点起来") { probing.keepAlive.calls == ["willStart"] }
 
         let casting = Rig()
