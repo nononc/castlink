@@ -72,6 +72,16 @@
 接收端已声明投屏音频、但手机在建立画面流时未建立任何音频流（`SETUP` 未请求 100 / 101 / 102）时，首页与详情页的「声音」
 一行显示「未传输（手机未向投屏提供声音）」（`SessionAudio.off(.phoneSendsNone)`）；手机随后建立音频流时恢复为正常状态。
 
+### 画面帧发给接收端之前的等待
+
+接收端的 `send` 受阻期间，内容源照常交帧，这些帧在内容源与发帧循环之间排队；受阻解除后按序照发。
+这一段只观测、不改变行为，仅对时间戳为到达时刻的内容源生效（`SourceCapabilities.videoStampedOnArrival`：
+`CarPlayLoopbackSource`、`CarPlaySameDeviceSource`）。无帧等待超过 250 ms 时不产生记录。
+
+| 诊断记录 | 含义 |
+|---|---|
+| `session.video.waited` | 一段连续的等待（帧交给接收端时已等待 ≥ 250 ms）结束时记一笔：`spell=`（本会话第几段）、`maxMs=`（最久的一帧）、`frames=` / `bytes=`（该段交出的帧数与字节数）、`forMs=`（该段持续时长）；会话结束时该段仍未结束则附 `open=1`。每条会话逐段记录至多 8 段，其余在会话结束时合并为一笔（`spells=`、`maxMs=`、`frames=`、`bytes=`） |
+
 ## 已结项
 
 状态为「转正」或「已删」。已结项不再出现在 `Experiments.all` 中。

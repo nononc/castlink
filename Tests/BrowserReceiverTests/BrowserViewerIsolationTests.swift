@@ -6,6 +6,45 @@ import XCTest
 
 /// 每观众独立发送队列（多观众互不拖累的基础件）。
 final class BrowserOutboxTests: XCTestCase {
+    /// 每一条照放进来的先后占一个号；「第几条写成了没有」认的是**那一条自己**交给网络、那一下返回了——排在它前面
+    /// 的写成了不算它的。会话拿这个判「等着的那幅关键帧到没到观众那里」。
+    func testAMessageCountsAsWrittenOnlyWhenItItselfHasBeenHandedOver() async throws {
+        let outbox = BrowserOutbox()
+        outbox.enqueue(.text(Data("a".utf8)), droppable: false)
+        let first = outbox.lastEnqueued
+        outbox.enqueue(.binary(Data("b".utf8)), droppable: true, picture: true)
+        let second = outbox.lastEnqueued
+        XCTAssertEqual([first, second], [1, 2])
+        XCTAssertFalse(outbox.hasWritten(first), "还排着")
+
+        _ = await outbox.next()
+        XCTAssertFalse(outbox.hasWritten(first), "正写着的不算")
+        _ = await outbox.next()
+        XCTAssertTrue(outbox.hasWritten(first), "回来取下一条：前一条写成了")
+        XCTAssertFalse(outbox.hasWritten(second), "前面的写成了，不算它的")
+
+        // 再回来取（队空了，等着）：第二条写成了。
+        let waiting = Task { await outbox.next() }
+        try await eventually("第二条写成了") { outbox.hasWritten(second) }
+        outbox.close()
+        _ = await waiting.value
+    }
+
+    /// 关了之后再放的也占号——它们永远写不成。不占号的话，刚放的这一条问到的是关之前最后那一条的号，那一条多半
+    /// 早写成了：断开了的观众就成了「关键帧到了它那里」。写失败的那一条也不算写成。
+    func testWhatIsPutInAfterClosingStillTakesANumberAndIsNeverWritten() async {
+        let outbox = BrowserOutbox()
+        outbox.enqueue(.text(Data("a".utf8)), droppable: false)
+        _ = await outbox.next()
+        outbox.sendFailed()
+        XCTAssertFalse(outbox.hasWritten(1), "写失败的不算写成")
+        outbox.close()
+        outbox.enqueue(.binary(Data("b".utf8)), droppable: true, picture: true)
+        XCTAssertEqual(outbox.lastEnqueued, 2)
+        XCTAssertFalse(outbox.hasWritten(2))
+        XCTAssertEqual(outbox.pendingBytes, 0, "关了之后放的不排队")
+    }
+
     private func text(_ string: String) -> BrowserMessage { .text(Data(string.utf8)) }
     private func media(_ size: Int, _ marker: UInt8 = 0) -> BrowserMessage {
         .binary(Data(repeating: marker, count: size))
@@ -300,7 +339,9 @@ final class BrowserViewerIsolationTests: XCTestCase {
         let fixture = ViewerFixture()
         try await fixture.ready()
         // 先给它一个关键帧：屏上有了画面，触摸才转（见 `BrowserTouchesNeedAFreshPictureTests`）。
+        // 写到了它那里才算（放进发送队列不算）：等队列发空再按。
         await fixture.send(H264Fixtures.video(H264Fixtures.keyframe64x48, keyframe: true))
+        try await fixture.settle()
         fixture.channel.push(
             #"{"type":"touches","points":[{"id":7,"x":0.25,"y":0.5},{"id":9,"x":0.75,"y":0.5}]}"#)
         try await eventually("两指按下") { fixture.inputs.touches == ["began:0@0.25", "began:1@0.75"] }

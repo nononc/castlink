@@ -139,6 +139,125 @@ final class HomeReadoutTests: XCTestCase {
         XCTAssertEqual(ui.homeReadout(readout).metrics.map(\.value), ["30", "—", "—"])
     }
 
+    /// 几位观众同时看的时候（车机浏览器），「发送帧率」是每位观众平均收到的：两位各收 30 帧显示 30，和旁边的
+    /// 「源帧率」比得上。原来显示的是写给所有人的总数（60），看着像发得比源还快。
+    func testTheSendingRateIsPerViewerWhenSeveralAreWatching() {
+        var readout = HomeReadout()
+        var stats = LiveStats(
+            video: .init(bitsPerSecond: 4_000_000, framesPerSecond: 30, width: 1280, height: 720),
+            transport: .init(framesSent: 0, framesDropped: 0, queueClears: 0, backlog: .bytes(1_024)),
+            audio: .init(state: .idle), viewers: 2)
+        readout.receive(stats, at: 0)
+        stats.transport?.framesSent = 60
+        readout.receive(stats, at: 1)
+        XCTAssertEqual(ui.homeReadout(readout).metrics.map(\.value), ["30", "30", "1"], "两位各 30：显示 30")
+
+        // 一位走了：还是每位 30。
+        stats.viewers = 1
+        stats.transport?.framesSent = 90
+        readout.receive(stats, at: 2)
+        XCTAssertEqual(ui.homeReadout(readout).metrics[1].value, "30")
+        // 说不出几位的接收端（车机）照总数。
+        stats.viewers = nil
+        stats.transport?.framesSent = 120
+        readout.receive(stats, at: 3)
+        XCTAssertEqual(ui.homeReadout(readout).metrics[1].value, "30")
+        // 三位、总数除不尽：四舍五入。
+        stats.viewers = 3
+        stats.transport?.framesSent = 120 + 88
+        readout.receive(stats, at: 4)
+        XCTAssertEqual(ui.homeReadout(readout).metrics[1].value, "29")
+    }
+
+    /// 晚来的观众从留着的那一段接上（一口气补给它一百来帧）、卡了一下之后排着的一起发出去：那一秒写出去的比源
+    /// 出的多。「发送帧率」不显示得比旁边的「源帧率」还高——高出来的那一截是补的，不是发得比源快。源帧率说不出来
+    /// 的时候没有可比的，照算出来的显示。
+    func testTheSendingRateIsNeverShownAboveTheSourceRate() {
+        var readout = HomeReadout()
+        var stats = LiveStats(
+            video: .init(bitsPerSecond: 4_000_000, framesPerSecond: 30, width: 1280, height: 720),
+            transport: .init(framesSent: 300, framesDropped: 0, queueClears: 0, backlog: .bytes(1_024)),
+            audio: .init(state: .idle), viewers: 1)
+        readout.receive(stats, at: 10)
+        // 第二位连上：这一秒两位各收 30 帧，另补给新来的 120 帧。
+        stats.viewers = 2
+        stats.transport?.framesSent = 300 + 60 + 120
+        readout.receive(stats, at: 11)
+        XCTAssertEqual(ui.homeReadout(readout).metrics.map(\.value), ["30", "30", "1"], "补的那一截不算发得比源快")
+        // 之后照常；比源帧率低的照实显示。
+        stats.transport?.framesSent += 60
+        readout.receive(stats, at: 12)
+        XCTAssertEqual(ui.homeReadout(readout).metrics[1].value, "30")
+        stats.transport?.framesSent += 40
+        readout.receive(stats, at: 13)
+        XCTAssertEqual(ui.homeReadout(readout).metrics[1].value, "20")
+        // 源帧率说不出来（还不知道画面多大）：不封顶。
+        stats.video = .init(bitsPerSecond: 4_000_000, framesPerSecond: 30)
+        stats.transport?.framesSent += 200
+        readout.receive(stats, at: 14)
+        XCTAssertEqual(ui.homeReadout(readout).metrics.map(\.value), ["—", "100", "1"])
+    }
+
+    /// 丢过帧之后不再丢了、积压也不高：过一会儿（`HomeReadout.dropsLingerFor`）首页回到两格帧率——看得出现在
+    /// 不卡了。原来只要累计丢过一帧就一直显示「已发送 / 丢帧」两个总数，分不出是刚丢的还是半小时前丢的。
+    /// 累计的那个数在详情里一直有。
+    func testCountsGiveWayToRatesOnceNothingHasBeenDroppedForAWhile() {
+        var readout = HomeReadout()
+        var stats = LiveStats(
+            video: .init(bitsPerSecond: 4_000_000, framesPerSecond: 30, width: 1280, height: 720),
+            transport: .init(framesSent: 300, framesDropped: 0, queueClears: 0, backlog: .milliseconds(20)),
+            audio: .init(state: .idle))
+        readout.receive(stats, at: 100)
+        stats.transport?.framesSent = 329
+        stats.transport?.framesDropped = 1
+        readout.receive(stats, at: 101)
+        let dropping = ui.homeReadout(readout)
+        XCTAssertEqual(dropping.metrics.map(\.label), ["已发送", "丢帧", "发送积压"], "刚丢了一帧：显示两个总数")
+        XCTAssertEqual(dropping.metrics.map(\.value), ["329", "1", "20"])
+        XCTAssertEqual(dropping.metrics.map(\.warning), [false, true, false])
+
+        // 之后不再丢。还在那一会儿里：照旧。
+        stats.transport?.framesSent = 329 + 30 * 10
+        readout.receive(stats, at: 101 + HomeReadout.dropsLingerFor)
+        XCTAssertEqual(ui.homeReadout(readout).metrics[0].label, "已发送", "刚好到点还不算过")
+        // 过了那一会儿：回到帧率。
+        stats.transport?.framesSent += 30
+        readout.receive(stats, at: 102 + HomeReadout.dropsLingerFor)
+        let calm = ui.homeReadout(readout)
+        XCTAssertEqual(calm.metrics.map(\.label), ["源帧率", "发送帧率", "发送积压"])
+        XCTAssertEqual(calm.metrics.map(\.value), ["30", "30", "20"])
+        XCTAssertTrue(calm.metrics.allSatisfy { !$0.warning })
+        let details = ui.liveStatsLines(stats).lines.flatMap(\.parts).map(\.text)
+        XCTAssertTrue(details.contains { $0.contains("丢帧 1") }, "累计丢的那一帧在详情那几行里还查得到：\(details)")
+
+        // 又丢了：又显示总数。
+        stats.transport?.framesDropped = 4
+        stats.transport?.framesSent += 27
+        readout.receive(stats, at: 103 + HomeReadout.dropsLingerFor)
+        XCTAssertEqual(ui.homeReadout(readout).metrics.map(\.value)[1], "4")
+        XCTAssertEqual(ui.homeReadout(readout).metrics[0].label, "已发送")
+    }
+
+    /// 头一份读数里就带着丢帧数（订阅的时候这一遍已经投了一阵）：说不出是不是刚丢的，积压不高就照帧率显示；
+    /// 积压高的照旧显示总数。换了一遍投屏从头算。
+    func testDropsFromBeforeTheSubscriptionDoNotCountAsRecent() {
+        var readout = HomeReadout()
+        func sample(sent: Int, dropped: Int, cast: Int) -> LiveStats {
+            LiveStats(
+                video: .init(bitsPerSecond: 4_000_000, framesPerSecond: 30, width: 1280, height: 720),
+                transport: .init(
+                    framesSent: sent, framesDropped: dropped, queueClears: 1, backlog: .milliseconds(20)),
+                audio: .init(state: .idle), castNumber: cast)
+        }
+        readout.receive(sample(sent: 9_000, dropped: 85, cast: 1), at: 0)
+        XCTAssertEqual(ui.homeReadout(readout).metrics.map(\.label), ["源帧率", "发送帧率", "发送积压"])
+        readout.receive(sample(sent: 9_029, dropped: 86, cast: 1), at: 1)
+        XCTAssertEqual(ui.homeReadout(readout).metrics[0].label, "已发送", "眼看着又丢了一帧")
+
+        readout.receive(sample(sent: 9_059, dropped: 3, cast: 2), at: 2)
+        XCTAssertEqual(ui.homeReadout(readout).metrics[0].label, "源帧率", "新的一遍：上一遍丢的不算")
+    }
+
     func testBackpressureShowsCountsWithTheReportedUnitAndKeepsSoundAndViewers() {
         var readout = HomeReadout()
         let stats = LiveStats(

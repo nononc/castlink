@@ -3745,7 +3745,7 @@ try {
     if (hit) pageWords.push(`${preset}：${hit}`);
   }
   check(pageWords.length === 0, '整页（含模拟控制与说明）没有口语与内部名词', pageWords.join('；'));
-  // 声音（字段已在主干）：设置里「投屏时传输声音」一直在；「声音延迟」不放——字段在，可还没有哪一路声音读它（= SettingsView）
+  // 声音（字段已在主干）：设置里「投屏时传输声音」一直在；「声音延迟」不放——没有哪一路声音读过它，字段已经拿掉了（= SettingsView）
   await load('preset=settings');
   check((await text()).includes('投屏时传输声音') && !(await text()).includes('声音延迟'), '设置：声音一组一直在；没有消费方的「声音延迟」不放（原则第 1 条）');
   // 这一组只有这一个开关（= CastPresentation.audioSetting）：实验功能里的

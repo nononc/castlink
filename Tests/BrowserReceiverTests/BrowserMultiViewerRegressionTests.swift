@@ -107,6 +107,13 @@ final class BrowserMultiViewerRegressionTests: XCTestCase {
         try await eventually("关键帧到了各位观众", file: file, line: line) {
             viewers.allSatisfy { $0.deliveredVideoKinds.contains("key") }
         }
+        // 各位再对一次表、等回应到：回应排在关键帧后面发，它到了，关键帧在接收端那头就记成「写给了它」了
+        // （写成了才放行这一位的触摸；「到了通道」和「记成写完」之间隔着一步）。
+        let pongs = viewers.map { $0.deliveredTexts(ofType: "pong").count }
+        for viewer in viewers { viewer.push(#"{"type":"ping","t0":0}"#) }
+        try await eventually("各位的回应都到了", file: file, line: line) {
+            zip(viewers, pongs).allSatisfy { $0.deliveredTexts(ofType: "pong").count > $1 }
+        }
     }
 
     // MARK: - 互不拖累与任务句柄不累积

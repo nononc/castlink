@@ -1017,18 +1017,6 @@ public struct CastCopy: Sendable, Equatable {
     /// 旁白读整屏里画面那一块的话（触摸此刻会送进车载界面时）。
     public var previewOperatingLabel: String { pick("车载界面，操作中", "In-car interface, control on") }
 
-    public var audioDelay: String { pick("声音延迟", "Audio Delay") }
-    /// 「声音延迟」的几档：0 是「无」。
-    public func audioDelayValue(_ milliseconds: Int) -> String {
-        milliseconds == 0 ? pick("无", "None") : pick("\(milliseconds) 毫秒", "\(milliseconds) ms")
-    }
-    public var audioDelayFooter: String {
-        pick(
-            "声音早于画面时可增加延迟，使二者同步。下次投屏时生效。",
-            "Add delay if the sound comes before the picture, so the two line up. Applies from the next cast."
-        )
-    }
-
     // MARK: 车机热点
 
     /// 界面上这件事统一叫「车机热点」：给这台车机记的那一组名称和密码、

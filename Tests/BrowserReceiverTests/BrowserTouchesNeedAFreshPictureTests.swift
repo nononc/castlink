@@ -103,9 +103,9 @@ final class BrowserTouchesNeedAFreshPictureTests: XCTestCase {
         }
 
         /// 页面说「准备好了」（每换一个解码器说一次），等会话办完。
-        func ready() async throws {
+        func ready(decoder: String = "webcodecs") async throws {
             let before = inputs.keyframeRequests
-            channel.push(#"{"type":"ready","decoder":"webcodecs","viewer":"v"}"#)
+            channel.push(#"{"type":"ready","decoder":"\#(decoder)","viewer":"v"}"#)
             let (session, inputs) = (session, inputs)
             try await BrowserTouchesNeedAFreshPictureTests.waitUntil("会话办完了「准备好了」") {
                 await session.readyReceived && inputs.keyframeRequests > before
@@ -129,9 +129,18 @@ final class BrowserTouchesNeedAFreshPictureTests: XCTestCase {
             }
         }
 
-        /// 手机出了一个关键帧，给了这位观众。
-        func keyframe() async {
-            await session.send(F.video(F.keyframe64x48, keyframe: true))
+        /// 手机出了一个关键帧，给了这位观众：等它写到了通道上（放进发送队列不算「有新画面」）。
+        func keyframe() async throws {
+            try await send(F.video(F.keyframe64x48, keyframe: true))
+        }
+
+        /// 给这位观众一帧，等发送队列发空。
+        func send(_ frame: MediaFrame) async throws {
+            await session.send(frame)
+            let session = session
+            try await BrowserTouchesNeedAFreshPictureTests.waitUntil("这一帧写给了它") {
+                session.pendingOutboundBytes == 0
+            }
         }
     }
 
@@ -144,7 +153,7 @@ final class BrowserTouchesNeedAFreshPictureTests: XCTestCase {
         try await rig.touch([])
         XCTAssertEqual(rig.inputs.touches, [], "屏上还没有画面：按的是一片空白")
 
-        await rig.keyframe()
+        try await rig.keyframe()
         try await rig.touch([0.75])
         try await rig.touch([])
         XCTAssertEqual(rig.inputs.touches, ["began:0@0.75", "ended:0@0.75"], "有画面了：照常转")
@@ -157,7 +166,7 @@ final class BrowserTouchesNeedAFreshPictureTests: XCTestCase {
         let rig = Rig()
         try await rig.ready()
         try await rig.touch([0.25])
-        await rig.keyframe()
+        try await rig.keyframe()
         try await rig.touch([0.5])
         try await rig.touch([0.5, 0.75])
         XCTAssertEqual(rig.inputs.touches, [], "按下去的时候没有画面：拖动、加一根手指都不算")
@@ -170,12 +179,31 @@ final class BrowserTouchesNeedAFreshPictureTests: XCTestCase {
         await rig.finish()
     }
 
+    /// 标着关键帧、里面却只有参数集没有画面的一帧（MSE 这条路）：初始化段照发、照样写成，片段封不出来——它屏上
+    /// 还是没有新画面，触摸不转。算数的是**那一幅画面**写给了它，不是这一帧带出来的随便哪一条消息；真带画面的
+    /// 关键帧写给了它之后的下一下才转。
+    func testAKeyframeThatCarriesNoPictureDoesNotCountAsAFreshPicture() async throws {
+        let rig = Rig()
+        try await rig.ready(decoder: "mse")
+        try await rig.send(F.video(F.annexB([F.sps64x48, F.pps64x48]), keyframe: true))
+        XCTAssertEqual(rig.channel.textTypes.filter { $0 == "format" }.count, 1, "前提：格式和初始化段发出去了")
+        try await rig.touch([0.25])
+        try await rig.touch([])
+        XCTAssertEqual(rig.inputs.touches, [], "只有初始化段，没有画面")
+
+        try await rig.keyframe()
+        try await rig.touch([0.5])
+        XCTAssertEqual(rig.inputs.touches, ["began:0@0.5"])
+        try await rig.touch([])
+        await rig.finish()
+    }
+
     /// 手指按着的当口页面换了解码器（重连、换了尺寸重来，又说了一次「准备好了」）：按着的那几根当场取消——不是
     /// 抬起。之后在新关键帧来之前的拖动不转；这一下全抬起来、新画面也到了之后的下一下才转。
     func testFingersDownWhenThePictureGoesAwayAreCancelledNotLifted() async throws {
         let rig = Rig()
         try await rig.ready()
-        await rig.keyframe()
+        try await rig.keyframe()
         try await rig.touch([0.25, 0.75])
         XCTAssertEqual(rig.inputs.touches, ["began:0@0.25", "began:1@0.75"])
 
@@ -183,7 +211,7 @@ final class BrowserTouchesNeedAFreshPictureTests: XCTestCase {
         let cancelled = ["began:0@0.25", "began:1@0.75", "cancelled:0@0.25", "cancelled:1@0.75"]
         XCTAssertEqual(rig.inputs.touches, cancelled, "画面没了：按着的两根取消")
         try await rig.touch([0.3, 0.8])
-        await rig.keyframe()
+        try await rig.keyframe()
         try await rig.touch([0.35, 0.85])
         try await rig.touch([])
         XCTAssertEqual(rig.inputs.touches, cancelled, "那一下到抬起为止都不算")

@@ -277,7 +277,8 @@ public final class CarPlaySameDeviceSource: ProjectionSource, Sendable {
             maxHeight: capabilities.maxHeight,
             maxFPS: capabilities.maxFPS,
             providesAudio: capabilities.providesAudio && config.declaresAudio)
-        self.capabilities = effectiveCapabilities.whoseFirstPictureComesLater()
+        // 画面帧是里面那个回环接收端盖好时间戳交出来的，这里原样转手（`videoStampedOnArrival`）。
+        self.capabilities = effectiveCapabilities.whoseFirstPictureComesLater().stampingVideoOnArrival()
         self.authSetup = authSetup
         self.onPairing = onPairing
         self.peerAdmission = peerAdmission

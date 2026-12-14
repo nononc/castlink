@@ -82,7 +82,7 @@ public enum BrowserReceiverPage {
           var cv=document.getElementById('v'), mv=document.getElementById('mv');
           var stage=document.getElementById('stage'), st=document.getElementById('s');
           var ctx=cv.getContext('2d');
-          var stats={connects:0, framesIn:0, framesShown:0, framesDrawn:0, framesPresented:0, appended:0, seeks:0, trims:0, abandoned:0, recovers:0, errors:[]};
+          var stats={connects:0, framesIn:0, framesShown:0, framesDrawn:0, framesPresented:0, framesSkipped:0, appended:0, seeks:0, trims:0, abandoned:0, recovers:0, errors:[]};
           // 向手机自报的数从这条连接算起：连上那一刻记下各个累计数（见 connect），自报时减掉。页面一直开着的话，
           // 上面那几个累计数是从打开页面算起的；重连之后、手机停了又开一趟之后照报累计数，手机那头的记录里就成了
           // 「这一趟一幅画面都没给它，它却说收到了几千帧」，「连上了、一帧都没收到」也就看不出来（真机记录里见过）。
@@ -99,9 +99,10 @@ public enum BrowserReceiverPage {
             fitFrames+=lastArrival?Math.min(1,(now-lastArrival)*0.06):1;
             lastArrival=now;
           }
-          // 「画了」和「上屏了」分开数（WebCodecs 这条路）：解码器一口气吐出来的两帧画在同一个刷新周期里，上屏的
-          // 只有后一帧——真 Chrome 里量到过 265 次绘制只落在 249 个有变化的刷新周期里。画一次数一次（framesDrawn）；
-          // 每个刷新周期里只要画过，上屏数一次（framesPresented）。页面在后台时浏览器不叫刷新：画了的照数，上屏的不涨。
+          // 「画了」和「上屏了」分开数（WebCodecs 这条路）：画一次数一次（framesDrawn）；每个刷新周期里只要画过，
+          // 上屏数一次（framesPresented）。页面在前台时一个刷新周期只画最新解出来的那一幅（见 showNewest），两个数
+          // 差不多；页面在后台时浏览器不叫刷新，出一帧画一帧：画了的照数，上屏的不涨——真 Chrome 里量到过把画了的
+          // 当上屏的报，页面在后台报每秒 30 帧。
           // 没有 requestAnimationFrame 的老浏览器分不出来，画一次算上屏一次。上面那个「画得下的」是照帧到的间隔估的，
           // 这两个是数出来的。有画才约下一个刷新周期、一个周期里画几次只约一次，到了结算完就不再约：画面停了这一圈
           // 跟着停（原来画过头一帧就一直转，停流的时候每个刷新周期白叫一回）。MSE 这条路上不画，从来不约。
@@ -296,7 +297,57 @@ public enum BrowserReceiverPage {
             st.webkitTransformOrigin=st.transformOrigin=natural?'0 0':'';
             st.webkitTransform=st.transform=move;
           }
+          // 解码出来的帧先放着，每个刷新周期只画最新的那一幅——解码不能跳（预测帧接不上），画可以跳。每出一帧就画
+          // 一次的话，主线程比码流慢的浏览器（性能差的车机）画不过来，解码器的输出排起队：真 Chrome 里把主线程放慢
+          // 四倍量到过，1080p60 每秒收 64 帧、画 49 帧，排着的每秒多 14 帧——十几秒落后三秒，攒到 300 帧（五秒）整条
+          // 连接重来，接着再涨。这当中屏上是几秒前的画面。屏幕一个刷新周期本来也只换一次，中间那几幅画了也看不见。
+          // 没画就被更新的一幅顶掉的另数（framesSkipped）。页面在后台时浏览器不叫刷新：照旧出一帧画一帧（不然回到
+          // 前台之前一幅都画不上）；没有 requestAnimationFrame 的老浏览器也照旧。
+          // 约了刷新、它迟迟不来的（有这个函数可就是不回叫：嵌在别的界面里的网页视图、被系统当成看不见的窗口）：
+          // 同时挂一只四分之一秒的闹钟，哪一头先到哪一头画——原来出一帧就画，不靠刷新；不能因为改成等刷新，这种
+          // 浏览器上就一幅都画不出来、画面静下来之后最后一幅一直放着。
+          var newest=null, newestOf=null, showAsked=false, showTimer=0;
+          function dropNewest(){
+            if(newest){ try{ newest.close(); }catch(e){} }
+            newest=null; newestOf=null;
+          }
+          function showNewest(){
+            showAsked=false;
+            if(showTimer){ clearTimeout(showTimer); showTimer=0; }
+            var f=newest, of=newestOf;
+            newest=null; newestOf=null;
+            if(!f) return;
+            try{
+              if(of!==dec) return;
+              fit(f.displayWidth||f.codedWidth, f.displayHeight||f.codedHeight);
+              ctx.drawImage(f,0,0,cv.width,cv.height); stats.framesShown++; painted(); gotLive(); drew();
+            } finally { f.close(); }
+          }
+          // 解码跟不上码流（排着等解的越来越多）：排着的那些解出来也是越来越旧的画面，屏上落后的越来越多。真 Chrome
+          // 里把页面放慢量到过：1080p60 每秒少解十几帧，十秒落后两三秒，一路涨到 300 帧（五秒）才整条连接重来、接着
+          // 再涨——这当中人看着的是几秒前的画面。预测帧不能挑着丢，能做的是从下一个关键帧重新接上：排着的落后了
+          // 半秒的量、过了一秒还没缓过来，这位观众自己追一次——排着的不解了（解码器清空重配），向手机要一个关键帧；
+          // 关键帧上屏之前屏上是旧图，触摸不发（decoderGone）。最快十秒一次：每要一次手机就出一个关键帧，所有观众
+          // 的画面都跟着粗一下（和服务端替收不动的观众要关键帧是一个间隔）；手上这一帧正好就是关键帧的从它接上，
+          // 不要。只是慢一点的浏览器从此落后不过半秒上下；慢得多的十秒里还是会落后，那得把码流的帧率、尺寸降下来。
+          var behindSince=0, caughtUpAt=0;
+          stats.catchUps=0;
+          function fallenBehind(){
+            var fps=(fmt&&fmt.fps)||60, limit=Math.max(15,Math.round(fps/2)), now=performance.now();
+            if(dec.decodeQueueSize<=limit){ behindSince=0; return false; }
+            if(!behindSince) behindSince=now;
+            return now-behindSince>=1000&&(!caughtUpAt||now-caughtUpAt>=10000);
+          }
+          function catchUp(isKey){
+            caughtUpAt=performance.now(); behindSince=0; stats.catchUps++;
+            dropNewest();
+            try{ dec.reset(); dec.configure({codec:wcCodec, optimizeForLatency:true}); }
+            catch(e){ closeDecoder(); }
+            needKey=true; decoderGone();
+            if(!isKey){ stats.keysAsked++; wsSend({type:'keyframe'}); }
+          }
           function closeDecoder(){
+            dropNewest();
             if(dec){ try{ if(dec.state!=='closed') dec.close(); }catch(e){} dec=null; }
             needKey=true;
           }
@@ -307,11 +358,11 @@ public enum BrowserReceiverPage {
             try{
               var mine=new VideoDecoder({
                 output:function(f){
-                  try{
-                    if(dec!==mine) return;
-                    fit(f.displayWidth||f.codedWidth, f.displayHeight||f.codedHeight);
-                    ctx.drawImage(f,0,0,cv.width,cv.height); stats.framesShown++; painted(); gotLive(); drew();
-                  } finally { f.close(); }
+                  if(dec!==mine){ f.close(); return; }
+                  if(newest){ dropNewest(); stats.framesSkipped++; }
+                  newest=f; newestOf=mine;
+                  if(document.hidden||!window.requestAnimationFrame){ showNewest(); return; }
+                  if(!showAsked){ showAsked=true; window.requestAnimationFrame(showNewest); showTimer=setTimeout(showNewest,250); }
                 },
                 error:function(e){ if(dec===mine){ fail('解码出错：'+(e&&e.message)); recover(); } }
               });
@@ -325,7 +376,15 @@ public enum BrowserReceiverPage {
             if(!dec){ if(!isKey) return; setupDecoder(u8); if(!dec) return; }
             if(dec.state!=='configured') return;
             if(needKey&&!isKey) return;
-            // 解码持续跟不上输入：积压只会越来越旧，断开重来（重连会拿到新的关键帧）。
+            // 解码跟不上码流：先自己追一次（见 catchUp）。这一帧正好是关键帧就从它接上，不是的不解。清空重配没成、
+            // 解码器关掉了的（closeDecoder）：拿这个关键帧另起一个。
+            if(fallenBehind()){
+              catchUp(isKey);
+              if(!isKey) return;
+              if(!dec){ setupDecoder(u8); if(!dec) return; }
+              if(dec.state!=='configured') return;
+            }
+            // 追也追不上（两次追赶之间又攒到了几秒的量）：积压只会越来越旧，断开重来（重连会拿到新的关键帧）。
             // 阈值放到几秒的量：页面被挂起后恢复时的一次性突发不算，那种很快就消化掉了。
             if(dec.decodeQueueSize>300){ fail('解码积压'); recover(); return; }
             try{
@@ -971,7 +1030,7 @@ public enum BrowserReceiverPage {
               ws:ws?ws.readyState:-1, connects:stats.connects, abandoned:stats.abandoned, recovers:stats.recovers,
               strikes:strikes, format:fmt, haveVideo:haveVideo, pictureHere:pictureHere,
               width:decoderKind==='mse'?mv.videoWidth:cv.width, height:decoderKind==='mse'?mv.videoHeight:cv.height,
-              framesIn:stats.framesIn, framesShown:shown(), framesDrawn:drawn(), framesPresented:presented(), fit:Math.round(fitFrames), appended:stats.appended, queue:queue.length,
+              framesIn:stats.framesIn, framesShown:shown(), framesDrawn:drawn(), framesPresented:presented(), fit:Math.round(fitFrames), appended:stats.appended, queue:queue.length, framesSkipped:stats.framesSkipped, catchUps:stats.catchUps,
               buffered:b, currentTime:mv.currentTime, lag:lag, playbackRate:mv.playbackRate, paused:mv.paused,
               seeks:stats.seeks, trims:stats.trims, keyTimes:keyTimes.length,
               sinceKey:sinceKey, keysAsked:stats.keysAsked, keyJumps:stats.keyJumps,

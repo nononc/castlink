@@ -94,6 +94,45 @@ final class ViewerCongestionGateTests: XCTestCase {
             gate.onMedia(pendingBytes: low + 1, completedSends: 1, nowMicros: 1_000_001 + timeout), .abort)
     }
 
+    /// 没有帧来的时候看的那一眼（观众每说一句话时）：拥塞着、从最后一次写成算起过了时限才算卡死；这当中写成过
+    /// 的从那时重新算；没拥塞的不算。
+    func testAStalledPeerIsFoundWithoutAnyMediaArriving() {
+        var gate = Gate()
+        XCTAssertFalse(
+            gate.stalledWhileIdle(pendingBytes: 9, completedSends: 3, nowMicros: 99_000_000), "没拥塞：不算")
+        _ = gate.onMedia(pendingBytes: high + 1, completedSends: 3, nowMicros: 1_000_000)
+        XCTAssertFalse(
+            gate.stalledWhileIdle(pendingBytes: 9, completedSends: 3, nowMicros: 1_000_000 + timeout),
+            "刚好到时限还不算超")
+        XCTAssertTrue(
+            gate.stalledWhileIdle(pendingBytes: 9, completedSends: 3, nowMicros: 1_000_001 + timeout))
+
+        var moving = Gate()
+        _ = moving.onMedia(pendingBytes: high + 1, completedSends: 3, nowMicros: 0)
+        XCTAssertFalse(
+            moving.stalledWhileIdle(pendingBytes: 9, completedSends: 4, nowMicros: timeout + 5),
+            "这当中写成过一条：从这时重新算")
+        XCTAssertFalse(
+            moving.stalledWhileIdle(pendingBytes: 9, completedSends: 4, nowMicros: 2 * timeout + 5))
+        XCTAssertTrue(moving.stalledWhileIdle(pendingBytes: 9, completedSends: 4, nowMicros: 2 * timeout + 6))
+        // 这一眼只管「卡死没有」：接着来的帧照旧判（还拥塞着、还没缓过来）。
+        XCTAssertEqual(
+            moving.onMedia(pendingBytes: low + 1, completedSends: 5, nowMicros: 2 * timeout + 7), .drop)
+    }
+
+    /// 手里没有等它收的东西：过多久都不算卡死，而且从这一刻重新算——之后放进去的东西卡满十秒才算。
+    func testAPeerWithNothingPendingIsNeverStalled() {
+        var gate = Gate()
+        _ = gate.onMedia(pendingBytes: high + 1, completedSends: 3, nowMicros: 0)
+        XCTAssertFalse(gate.stalledWhileIdle(pendingBytes: 0, completedSends: 3, nowMicros: 5 * timeout))
+        XCTAssertFalse(gate.stalledWhileIdle(pendingBytes: 0, completedSends: 3, nowMicros: 9 * timeout))
+        XCTAssertFalse(
+            gate.stalledWhileIdle(pendingBytes: 7, completedSends: 3, nowMicros: 10 * timeout),
+            "从上一回「手里没东西」算起才过了一个时限")
+        XCTAssertTrue(gate.stalledWhileIdle(pendingBytes: 7, completedSends: 3, nowMicros: 10 * timeout + 1))
+        XCTAssertTrue(gate.congested, "这一眼不放下拥塞的记号：等下一帧媒体")
+    }
+
     func testEachOverflowCountsAsOneEpisode() {
         var gate = Gate()
         for round in 1...3 {

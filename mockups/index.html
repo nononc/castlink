@@ -2018,7 +2018,6 @@ const COPY_V2 = {
     // 首页「扫描整个网段」（= CastCopy.scanWholeNetwork / scanningWholeNetwork / stopScanning / scanFoundNothing）：点一下就扫整个网段
     scan: { button: '扫描整个网段', sweeping: (tried, total) => `正在扫描整个网段（${tried} / ${total}）`, stop: '停止扫描', nothing: '未扫描到车机。' },
     notCastable: '该地址上的设备可能不支持投屏。', notCastableHow: '请确认手机连接的是车机热点，或使用「手动连接」。',
-    audioDelay: '声音延迟', audioDelayValue: (ms) => (ms ? `${ms} 毫秒` : '无'), audioDelayFooter: '声音早于画面时可增加延迟，使二者同步。下次投屏时生效。',
     // = CastCopy.sendsAudioFooter：设置里只留这一个声音开关。关 = 投屏不碰声音——手机的声音照它自己的
     // 去向走，开投时请车机切到蓝牙音乐；要不要接管声音是开投那一下定的，所以下次投屏生效。原来实验功能里的「声音经车机蓝牙播放」撤下了
     audioFooter: '关闭后投屏不传输声音，手机的声音（包括 Siri 与通话）仍由手机自行播放，已连接车机蓝牙时经车机蓝牙播放；开始投屏时会请车机切换到蓝牙音乐，以便使用方向盘的切歌按键。更改将于下次投屏时生效。',
@@ -2385,7 +2384,6 @@ const COPY_V2 = {
     probedCar: (addr) => `Car (${addr})`, probedSubtitle: 'Found by scanning', probedCarNote: 'A car found by scanning can’t be identified, so settings saved per car don’t apply to it.',
     scan: { button: 'Scan Entire Network', sweeping: (tried, total) => `Scanning the network (${tried} of ${total})`, stop: 'Stop Scanning', nothing: 'No car found by scanning.' },
     notCastable: 'The device at this address may not support casting.', notCastableHow: 'Make sure the phone is connected to the car’s hotspot, or use Connect Manually.',
-    audioDelay: 'Audio Delay', audioDelayValue: (ms) => (ms ? `${ms} ms` : 'None'), audioDelayFooter: 'Add delay if the sound comes before the picture, so the two line up. Applies from the next cast.',
     audioFooter: 'When off, casting sends no audio. The phone keeps playing its own sound, including Siri and calls, over the car’s Bluetooth when connected. When casting starts, the car is asked to switch to Bluetooth audio so the steering wheel’s track buttons can be used. Changes take effect on the next cast.',
     audioPending: 'This cast continues with the setting it started with.',
     failedCarGone: 'The car is no longer in the list. Reopen the projection app on the car; it comes back here, which can take up to a minute.',
@@ -2958,7 +2956,7 @@ const defaultWorld = () => ({
   },
 });
 // = CastSettings 的默认值（帧率上限默认 60）
-const defaultSettings = () => ({ resolution: 'automatic', maxFrameRate: 60, preferredSource: null, sendsAudio: true, audioDelayMilliseconds: 0, interfaceSize: null, showsPreview: true, experiments: {} });
+const defaultSettings = () => ({ resolution: 'automatic', maxFrameRate: 60, preferredSource: null, sendsAudio: true, interfaceSize: null, showsPreview: true, experiments: {} });
 /// = Experiments.all（Sources/AppCore/Experiments.swift）：做完了、真机还没验过的功能，一项一个开关或者几档里选一档。
 /// 次序照表；用户没拨过的是默认（开关关着，标了 defaultOn 的那一项开着；几选一是头一档），存档里只记和默认不一样的（= ExperimentChoices）
 const EXPERIMENTS = [
@@ -3852,9 +3850,13 @@ class Proto {
         const last = a.lastTransfer;
         a.sendRate = last && this.vt > last.at && transport.framesSent >= last.sent
           ? (transport.framesSent - last.sent) * 1000 / (this.vt - last.at) : null;
-        a.lastTransfer = { sent: transport.framesSent, at: this.vt };
+        // = HomeReadout.droppedLately：头一份读数里已经带着的丢帧数不算刚丢的
+        if (last && transport.framesDropped > last.dropped) a.droppedAt = this.vt;
+        a.droppedLately = a.droppedAt != null && this.vt - a.droppedAt <= 10000;
+        a.lastTransfer = { sent: transport.framesSent, dropped: transport.framesDropped, at: this.vt };
       } else {
         a.lastTransfer = a.sendRate = null;
+        a.droppedAt = null; a.droppedLately = false;
       }
       if (a.progress.hasStreamed) {
         if (this.ui.historySession !== a.number) { this.ui.history = []; this.ui.historySession = a.number; }
@@ -5069,7 +5071,7 @@ function settingsPageV2(app, L, lang) {
   const E = L.experiments, turnedOn = experimentRowsB(app, L).filter((x) => (x.options ? x.selected !== x.options[0].id : x.on)).length;
   h += group(null, row({ act: 'push', data: { id: 'experiments' }, tile: 'var(--gray)', icon: ICON.flask(), title: esc(E.section),
     trail: turnedOn ? `<span data-experiments-on>${esc(E.turnedOn(turnedOn))}</span>` : '', chevron: true }), null, 'experiments-entry');
-  // 「声音延迟」不画：设置里有这个字段，可还没有哪一路声音读它，放上去改了也没用（= SettingsView，原则第 1 条）
+  // 「声音延迟」不画：没有哪一路声音读过它，设置里的那个字段已经拿掉了（= SettingsView，原则第 1 条）
   // = AppBuildStamp：提交短号 · 编译时间；构建时没给这两样才退回版本号
   // 「MFi 证书」那一行：不带证书的包里证书现在怎样；组合根没接这件事、安装包里带着证书时不出现
   const certAbout = certAboutB(app, L);
@@ -6051,9 +6053,13 @@ function homeReadoutB(app, L) {
   const D = L.b.deck, T = L.b.stats;
   const { video, transport: tr, audio, viewers } = app.isRecoveringPreview() ? {} : app.liveStats();
   const high = tr?.backlogClearsAtMs > 0 && tr.backlogMs * 2 >= tr.backlogClearsAtMs;
-  const counts = high || tr?.framesDropped > 0;
+  // = HomeReadout：积压高、或者刚丢过帧（眼看着「丢帧」往上走之后十秒里）才换成两个累计数；之后回到帧率
+  const counts = !!tr && (high || !!app.active?.droppedLately);
+  // = HomeReadout：「发送帧率」说得出源帧率的时候不显示得比它高（补给晚来的观众的、卡过之后一起发出去的那一截不算）
+  const sendRate = tr && app.active?.sendRate;
+  const sending = Number.isFinite(sendRate) && Number.isFinite(video?.fps) ? Math.min(sendRate, video.fps) : sendRate;
   const metrics = counts ? [[D.sent, tr.framesSent, D.frameUnit], [D.dropped, tr.framesDropped, D.frameUnit, tr.framesDropped > 0]]
-    : [[D.sourceRate, video?.fps, D.rateUnit], [D.sendRate, tr && app.active?.sendRate, D.rateUnit]];
+    : [[D.sourceRate, video?.fps, D.rateUnit], [D.sendRate, sending, D.rateUnit]];
   metrics.push([D.queued, tr?.backlogMs, D.timeUnit, high]);
   const columns = metrics.map(([label, value, unit, warning]) => {
     const text = Number.isFinite(value) ? `${grouped(Math.round(value))}<em>${esc(unit)}</em>` : DASH;

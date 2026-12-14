@@ -6,8 +6,8 @@ import VideoFraming
 ///
 /// 流程：连接后发 `hello`；收到客户端 `ready`（带它选的解码路径）
 /// 后才开始下发媒体，并向内容源要一个关键帧；`ping{t0}` 回 `pong{t0,s}`；`touches` 经 `TouchTracker`
-/// 推导相位成 `InputEvent`——这位观众屏上没有新画面时（关键帧还没给它、它在等关键帧）的触摸不转，
-/// 见 `handleTouches`。
+/// 推导相位成 `InputEvent`——这位观众屏上没有新画面时（它在等关键帧，或者等着的那幅关键帧还没写到它那里）的
+/// 触摸不转，见 `handleTouches`。
 ///
 /// 两条视频路径，由浏览器在 `ready.decoder` 里选：
 /// - `webcodecs`：Annex-B 直传（操作码 1/2），浏览器用 WebCodecs 解。
@@ -18,7 +18,8 @@ import VideoFraming
 ///
 /// **发送不等网络**：`send` 只把封好的消息放进这个观众自己的发送队列（`BrowserOutbox`）就返回，由单独的
 /// 任务去发。观众收得慢或连接半死时，积压超过上限就停发画面、清掉还没发出的旧画面，等它消化完再从
-/// 下一个关键帧接着发；长时间一点都消化不动就断开它。一个观众的问题不会冻住别的观众。
+/// 下一个关键帧接着发；长时间一点都消化不动就断开它（下一帧媒体到的时候、它每说一句话的时候各看一眼）。
+/// 一个观众的问题不会冻住别的观众。
 public actor BrowserReceiverSession {
 
     public struct VideoFormat: Sendable {
@@ -61,6 +62,15 @@ public actor BrowserReceiverSession {
     private var viewerDecodesH265 = false
     /// 全新的解码器只能从关键帧起解：`ready` 之后先丢差分帧，直到第一个关键帧。
     private var awaitingKeyframe = true
+    /// 这位观众屏上的新画面还欠一幅关键帧没放进发送队列：等着的那幅来了（`awaitingKeyframe` 刚放下），或者页面
+    /// 要重建解码器（新解码器的头一幅）。放进去了就改记它的号（`freshAfter`）。
+    private var pictureOwed = false
+    /// 那幅关键帧是发送队列里的第几条（`lastPictureNumber`）：它写成了，这位观众屏上才算有新画面
+    /// （`viewerHasAFreshPicture`）。不欠着、也没有在等哪一条为 nil。
+    private var freshAfter: Int?
+    /// 最近放进发送队列的那一幅画面是队列里的第几条（`BrowserOutbox.lastEnqueued`）；一幅都没放过是 0。只数
+    /// 画面：跟着关键帧一起出去的格式、初始化段不算——它们写成了，屏上还是没有那一幅。
+    private var lastPictureNumber = 0
     private var packager: Fmp4StreamPackager?
     /// 上一帧 MSE 视频发出的时刻（`nowMicros`），用来算本帧声明的时长。
     private var lastMseFrameMicros: Double?
@@ -292,6 +302,7 @@ public actor BrowserReceiverSession {
         // 可丢的只有媒体。
         if droppable { mediaQueued += 1 }
         outbox.enqueue(message, droppable: droppable, picture: picture)
+        if picture { lastPictureNumber = outbox.lastEnqueued }
         if !droppable, outbox.queuedControlBytes > Self.controlBacklogLimit { abortViewer() }
     }
 
@@ -342,12 +353,21 @@ public actor BrowserReceiverSession {
                 congestedKeyframeOwed = false
                 joinKeyframeOwed = false
                 catchingUp = false
+                pictureOwed = true
             }
+            let before = lastPictureNumber
             if decoderKind == Self.mseDecoder {
                 sendMseVideo(video)
             } else {
                 announceCodecIfNeeded(video)
                 sendPassthrough(frame)
+            }
+            // 这一幅是它等着的那幅关键帧、或者新解码器的头一幅：放进发送队列不算数，写成了它屏上才有新画面
+            // （`viewerHasAFreshPicture`）。记下它是第几条。这一帧没封出画面来的（只带出了格式、初始化段，或者
+            // 什么都没有）接着欠，等下一个关键帧。
+            if pictureOwed, video.keyframe, lastPictureNumber != before {
+                pictureOwed = false
+                freshAfter = lastPictureNumber
             }
         case .audio:
             sendPassthrough(frame)
@@ -373,8 +393,7 @@ public actor BrowserReceiverSession {
             // 排着的画面清掉了、之后的也不给它：从这一刻起它屏上停在旧图上，要等缓过来再从关键帧接上。等关键帧
             // 这件事从这里就算（不等到 `.resume`）——还堵着的那几秒里它的触摸也不转（`viewerHasAFreshPicture`），
             // 按着的手指当场取消。为它去要关键帧的那一下照旧在缓过来之后。
-            awaitingKeyframe = true
-            releaseTheGestureInFlight()
+            waitForAKeyframe()
             return false
         case .drop:
             mediaHeldBack += 1
@@ -383,8 +402,7 @@ public actor BrowserReceiverSession {
         case .resume:
             // 中间丢过帧，得从关键帧重新接上。为它去要的那一下不在这里（见 `deliver`）：手上这一帧就是关键帧的
             // 不用要，离上一次为它要还不到点的先不要。
-            awaitingKeyframe = true
-            releaseTheGestureInFlight()
+            waitForAKeyframe()
             congestedKeyframeOwed = true
             catchingUp = true
             if !congestedKeyframeIsDue(now: nowMicros()) { congestedKeyframesHeld += 1 }
@@ -453,8 +471,7 @@ public actor BrowserReceiverSession {
             enqueue(.text(BrowserWire.encodeNotice(code: problem.code, text: problem.text)))
         }
         // 码流之后若换回能播的编码：从关键帧重新起，并重新告知格式（页面收到 format 才撤掉提示）。
-        awaitingKeyframe = true
-        releaseTheGestureInFlight()
+        waitForAKeyframe()
         packager = nil
         announcedCodec = ""
         return false
@@ -465,7 +482,8 @@ public actor BrowserReceiverSession {
     /// 只在 Annex-B 透传时做：带 `description` 的 avcC 模式下，配置记录本身就绑定了编码。
     ///
     /// 页面重建解码器的那一会儿屏上是旧解码器的最后一幅：这位观众正按着的手指当场取消（见
-    /// `releaseTheGestureInFlight`）。
+    /// `releaseTheGestureInFlight`），到新解码器的头一幅（就是手上这个关键帧）写到它那里为止新按下的也不转
+    /// （`pictureOwed`）。
     private func announceCodecIfNeeded(_ video: VideoFrame) {
         guard video.keyframe, videoBytes == .annexB else { return }
         let actual = video.codec == .h265 ? "hvc1" : "h264"
@@ -473,6 +491,7 @@ public actor BrowserReceiverSession {
         announcedCodec = actual
         unsupportedNoticeSent = false
         releaseTheGestureInFlight()
+        pictureOwed = true
         enqueue(
             .text(
                 BrowserWire.encodeFormat(
@@ -582,9 +601,12 @@ public actor BrowserReceiverSession {
             case .initSegment(let data, let codec, let width, let height):
                 // format 与 init 段不可丢：没有它们，后面的片段浏览器无从解起。
                 unsupportedNoticeSent = false
-                // codec 串和上一段的不一样：页面要重建缓冲，那一会儿屏上不是新画面——正按着的手指取消。
-                // 一样的（码流只是换了尺寸）页面沿用现有缓冲、画面不断，不动。
-                if !announcedCodec.isEmpty, codec != announcedCodec { releaseTheGestureInFlight() }
+                // codec 串和上一段的不一样：页面要重建缓冲，那一会儿屏上不是新画面——正按着的手指取消，到新缓冲
+                // 的头一幅写到它那里为止新按下的也不转。一样的（码流只是换了尺寸）页面沿用现有缓冲、画面不断，不动。
+                if !announcedCodec.isEmpty, codec != announcedCodec {
+                    releaseTheGestureInFlight()
+                    pictureOwed = true
+                }
                 announcedCodec = codec
                 enqueue(
                     .text(
@@ -619,17 +641,34 @@ public actor BrowserReceiverSession {
     /// 当前时钟偏移（微秒），无样本时 nil。
     public var clockOffsetMicros: Double? { clock.offsetMicros }
 
-    /// 这位观众屏上此刻有没有新画面：说过「准备好了」，而且关键帧已经给了它（没在等关键帧）。刚连上、页面
-    /// 换了解码器、收不动（排着的画面被清掉的那一刻起，到缓过来、关键帧给了它为止）、它播不了这路编码的时候
+    /// 这位观众屏上此刻有没有新画面：说过「准备好了」，而且它等着的那幅关键帧**写到它那里了**。刚连上、页面
+    /// 换了解码器、收不动（排着的画面被清掉的那一刻起，到缓过来、关键帧写给了它为止）、它播不了这路编码的时候
     /// 都没有——它屏上是旧图，或者一片空白。
-    private var viewerHasAFreshPicture: Bool { readyReceived && !awaitingKeyframe }
+    ///
+    /// 「写到它那里」照发送队列说的算（`BrowserOutbox.hasWritten`）：关键帧放进队列不算——它收得慢的时候这一幅
+    /// 还要在队里、在发送里待一阵，这当口它看着的还是旧图。写成了也不等于上屏了（页面还要解、还要画），那一步
+    /// 这一头看不见；页面自己另有一道（新的一幅上屏之前不发触点）。写失败的连接就没了，不会放行。
+    private var viewerHasAFreshPicture: Bool {
+        guard readyReceived, !awaitingKeyframe, !pictureOwed else { return false }
+        guard let number = freshAfter else { return true }
+        return outbox.hasWritten(number)
+    }
+
+    /// 这位观众屏上的画面从这一刻起不是新的了，要从关键帧重新接上：它按着的手指当场取消；等着的那幅关键帧
+    /// 来了、写到它那里之后才再算有新画面。
+    private func waitForAKeyframe() {
+        awaitingKeyframe = true
+        pictureOwed = false
+        freshAfter = nil
+        releaseTheGestureInFlight()
+    }
 
     /// 页面报来一次触点（滚轮在页面上也是折成触点报的）。
     ///
     /// **没有新画面时的触摸不转给内容源**：转了就是在手机上点了一下，点的是人没看见的地方（恢复画面的那一
     /// 会儿他看着的是旧图）。这一头自己拦，不靠页面自觉——旧版页面、别的客户端都管得住。
     /// - 没有新画面时按下的那一下从头到尾不算：按着的当口画面来了也不算（他按下去时看到的不是这一幅），到
-    ///   全抬起来（报来的触点是空的）之后的下一下才算。
+    ///   全抬起来（报来的触点是空的）之后的下一下才算。关键帧还卡在发送里的那一段也是「没有新画面」。
     /// - 只拦触点。`ready`、`report`、`ping` 照常办：画面多大跟着观众的窗口走的时候，要先收到它们才出得了
     ///   第一幅画面。
     private func handleTouches(_ points: [BrowserWire.Touch]) {
@@ -649,8 +688,8 @@ public actor BrowserReceiverSession {
     }
 
     /// 这位观众屏上的画面没了（见 `viewerHasAFreshPicture`）：它还按着的手指当场取消，这一下到全抬起来为止
-    /// 都不再转。每一处把 `awaitingKeyframe` 立起来的地方都叫一声；同一条连接上页面要重建解码器的那两处
-    /// （补发纠正的格式、MSE 换了 codec）也叫——那时关键帧正给它，可它屏上要等新解码器的头一幅。
+    /// 都不再转。每一处把 `awaitingKeyframe` 立起来的地方都叫一声（`waitForAKeyframe`）；同一条连接上页面要
+    /// 重建解码器的那两处（补发纠正的格式、MSE 换了 codec）也叫——那时关键帧正给它，可它屏上要等新解码器的头一幅。
     private func releaseTheGestureInFlight() {
         let cancelled = tracker.cancel()
         guard !cancelled.isEmpty else { return }
@@ -659,6 +698,17 @@ public actor BrowserReceiverSession {
     }
 
     private func handle(_ message: BrowserMessage) {
+        // 它收不动、手里有等它收的东西、十秒里一条都没写成：断开。平常是下一帧媒体到的时候看（`admitMedia`）；
+        // 画面静着、没有帧来的时候靠它每说一句话带出这一眼。在办这句话之前看：这句话的回话还没放进队列，不会把
+        // 「刚放进去的回话还没写成」算成它卡着。
+        if !aborted,
+            gate.stalledWhileIdle(
+                pendingBytes: outbox.pendingBytes, completedSends: outbox.completedSends,
+                nowMicros: nowMicros())
+        {
+            abortViewer()
+            return
+        }
         guard case .text(let data) = message else { return }  // 浏览器→手机只发文本控制
         guard let inbound = try? BrowserWire.decodeControl(data) else { return }
         switch inbound {
@@ -672,8 +722,7 @@ public actor BrowserReceiverSession {
             viewerDecodesH265 = h265
             // 对方是个全新的解码器：重新从关键帧起、MSE 重新发 init 段。它之前欠着的关键帧不用再记（下面按
             // 「新来的」给它接上）。
-            awaitingKeyframe = true
-            releaseTheGestureInFlight()
+            waitForAKeyframe()
             congestedKeyframeOwed = false
             catchingUp = false
             packager = nil

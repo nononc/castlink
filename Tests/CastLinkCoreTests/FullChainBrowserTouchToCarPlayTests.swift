@@ -90,6 +90,8 @@ final class FullChainBrowserTouchToCarPlayTests: XCTestCase {
         // 一次——压着负载跑的时候「准备好了」可能比那两帧画面先到，头一下按下就被丢了，等满 30 秒
         // （压着 6 个空转进程 60 遍里有 22 遍）。
         try await waitUntil("头一幅画面到了浏览器") { await !browser.videoFrames.isEmpty }
+        // 接收端照「那一幅写给了它」才放行触摸；「到了浏览器」和接收端「记成写完了」之间隔着一次调度。
+        await browser.picturesAreWritten()
 
         /// 浏览器上报当前全部触点；随后等手机收到的最新触控报告变成预期的样子。
         func touch(_ points: String, expect state: String, _ what: String, line: UInt = #line) async throws {

@@ -129,52 +129,47 @@ final class SessionAudioTests: XCTestCase {
     }
 }
 
-/// 设置里和声音有关的两项。
+/// 设置里和声音有关的那一项。
+///
+/// 原来还有一项「声音延迟」（0 到 1000 毫秒）：存着、有文案，可没有任何地方读它去延后声音，界面上也没有这一行
+/// ——拿掉了。旧存档里带着它的照读，那一项不理会；再存回去时不带它。
 final class AudioSettingsTests: XCTestCase {
     func testDefaults() {
-        let settings = CastSettings()
-        XCTAssertTrue(settings.sendsAudio, "默认传声音")
-        XCTAssertEqual(settings.audioDelayMilliseconds, 0)
-        XCTAssertEqual(settings.audioDelay, TimeSpan(nanos: 0))
+        XCTAssertTrue(CastSettings().sendsAudio, "默认传声音")
     }
 
-    func testTheDelayIsKeptBetweenZeroAndOneSecond() {
-        XCTAssertEqual(CastSettings(audioDelayMilliseconds: -5).audioDelayMilliseconds, 0)
-        XCTAssertEqual(CastSettings(audioDelayMilliseconds: 5000).audioDelayMilliseconds, 1000)
-        var settings = CastSettings(audioDelayMilliseconds: 200)
-        XCTAssertEqual(settings.audioDelay, .milliseconds(200))
-        settings.audioDelayMilliseconds = 7000
-        XCTAssertEqual(settings.audioDelayMilliseconds, 1000, "事后改也夹住")
-        settings.audioDelayMilliseconds = -1
-        XCTAssertEqual(settings.audioDelayMilliseconds, 0)
-    }
-
-    func testTheySurviveStorage() throws {
-        let settings = CastSettings(sendsAudio: false, audioDelayMilliseconds: 300)
+    func testItSurvivesStorage() throws {
+        let settings = CastSettings(sendsAudio: false)
         let restored = try JSONDecoder().decode(CastSettings.self, from: try JSONEncoder().encode(settings))
         XCTAssertEqual(restored, settings)
         XCTAssertFalse(restored.sendsAudio)
-        XCTAssertEqual(restored.audioDelayMilliseconds, 300)
     }
 
-    /// 存档里缺项、值类型不对、超出范围都不能毁掉别的设置。
+    /// 存档里缺项、值类型不对都不能毁掉别的设置。
     func testOldOrDamagedStorageFallsBackPerItem() throws {
         let minimal = Data(#"{"resolution":"hd720","maxFrameRate":30}"#.utf8)
         let fromOld = try JSONDecoder().decode(CastSettings.self, from: minimal)
         XCTAssertTrue(fromOld.sendsAudio)
-        XCTAssertEqual(fromOld.audioDelayMilliseconds, 0)
         XCTAssertEqual(fromOld.maxFrameRate, 30, "别的项照读")
         XCTAssertEqual(fromOld.resolution, .hd720)
 
-        let damaged = Data(#"{"maxFrameRate":30,"sendsAudio":"yes","audioDelayMilliseconds":"long"}"#.utf8)
+        let damaged = Data(#"{"maxFrameRate":30,"sendsAudio":"yes"}"#.utf8)
         let fromDamaged = try JSONDecoder().decode(CastSettings.self, from: damaged)
         XCTAssertTrue(fromDamaged.sendsAudio)
-        XCTAssertEqual(fromDamaged.audioDelayMilliseconds, 0)
         XCTAssertEqual(fromDamaged.maxFrameRate, 30)
+    }
 
-        let outOfRange = Data(#"{"sendsAudio":false,"audioDelayMilliseconds":99999}"#.utf8)
-        let clamped = try JSONDecoder().decode(CastSettings.self, from: outOfRange)
-        XCTAssertFalse(clamped.sendsAudio)
-        XCTAssertEqual(clamped.audioDelayMilliseconds, 1000)
+    /// 旧存档里带着已经拿掉的「声音延迟」（什么值都行）：别的项照读；存回去的不再带它。
+    func testAnArchiveCarryingTheRemovedDelayIsStillReadAndNotWrittenBack() throws {
+        for old in [
+            #"{"sendsAudio":false,"maxFrameRate":30,"audioDelayMilliseconds":300}"#,
+            #"{"sendsAudio":false,"maxFrameRate":30,"audioDelayMilliseconds":"long"}"#,
+        ] {
+            let settings = try JSONDecoder().decode(CastSettings.self, from: Data(old.utf8))
+            XCTAssertFalse(settings.sendsAudio)
+            XCTAssertEqual(settings.maxFrameRate, 30)
+            let written = String(decoding: try JSONEncoder().encode(settings), as: UTF8.self)
+            XCTAssertFalse(written.contains("audioDelay"), "存回去的不带那一项：\(written)")
+        }
     }
 }

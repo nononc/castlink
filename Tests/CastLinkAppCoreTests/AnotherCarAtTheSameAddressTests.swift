@@ -1046,6 +1046,126 @@ final class AnotherCarAtTheSameAddressTests: XCTestCase {
         await controller.stopDiscovery()
     }
 
+    // MARK: 点的那一行宣告着它的编号、握上手的却是别人
+
+    /// 我的车握手里的编号对上过。它走了，原来的地址上换了一台，清单里还是它留下的那一行。点那一行：握上手报的
+    /// 是别的编号——当场拆掉，别人的车一帧画面都没收到；不出失败卡，接着等我的车。
+    func testTappingMyCarsOldRowWhenAnotherCarAnswersThereSendsItNoPicture() async throws {
+        let rig = Rig(listsCars: true)
+        rig.sink.sayIdentity(Cars.mine.identity)
+        try await rig.castToMyCarUntilPicture()
+        let (controller, sink) = (rig.controller, rig.sink)
+        await controller.stopCasting()
+        try await waitUntil("那一次拆完了") { sink.teardowns == 1 }
+
+        sink.sayIdentity(Cars.theirs.identity)
+        await controller.cast(to: try unwrap(await controller.snapshot.receivers.rows.first))
+        try await waitUntil("握上手不是它：拆掉了，接着等", timeoutSeconds: 10) {
+            let waiting = await controller.snapshot.awaitedReceiver?.state == .waiting
+            return sink.teardowns == 2 && waiting
+        }
+        await rig.settle()
+        XCTAssertEqual(sink.connects, 2, "只连过那一次")
+        XCTAssertEqual(sink.videoFrames(inSession: 2).count, 0, "别人的车一帧画面都没收到")
+        let after = await controller.snapshot
+        XCTAssertNil(after.session)
+        XCTAssertNil(after.lastEnding, "不出失败卡")
+        XCTAssertEqual(after.awaitedReceiver?.state, .waiting, "接着等我的车")
+        XCTAssertEqual(after.awaitedReceiver?.peer, Cars.mine)
+        await controller.stopWaitingForReceiver()
+        await controller.stopDiscovery()
+    }
+
+    /// App 重开，清单里出现的是我的车留下的那一行——上次用的那一台，一出现就自动连。握上手报的是别人的编号：
+    /// 当场拆掉，别人的车一帧画面都没收到。这一次没有人在等：不摆「正等着」，不出失败卡；那一行再闪一下也
+    /// 不再去连（不一遍一遍邀请别人的车）。用户自己点它的照点的办。
+    func testAutoConnectingToMyCarsOldRowWhenAnotherCarAnswersThereIsNotRepeated() async throws {
+        let first = Rig(listsCars: true)
+        first.sink.sayIdentity(Cars.mine.identity)
+        try await first.castToMyCarUntilPicture()
+        await first.controller.stopCasting()
+        await first.controller.stopDiscovery()
+        let sink = first.sink
+        try await waitUntil("那一次拆完了") { sink.teardowns == 1 }
+
+        sink.sayIdentity(Cars.theirs.identity)
+        let rig = Rig(listsCars: true, world: first.world, sink: sink)
+        let controller = rig.controller
+        await controller.startDiscovery()
+        let notes = rig.world.notes
+        // 拆掉在前、控制器收场记那一笔在后：等那一笔记上了再看。
+        try await waitUntil("自动连过去、握上手不是它、拆了", timeoutSeconds: 10) {
+            sink.teardowns == 2 && notes.notes(about: "cast.end").count == 2
+        }
+        await rig.settle()
+        XCTAssertEqual(sink.connectsBegun, 2, "只连过那一次")
+        XCTAssertEqual(sink.videoFrames(inSession: 2).count, 0, "别人的车一帧画面都没收到")
+        let after = await controller.snapshot
+        XCTAssertNil(after.session)
+        XCTAssertNil(after.awaitedReceiver, "控制器自己起的：没有人在等")
+        XCTAssertNil(after.lastEnding, "不出失败卡")
+        XCTAssertEqual(
+            rig.world.notes.notes(about: "cast.end").last.map { [$0["cause"], $0["why"]] },
+            ["withdrawn", "another_receiver"])
+
+        sink.goOffline()
+        try await rig.waitUntilListed([], "那一行下线了")
+        sink.comeOnline()
+        try await rig.waitUntilListed([Cars.mine], "那一行又出现了")
+        await rig.settle()
+        XCTAssertEqual(sink.connectsBegun, 2, "按着不自动连：那一行再出现也不去")
+
+        await controller.cast(to: try unwrap(await controller.snapshot.receivers.rows.first))
+        try await waitUntil("用户点的：连过去、不是它、拆了，接着等我的车") {
+            let snapshot = await controller.snapshot
+            return sink.teardowns == 3 && snapshot.awaitedReceiver?.state == .waiting
+        }
+        XCTAssertEqual(sink.videoFrames(inSession: 3).count, 0)
+        await controller.stopWaitingForReceiver()
+        await controller.stopDiscovery()
+    }
+
+    /// 用户点了我的车、那一次没连上，过几秒自动再试；再试的那一次握上手报的是别人的编号：当场拆掉，这一轮到此
+    /// 为止——不接着试（每试一次就是邀请别人的车一次），不摆「正等着」。
+    func testARetryThatReachesAnotherCarEndsTheRetryRound() async throws {
+        let rig = Rig(listsCars: true)
+        rig.sink.sayIdentity(Cars.mine.identity)
+        try await rig.castToMyCarUntilPicture()
+        let (controller, sink, clock, notes) = (rig.controller, rig.sink, rig.world.clock, rig.world.notes)
+        await controller.stopCasting()
+        try await waitUntil("那一次拆完了") { sink.teardowns == 1 }
+
+        sink.failNextConnect(TransportError.refused)
+        await controller.cast(to: try unwrap(await controller.snapshot.receivers.rows.first))
+        try await waitUntil("没连上：排着再试") { await controller.snapshot.autoRetry != nil }
+        let begun = sink.connectsBegun
+        let ended = notes.notes(about: "cast.end").count
+
+        sink.sayIdentity(Cars.theirs.identity)
+        clock.advance(by: CastController.autoRetryDelays[0])
+        try await waitUntil("再试的那一次握上手不是它、拆了", timeoutSeconds: 10) {
+            sink.teardowns == 2 && notes.notes(about: "cast.end").count == ended + 1
+        }
+        await rig.settle()
+        XCTAssertEqual(sink.connectsBegun, begun + 1, "再试了一次")
+        XCTAssertEqual(
+            notes.notes(about: "cast.end").last.map { [$0["cause"], $0["why"], $0["frames"]] },
+            ["withdrawn", "another_receiver", "0"], "别人的车一帧画面都没收到")
+        let after = await controller.snapshot
+        XCTAssertNil(after.session)
+        XCTAssertNil(after.autoRetry, "这一轮到此为止")
+        XCTAssertNil(after.awaitedReceiver, "再试是控制器自己起的：不摆「正等着」")
+        XCTAssertEqual(
+            notes.notes(about: "cast.retry").last.map { [$0["state"], $0["why"]] },
+            ["gave_up", "another_receiver"])
+
+        // 后面两次再试的钟点都过了：不再去连。
+        clock.advance(by: .seconds(60))
+        await rig.settle()
+        XCTAssertEqual(sink.connectsBegun, begun + 1, "不接着试")
+        await controller.stopDiscovery()
+    }
+
     // MARK: 替它试的那一次的别的收场
 
     /// 那一行握手握得慢，握完已经过了等它的那一分钟：不是它、拆掉之后不再接着等，照「没等到」留着。

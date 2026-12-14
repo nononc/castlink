@@ -71,6 +71,19 @@ public struct LivePreviewView: View {
             }
         )
         .allowsHitTesting(false)
+        .onChange(of: bridge.flushesOnNotice) { _ in
+            // 系统把解码会话收走了，显示层当场清过：屏上那一幅之后的接不上。画面静着的时候没有下一帧来报
+            // 「恢复过」——不等它，这就撤下操作、重新订（从关键帧接上）。没在订着的（暂停、离屏）不动，回来的
+            // 那一下本来就重新订。
+            //
+            // 这一声是桥公布出来的（`DisplayBridge.flushesOnNotice`），不是交一个闭包给桥去存：桥是这个视图
+            // 用 `@StateObject` 持着的，它存着的闭包抓了视图就是一个环，视图撤掉之后桥、显示层连同解码会话
+            // 都放不掉。
+            guard subscribed else { return }
+            subscribed = false
+            if hasLivePicture { hasLivePicture = false }
+            recoveryEpoch &+= 1
+        }
         .task(id: FeedKey(active: active, epoch: recoveryEpoch)) {
             guard active else {
                 bridge.pause()
@@ -205,12 +218,16 @@ private final class DisplayBridge: ObservableObject {
     private(set) var hasRenderedFrame = false
     /// 还没挂上图层就来了画面（`.task` 抢在 `makeUIView` 前收帧）：挂上时当成换了一层，好重订要关键帧。
     private var missedBeforeAttach = false
+    /// 系统通知「显示层要先清一下才能接着解」、显示当场清过的次数（`SampleBufferVideoDisplay` 的
+    /// `onFlushedOnNotice`）。视图盯着它变（`onChange`）。显示存着的那个回调只弱抓这个桥，不抓视图。
+    @Published private(set) var flushesOnNotice = 0
 
     func attach(layer: AVSampleBufferDisplayLayer, onLayerReplaced: (() -> Void)? = nil) {
         if display?.layer === layer { return }
         let replaced = display != nil || missedBeforeAttach
         missedBeforeAttach = false
-        display = SampleBufferVideoDisplay(layer: layer)
+        display = SampleBufferVideoDisplay(
+            layer: layer, onFlushedOnNotice: { [weak self] in self?.flushesOnNotice &+= 1 })
         hasRenderedFrame = false
         if replaced { onLayerReplaced?() }
     }

@@ -67,17 +67,11 @@ public struct CastSettings: Sendable, Equatable, Codable {
         get { experiments.isOn(Experiments.cornerMasks) }
         set { experiments.set(Experiments.cornerMasks, on: newValue) }
     }
-    /// 声音固定延后多少毫秒再发（0 到 1000）。画面比声音晚到接收端时用它把声音往后挪。
-    /// 对下一次投屏生效（它是造内容源时的配置）。
-    public var audioDelayMilliseconds: Int {
-        didSet { audioDelayMilliseconds = Self.clampedAudioDelay(audioDelayMilliseconds) }
-    }
 
     public init(
         resolution: Resolution = .automatic, maxFrameRate: Int = 60,
         preferredSource: String? = nil, sendsAudio: Bool = true, showsPreview: Bool = true,
-        cornerMasks: Bool = false,
-        audioDelayMilliseconds: Int = 0, preferredReceiverProtocol: String? = nil,
+        cornerMasks: Bool = false, preferredReceiverProtocol: String? = nil,
         experiments: ExperimentChoices = ExperimentChoices()
     ) {
         self.resolution = resolution
@@ -87,13 +81,12 @@ public struct CastSettings: Sendable, Equatable, Codable {
         self.sendsAudio = sendsAudio
         self.showsPreview = showsPreview
         self.experiments = experiments
-        self.audioDelayMilliseconds = Self.clampedAudioDelay(audioDelayMilliseconds)
         if cornerMasks { self.experiments.set(Experiments.cornerMasks, on: true) }
     }
 
     /// 读旧版本或损坏的存档时宽容处理：缺的项、认不出的值都用默认值，不让一项读不出来毁掉全部设置。
     /// 存档里有现在已经没有的项（以前全局的那一条「车载界面大小」`interfaceSize`——现在每台接收端各存各的
-    /// 「屏幕 DPI」）也照读，那一项不理会。
+    /// 「屏幕 DPI」；「声音延迟」`audioDelayMilliseconds`——存过，可从来没有哪里用它）也照读，那一项不理会。
     public init(from decoder: any Decoder) throws {
         let defaults = CastSettings()
         let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -108,8 +101,6 @@ public struct CastSettings: Sendable, Equatable, Codable {
         sendsAudio = audio ?? defaults.sendsAudio
         let preview = try? container.decodeIfPresent(Bool.self, forKey: .showsPreview)
         showsPreview = preview ?? defaults.showsPreview
-        let delay = try? container.decodeIfPresent(Int.self, forKey: .audioDelayMilliseconds)
-        audioDelayMilliseconds = Self.clampedAudioDelay(delay ?? defaults.audioDelayMilliseconds)
         // 实验功能：读不懂的当没拨过（`ExperimentChoices` 自己不抛）；表里已经没有的项、没有的档当场丢掉。
         if container.contains(.experiments) {
             let chosen =
@@ -123,10 +114,6 @@ public struct CastSettings: Sendable, Equatable, Codable {
     private static func clampedFrameRate(_ value: Int) -> Int {
         min(120, max(minimumFrameRate, value))
     }
-    private static func clampedAudioDelay(_ value: Int) -> Int { min(1000, max(0, value)) }
-
-    /// 声音延后量，换成造内容源时用的时间跨度。
-    public var audioDelay: TimeSpan { .milliseconds(Int64(audioDelayMilliseconds)) }
 
     /// 按设置收紧接收端的能力上限：分辨率等比缩进档位的框里，帧率取小。
     public func limiting(_ capabilities: SinkCapabilities) -> SinkCapabilities {

@@ -150,7 +150,8 @@ public final class CarPlayLoopbackSource: ProjectionSource, @unchecked Sendable 
         self.deviceName = deviceName
         self.deviceID = deviceID ?? Self.macStyleID(from: accessoryID)
         // 启动调用返回时只是听上了，画面要等手机连过来（`SourceCapabilities.firstPictureComesLater`）。
-        self.capabilities = capabilities.whoseFirstPictureComesLater()
+        // 画面帧的时间戳是收到那一刻运行环境的钟点（`runMedia` 里盖的）：`videoStampedOnArrival`。
+        self.capabilities = capabilities.whoseFirstPictureComesLater().stampingVideoOnArrival()
         self.authSetup = authSetup
         self.media = media
         self.peerAdmission = peerAdmission

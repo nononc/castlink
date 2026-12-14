@@ -167,6 +167,46 @@ final class SampleBufferVideoDisplayRecoveryTests: XCTestCase {
         XCTAssertEqual(fake.events, ["flush"], "只清一次")
     }
 
+    /// 通知到的那一刻就告诉接了口子的上层，不等下一帧：画面静着的时候没有下一帧，上层会一直以为屏上那一幅
+    /// 还接得上，到第一下操作之后才发现。只在确实清了的那一下说；上层照着重新订之后不再多说。
+    func testTheNoticeIsPassedOnAtOnceWithoutWaitingForAFrame() {
+        let fake = FakeLayer()
+        let notices = Counter()
+        let display = SampleBufferVideoDisplay(
+            layer: AVSampleBufferDisplayLayer(), surface: surface(fake),
+            onFlushedOnNotice: { notices.count += 1 })
+        XCTAssertEqual(display.enqueue(keyframe), .enqueued)
+        post(to: display)
+        XCTAssertEqual(notices.count, 0, "通知说的是「不用清了」：不说")
+
+        fake.requiresFlush = true
+        fake.events = []
+        post(to: display)
+        XCTAssertEqual(fake.events, ["flush"], "当场清了")
+        XCTAssertEqual(notices.count, 1, "没有下一帧也说了")
+
+        // 上层照着重新订（先叫 `recoverIfFailed`，再从关键帧接上）：照常显示，不再多说。
+        display.recoverIfFailed()
+        XCTAssertEqual(display.enqueue(keyframe), .enqueued)
+        XCTAssertEqual(display.enqueue(delta), .enqueued)
+        XCTAssertEqual(notices.count, 1)
+    }
+
+    /// 上层还没来得及重新订、下一帧先到了：那一帧照旧报「恢复过」（原来的那条路不动）。
+    func testAFrameThatArrivesBeforeTheUpperLayerResubscribedStillReportsTheRecovery() {
+        let fake = FakeLayer()
+        let notices = Counter()
+        let display = SampleBufferVideoDisplay(
+            layer: AVSampleBufferDisplayLayer(), surface: surface(fake),
+            onFlushedOnNotice: { notices.count += 1 })
+        XCTAssertEqual(display.enqueue(keyframe), .enqueued)
+        fake.requiresFlush = true
+        post(to: display)
+        XCTAssertEqual(display.enqueue(delta), .recoveredFromFailure)
+        XCTAssertEqual(display.enqueue(delta), .skipped)
+        XCTAssertEqual(notices.count, 1)
+    }
+
     /// 通知到了、接着来的正好是关键帧：照常送。
     func testAKeyframeRightAfterTheNoticeIsShown() {
         let fake = FakeLayer()

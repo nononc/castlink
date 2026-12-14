@@ -140,17 +140,93 @@ final class BrowserReceiverPageTests: XCTestCase {
     }
 
     /// 换下来的解码器（重连、换尺寸之后）已经在解的那一帧可能晚一步才出来：不画，也不算这条连接「出画面了」。
-    /// 出错那一头本来就先看「是不是现在这一只」，出画面这一头也先看。
+    /// 出错那一头本来就先看「是不是现在这一只」，出画面这一头也先看。解出来的帧先放着、到刷新的时候才画
+    /// （只画最新的那一幅）：放的那一下看一次，画的那一下再看一次——放着的当口解码器可能又换了。
     func testAFrameFromAReplacedDecoderIsNotDrawn() throws {
         let script = self.script
         let output = try XCTUnwrap(script.range(of: "output:function(f){"))
-        let guarded = try XCTUnwrap(script.range(of: "if(dec!==mine) return;"))
+        let turnedAway = try XCTUnwrap(script.range(of: "if(dec!==mine){ f.close(); return; }"))
+        let kept = try XCTUnwrap(script.range(of: "newest=f; newestOf=mine;"))
+        XCTAssertTrue(
+            output.upperBound <= turnedAway.lowerBound && turnedAway.upperBound <= kept.lowerBound,
+            "换下来的解码器出的帧：关掉，不放着")
+
+        let show = try XCTUnwrap(script.range(of: "function showNewest(){"))
+        let guarded = try XCTUnwrap(script.range(of: "if(of!==dec) return;"))
         let drawn = try XCTUnwrap(
             script.range(
                 of: "ctx.drawImage(f,0,0,cv.width,cv.height); stats.framesShown++; painted(); gotLive();"))
         XCTAssertTrue(
-            output.upperBound <= guarded.lowerBound && guarded.upperBound <= drawn.lowerBound, "先看再画")
+            show.upperBound <= guarded.lowerBound && guarded.upperBound <= drawn.lowerBound, "先看再画")
         XCTAssertTrue(script.contains("} finally { f.close(); }"), "不画的那一帧照样要关掉")
+        let closing = try XCTUnwrap(script.range(of: "function closeDecoder(){"))
+        let dropped = try XCTUnwrap(
+            script.range(of: "dropNewest();", range: closing.upperBound..<script.endIndex))
+        let closed = try XCTUnwrap(script.range(of: "if(dec.state!=='closed') dec.close();"))
+        XCTAssertTrue(dropped.upperBound <= closed.lowerBound, "换解码器的时候放着的那一幅也关掉")
+    }
+
+    /// 解码跟不上码流时页面自己追一次：排着等解的过了半秒的量（至少 15 帧）、过了一秒还没缓过来，解码器清空
+    /// 重配、等关键帧、向手机要一个，屏上的旧图不许操作；最快十秒一次。攒到 300 帧整条连接重来的那一条留着兜底，
+    /// 排在它后面。
+    ///
+    /// 手上这一帧正好是关键帧的从它接上，不向手机要（每要一次手机就出一个关键帧，所有观众的画面都粗一下）；
+    /// 清空重配没成、解码器关掉了的，拿这个关键帧另起一个——不去读一个已经没有了的解码器。
+    func testThePageCatchesUpToTheNextKeyframeWhenDecodingFallsBehind() throws {
+        let script = self.script
+        XCTAssertTrue(
+            script.contains(
+                "var fps=(fmt&&fmt.fps)||60, limit=Math.max(15,Math.round(fps/2)), now=performance.now();"),
+            "半秒的量")
+        XCTAssertTrue(
+            script.contains("return now-behindSince>=1000&&(!caughtUpAt||now-caughtUpAt>=10000);"),
+            "一秒还没缓过来才追；最快十秒一次")
+        XCTAssertTrue(
+            script.contains("try{ dec.reset(); dec.configure({codec:wcCodec, optimizeForLatency:true}); }"),
+            "排着的不解了")
+        XCTAssertTrue(script.contains("needKey=true; decoderGone();"), "从关键帧接上；旧图不许操作")
+        XCTAssertTrue(
+            script.contains("if(!isKey){ stats.keysAsked++; wsSend({type:'keyframe'}); }"),
+            "向手机要一个；手上这一帧就是关键帧的不要")
+        let own = try XCTUnwrap(script.range(of: "if(fallenBehind()){"))
+        let lastResort = try XCTUnwrap(
+            script.range(of: "if(dec.decodeQueueSize>300){ fail('解码积压'); recover();"))
+        XCTAssertTrue(own.upperBound <= lastResort.lowerBound, "先自己追，追不上才整条重来")
+        let between = String(script[own.upperBound..<lastResort.lowerBound])
+        let asked = try XCTUnwrap(between.range(of: "catchUp(isKey);"))
+        let notKey = try XCTUnwrap(between.range(of: "if(!isKey) return;"))
+        let remade = try XCTUnwrap(between.range(of: "if(!dec){ setupDecoder(u8); if(!dec) return; }"))
+        let ready = try XCTUnwrap(between.range(of: "if(dec.state!=='configured') return;"))
+        XCTAssertTrue(
+            asked.upperBound <= notKey.lowerBound && notKey.upperBound <= remade.lowerBound
+                && remade.upperBound <= ready.lowerBound,
+            "不是关键帧的不解；解码器没了的先另起，再看它配好没有")
+    }
+
+    /// 解出来的帧每个刷新周期只画最新的那一幅：没画就被更新的一幅顶掉的关掉、另数；页面在后台（浏览器不叫
+    /// 刷新）和没有 `requestAnimationFrame` 的老浏览器照旧出一帧画一帧。
+    ///
+    /// 约了刷新、它迟迟不来的（有这个函数、可就是不回叫）：四分之一秒之后自己画上去，不一直放着等。行为由
+    /// 真 Chrome 的用例 `webcodecs-draws-when-refresh-never-comes` 验。
+    func testOnlyTheNewestDecodedFrameIsDrawnPerRefresh() throws {
+        let script = self.script
+        XCTAssertTrue(script.contains("if(newest){ dropNewest(); stats.framesSkipped++; }"), "顶掉的关掉、数上")
+        XCTAssertTrue(
+            script.contains("if(document.hidden||!window.requestAnimationFrame){ showNewest(); return; }"),
+            "页面在后台、老浏览器：当场画")
+        let asked =
+            "if(!showAsked){ showAsked=true; window.requestAnimationFrame(showNewest); "
+            + "showTimer=setTimeout(showNewest,250); }"
+        XCTAssertTrue(script.contains(asked), "一个刷新周期只约一次；同时挂一只四分之一秒的闹钟")
+        let show = try XCTUnwrap(script.range(of: "function showNewest(){"))
+        let disarmed = try XCTUnwrap(
+            script.range(
+                of: "if(showTimer){ clearTimeout(showTimer); showTimer=0; }",
+                range: show.upperBound..<script.endIndex))
+        let taken = try XCTUnwrap(
+            script.range(of: "var f=newest, of=newestOf;", range: show.upperBound..<script.endIndex))
+        XCTAssertTrue(disarmed.upperBound <= taken.lowerBound, "哪一头先到都把另一头的闹钟撤掉")
+        XCTAssertTrue(script.contains("framesSkipped:stats.framesSkipped,"), "调试口里看得到放掉了几幅")
     }
 
     /// 几路声音各排各的时间线：声音包里「是哪一路」的那个字节（第 15 个）交给排播，排播按它取、存各自的钟。
@@ -473,7 +549,8 @@ final class BrowserReceiverPageTests: XCTestCase {
                 "if(decoderKind==='mse'&&(!ms||m.codec!==mseCodec)){ if(ms) decoderGone(); setupMSE(m.codec); }"
             ),
             "MSE：已经有缓冲、codec 变了要重建的时候才算换")
-        XCTAssertEqual(script.components(separatedBy: "decoderGone();").count - 1, 2)
+        // 第三处是解码跟不上、页面自己追到下一个关键帧的那一下（`catchUp`）：那一会儿屏上也是旧图。
+        XCTAssertEqual(script.components(separatedBy: "decoderGone();").count - 1, 3)
     }
 
     /// 解码接连出错的页面（这块屏解不了这路画面）不能一秒重连两三回：它每重连一回，手机那头都要重新给它一遍画面、

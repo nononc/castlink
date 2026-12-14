@@ -204,26 +204,35 @@ public final class SampleBufferVideoDisplay {
     private var packetizer = VideoSamplePacketizer()
     private var formatDescription: CMVideoFormatDescription?
     private let onNeedsRecovery: (() -> Void)?
+    /// 系统发通知说要先清、这里当场清过的那一刻叫一声（见 `systemAskedForFlush`）。没接为 nil。
+    private let onFlushedOnNotice: (() -> Void)?
     private let observation = Observation()
-    /// 系统发通知说要先清、当场清过了，上层还不知道：下一帧到的时候要照「恢复过」报一次，上层才会去要关键帧
+    /// 系统发通知说要先清、当场清过了，上层还没重新订：下一帧到的时候要照「恢复过」报一次，上层才会去要关键帧
     /// （光清不说的话，后面的非关键帧只会被悄悄跳过，画面停在「正在接收」）。
     private var flushedOnNotice = false
 
+    /// - Parameter onFlushedOnNotice: 系统通知「要先清一下才能接着解」、这里当场清过的那一刻叫一声。屏上那
+    ///   一幅之后的接不上了；画面静着的时候没有下一帧来报这件事（`enqueue` 的 `.recoveredFromFailure`），接了
+    ///   这个口子的上层不用等：当场撤下操作、重新订。
     public convenience init(
         layer: AVSampleBufferDisplayLayer = AVSampleBufferDisplayLayer(),
-        onNeedsRecovery: (() -> Void)? = nil
+        onNeedsRecovery: (() -> Void)? = nil, onFlushedOnNotice: (() -> Void)? = nil
     ) {
-        self.init(layer: layer, surface: .layer(layer), onNeedsRecovery: onNeedsRecovery)
+        self.init(
+            layer: layer, surface: .layer(layer), onNeedsRecovery: onNeedsRecovery,
+            onFlushedOnNotice: onFlushedOnNotice)
     }
 
     init(
         layer: AVSampleBufferDisplayLayer, surface: SampleBufferDisplaySurface,
-        making: SampleBufferMaking = .live, onNeedsRecovery: (() -> Void)? = nil
+        making: SampleBufferMaking = .live, onNeedsRecovery: (() -> Void)? = nil,
+        onFlushedOnNotice: (() -> Void)? = nil
     ) {
         self.layer = layer
         self.surface = surface
         self.making = making
         self.onNeedsRecovery = onNeedsRecovery
+        self.onFlushedOnNotice = onFlushedOnNotice
         self.layer.videoGravity = .resizeAspect
         observation.token = NotificationCenter.default.addObserver(
             forName: .AVSampleBufferDisplayLayerRequiresFlushToResumeDecodingDidChange, object: layer,
@@ -284,12 +293,15 @@ public final class SampleBufferVideoDisplay {
         return .enqueued
     }
 
-    /// 系统的通知：「要不要先清」变了。变成要清的那一下当场清掉，层马上就能接着收；记下「上层还不知道」。
+    /// 系统的通知：「要不要先清」变了。变成要清的那一下当场清掉，层马上就能接着收；记下「上层还没重新订」，
+    /// 并叫一声接了口子的上层（`onFlushedOnNotice`）——屏上那一幅之后的接不上了，画面静着的时候没有下一帧来
+    /// 报这件事。没接口子的、还没来得及重新订下一帧就到了的，照旧在那一帧上报「恢复过」（`enqueue`）。
     private func systemAskedForFlush() {
         guard surface.requiresFlush() else { return }
         surface.flush()
         packetizer.markDropped()
         flushedOnNotice = true
+        onFlushedOnNotice?()
     }
 
     /// 暂停显示（滚出屏幕/退后台）：清队列、保留最后一帧或等恢复后从关键帧接上。

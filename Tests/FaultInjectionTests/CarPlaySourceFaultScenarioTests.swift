@@ -509,6 +509,52 @@ final class CarPlaySourceFaultScenarioTests: XCTestCase {
         try await rig.finish("按着手指时手机走了又来")
     }
 
+    #if DEBUG
+    /// 车机那头的发送卡了一阵，手机照旧出画面：这几帧在内容源和编排器之间排着，放开之后照发。编排器记下
+    /// 它们等过、等了多久——时间戳是接收端收到那一刻盖的（`SourceCapabilities.videoStampedOnArrival`），
+    /// 所以量得出来。这一段到会话收场还没过去（后面没有按时的帧）：收场时记，标上没缓过来。
+    ///
+    /// 这里走的是真钟：机器忙的时候开头那两帧自己也可能等过限（各自另成一段，或者并进后面这一段）。所以只看
+    /// 卡住之后多出来的记录——就一笔，里面是排着的那三帧（卡着的那一帧自己也等过的话是四帧）。
+    func testFramesHeldUpBehindAStuckReceiverAreNotedWithHowLongTheyWaited() async throws {
+        let stamped = Locked(0)
+        let original = ReceiverInterleaving.install { gap in
+            if gap == .unitDecoded { stamped.update { $0 += 1 } }
+        }
+        defer { ReceiverInterleaving.install(original) }
+
+        let rig = Rig()
+        try await rig.ready()
+        XCTAssertTrue(rig.source.capabilities.videoStampedOnArrival)
+        let call = try await rig.call()
+        try await call.sendFrame()
+        try await assertPicture(rig, atLeast: 1, "卡住之前")
+
+        let session = rig.session
+        session.holdSends()
+        try await call.sendFrame()
+        try await waitUntil("发送卡住了") { session.stuckSends == 1 }
+        let notedBefore = rig.world.notes.notes(about: "session.video.waited").count
+        let before = stamped.value
+        for _ in 0..<3 { try await call.sendFrame() }
+        // 三帧都盖过时间戳了再等：等的这一段不短于限（250 毫秒）。
+        try await waitUntil("三帧都到了接收端") { stamped.value == before + 3 }
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertEqual(
+            rig.world.notes.notes(about: "session.video.waited").count, notedBefore, "排着的还没有一帧交出去")
+
+        session.releaseSends()
+        try await assertPicture(rig, atLeast: 5, "放开之后排着的照发")
+        try await rig.finish("发送卡过一阵")
+        let notes = Array(rig.world.notes.notes(about: "session.video.waited").dropFirst(notedBefore))
+        XCTAssertEqual(notes.count, 1)
+        let note = try XCTUnwrap(notes.first)
+        XCTAssertEqual(note["open"], "1", "后面没有按时的帧：到收场还开着")
+        XCTAssertTrue(["3", "4"].contains(note["frames"] ?? ""), "排着的三帧：\(note)")
+        XCTAssertGreaterThanOrEqual(Int(note["maxMs"] ?? "") ?? 0, 300)
+    }
+    #endif
+
     /// 手机一次没打通就放弃、重拨了；先前那条控制连接上它发过的验证消息被网络压了一会儿，等到了接收端，
     /// 新的一通已经在出画面。迟到的那条连接验证得过，但它是手机不要了的：不能把正在通的这一通顶掉——
     /// 画面照出，不报换通话，那条连接被关掉。

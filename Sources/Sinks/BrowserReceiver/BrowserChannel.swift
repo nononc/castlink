@@ -42,6 +42,8 @@ final class BrowserOutbox: @unchecked Sendable {
         let droppable: Bool
         /// 这一条是一幅画面（给人看的实时数里按幅数的就是它；声音、控制消息、初始化段不算）。
         let picture: Bool
+        /// 它是第几条放进来的（见 `lastEnqueued`）。
+        let number: Int
     }
 
     /// 给人看的实时数里这位观众名下的三样（`SinkLiveStats`）：
@@ -74,7 +76,12 @@ final class BrowserOutbox: @unchecked Sendable {
     private var inFlight = false
     /// 正在发的那一条是不是一幅画面：写成了记「已发送」，写失败记「没给到」。
     private var inFlightPicture = false
+    private var inFlightNumber = 0
     private var completed = 0
+    /// 到现在放进来过几条：每一条照放进来的先后占一个号，从 1 起。关了之后再放的也占号——它们永远写不成。
+    private var enqueued = 0
+    /// 写成了的那些里号最大的一条。
+    private var writtenThrough = 0
     private var waiter: CheckedContinuation<Void, Never>?
     /// 在等「队列发空」的那一个（收场时的告别消息用），见 `idle()`。
     private var idleWaiter: CheckedContinuation<Void, Never>?
@@ -99,12 +106,23 @@ final class BrowserOutbox: @unchecked Sendable {
     /// 已经发完的消息条数。它在涨，说明对端确实在收。
     var completedSends: Int { lock.withLock { completed } }
 
+    /// 最后放进来的那一条的号（一条都没放过是 0）。刚放完一条来问，问到的就是它的号。
+    var lastEnqueued: Int { lock.withLock { enqueued } }
+
+    /// 第 `number` 条写成了没有：发送任务把它交给网络、那一下返回了才算——还排着的、正写着的、写失败的都不算。
+    /// 会话拿它判「这位观众等着的那幅关键帧到没到它那里」（`BrowserReceiverSession.viewerHasAFreshPicture`）。
+    ///
+    /// 消息照号的先后发，所以看的是「写成了的里面号最大的那一条到没到这个号」。被清掉的那一条（`dropPendingMedia`）
+    /// 自己永远写不成，它后面的写成了这里也答「是」：清队的那一处会让会话重新等关键帧，不再拿旧号来问。
+    func hasWritten(_ number: Int) -> Bool { lock.withLock { writtenThrough >= number } }
+
     /// 入队，立即返回。`droppable` 为真的（画面/声音）在拥塞时可被 `dropPendingMedia` 清掉；
     /// 控制消息与 fMP4 init 段不可丢。`picture` 为真的是一幅画面，计进实时数。
     func enqueue(_ message: BrowserMessage, droppable: Bool, picture: Bool = false) {
         let parked = lock.withLock { () -> CheckedContinuation<Void, Never>? in
+            enqueued += 1
             guard !closed else { return nil }
-            items.append(Item(message: message, droppable: droppable, picture: picture))
+            items.append(Item(message: message, droppable: droppable, picture: picture, number: enqueued))
             queuedBytes += message.byteCount
             if !droppable { queuedControl += message.byteCount }
             let parked = waiter
@@ -146,6 +164,7 @@ final class BrowserOutbox: @unchecked Sendable {
                     inFlight = false
                     inFlightBytes = 0
                     completed += 1
+                    writtenThrough = inFlightNumber
                     if inFlightPicture { tally.picturesSent += 1 }
                     inFlightPicture = false
                 }
@@ -165,6 +184,7 @@ final class BrowserOutbox: @unchecked Sendable {
                 queuedBytes -= item.message.byteCount
                 if !item.droppable { queuedControl -= item.message.byteCount }
                 inFlightPicture = item.picture
+                inFlightNumber = item.number
                 inFlightBytes = item.message.byteCount
                 inFlight = true
                 return (item.message, true, nil)

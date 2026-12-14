@@ -61,6 +61,34 @@ final class BrowserTouchesStopWhenTheDecoderIsRebuiltTests: XCTestCase {
         fixture.channel.deliveredTexts(ofType: "format").map { $0["codec"] as? String ?? "?" }
     }
 
+    /// 换了编码的那幅关键帧（连同纠正的 `format` / 新的 init 段）交给了发送队列、还卡在发送里：页面还没开始
+    /// 重建解码器，屏上是旧解码器的最后一幅。这时新按下去的不转；写成了之后的下一下照常。
+    func testANewPressIsNotForwardedWhileTheNewDecodersFirstPictureIsStillBeingWritten() async throws {
+        for decoder in ["webcodecs", "mse"] {
+            let fixture = ViewerFixture()
+            try await fixture.ready(decoder: decoder)
+            await fixture.send(Self.key(sps: Self.baseline))
+            try await fixture.settle()
+
+            fixture.channel.block()
+            let other = decoder == "mse" ? Self.key(sps: Self.high) : ReviewFrames.h265(key: true)
+            await fixture.send(other)
+            try await eventually("\(decoder)：换了编码的那一幅交给了网络、卡着") {
+                fixture.channel.parkedSends == 1
+            }
+            try await touch(fixture, [0.4])
+            try await touch(fixture, [])
+            await assertTouches(fixture, [], "\(decoder)：新解码器的头一幅还卡在发送里：不转")
+
+            fixture.channel.unblock()
+            try await fixture.settle()
+            try await touch(fixture, [0.75])
+            try await touch(fixture, [])
+            await assertTouches(
+                fixture, ["began:0@0.75", "ended:0@0.75"], "\(decoder)：写成了：下一下照常转")
+        }
+    }
+
     /// WebCodecs：码流从 H.264 换成了 H.265，会话补发一条纠正的 `format`（页面据此重建解码器）。按着的手指
     /// 取消；这一下之后的拖动不转；全抬起来之后的下一下照常。
     func testACorrectedFormatCancelsTheGestureInFlight() async throws {

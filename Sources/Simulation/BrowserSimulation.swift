@@ -197,9 +197,28 @@ public actor VirtualCarBrowser {
 
     public func fmp4FragmentCount() -> Int { fmp4Fragments.count }
 
+    /// 按下 / 移动一根手指。先等手上的画面在手机那头都算「写给了这一位」（`picturesAreWritten`）。
     public func sendTouch(id: Int, x: Double, y: Double) async {
+        await picturesAreWritten()
         let json = #"{"type":"touches","points":[{"id":\#(id),"x":\#(x),"y":\#(y)}]}"#
         try? await channel.send(.text(Data(json.utf8)))
+    }
+
+    /// 这一位手上已经收到的画面，手机那头都记成「写给了它」了。
+    ///
+    /// 真页面是画面上了屏才发触点的：人看到那一幅的时候，手机那头早就把那一条写完了。这个台子上「收到了」和
+    /// 手机那头「记成写完了」之间只隔着一次调度——收到头一幅就点的用例，那一下可能正落在这中间，被当成「它屏上
+    /// 还没有新画面」不转（接收端照「写成了」才放行触摸）。对一次表、等回应：回应排在这一位已经收到的画面后面
+    /// 发，它到了，前面的在手机那头就都写完了。
+    ///
+    /// 等不来回应的（链路被用例卡着、对面不答）最多等一秒就往下走，不让用例跟着卡住。
+    public func picturesAreWritten() async {
+        guard !closed else { return }
+        let before = pongCount
+        await sendPing(t0: 0)
+        for _ in 0..<1000 where pongCount == before && !closed {
+            try? await Task.sleep(nanoseconds: 1_000_000)
+        }
     }
 
     public func sendTouchRelease() async {

@@ -135,6 +135,87 @@ final class BrowserTouchesStopWhenTheBacklogIsClearedTests: XCTestCase {
         try await touch(fixture, [])
     }
 
+    /// 缓过来之后的那幅关键帧交给了发送队列、还卡在发送里（对端没收到）：它屏上还是旧图，这时按的不转。写成了、
+    /// 手指也全抬起来之后的下一下才转。两条解码路径一样。
+    ///
+    /// 出过的事：关键帧一放进发送队列就算「有新画面」了。现有的那几条都是等队列发空了才去点，正好越过这一段。
+    func testTouchesStayStoppedWhileTheRecoveryKeyframeIsStillBeingWritten() async throws {
+        for decoder in ["webcodecs", "mse"] {
+            let fixture = ViewerFixture()
+            try await fixture.ready(decoder: decoder)
+            await fixture.send(ReviewFrames.key(100))
+            try await fixture.settle()
+            try await congest(fixture)
+            fixture.channel.unblock()
+            try await fixture.settle()
+            // 缓过来了，等关键帧。
+            await fixture.send(ReviewFrames.delta(100))
+
+            fixture.channel.block()
+            let pictures = fixture.channel.deliveredVideoKinds.count
+            await fixture.send(ReviewFrames.key(100))
+            try await eventually("\(decoder)：恢复用的关键帧交给了网络、卡着") {
+                fixture.channel.parkedSends == 1
+            }
+            try await touch(fixture, [0.4])
+            try await touch(fixture, [])
+            XCTAssertEqual(
+                fixture.channel.deliveredVideoKinds.count, pictures, "\(decoder)：前提：对端还没收到那幅关键帧")
+            await assertTouches(fixture, [], "\(decoder)：关键帧还卡在发送里，屏上是旧图：不转")
+
+            fixture.channel.unblock()
+            try await fixture.settle()
+            try await touch(fixture, [0.75])
+            try await touch(fixture, [])
+            await assertTouches(
+                fixture, ["began:0@0.75", "ended:0@0.75"], "\(decoder)：写成了：下一下照常转")
+        }
+    }
+
+    /// 关键帧卡在发送里的当口按下去、一直按到它写成：这一下还是不算（按下去时屏上是旧图），全抬起来再按才算。
+    func testAPressDuringTheWriteOfTheRecoveryKeyframeIsIgnoredUntilEveryFingerLifts() async throws {
+        let fixture = ViewerFixture()
+        try await fixture.ready()
+        await fixture.send(ReviewFrames.key(100))
+        try await fixture.settle()
+        try await congest(fixture)
+        fixture.channel.unblock()
+        try await fixture.settle()
+        await fixture.send(ReviewFrames.delta(100))
+
+        fixture.channel.block()
+        await fixture.send(ReviewFrames.key(100))
+        try await eventually("恢复用的关键帧交给了网络、卡着") { fixture.channel.parkedSends == 1 }
+        try await touch(fixture, [0.4])
+        fixture.channel.unblock()
+        try await fixture.settle()
+        try await touch(fixture, [0.45])
+        try await touch(fixture, [])
+        await assertTouches(fixture, [], "按下去的时候屏上是旧图：到抬起为止都不算")
+
+        try await touch(fixture, [0.7])
+        await assertTouches(fixture, ["began:0@0.7"], "全抬起来之后的下一下照常转")
+        try await touch(fixture, [])
+    }
+
+    /// 刚连上的观众同一条规矩：头一幅关键帧还卡在发送里，它屏上什么都没有，这时按的不转。
+    func testAViewerThatJustJoinedHasNoPictureUntilItsFirstKeyframeIsWritten() async throws {
+        let fixture = ViewerFixture()
+        try await fixture.ready()
+        fixture.channel.block()
+        await fixture.send(ReviewFrames.key(100))
+        try await eventually("头一幅关键帧交给了网络、卡着") { fixture.channel.parkedSends == 1 }
+        try await touch(fixture, [0.4])
+        try await touch(fixture, [])
+        await assertTouches(fixture, [], "头一幅还没到它那里：不转")
+
+        fixture.channel.unblock()
+        try await fixture.settle()
+        try await touch(fixture, [0.75])
+        await assertTouches(fixture, ["began:0@0.75"], "写成了：照常转")
+        try await touch(fixture, [])
+    }
+
     /// 只是慢一点、没到清队那一步的观众（排着的不到 1 MiB）：它的画面一帧没丢，触摸照常转。
     func testAViewerThatIsOnlyALittleBehindKeepsItsTouches() async throws {
         let fixture = try await viewerWithAFingerDown()

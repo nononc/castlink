@@ -32,10 +32,12 @@ class CrowdingTests(unittest.TestCase):
         # 退出码三种：有失败 1；没有失败、有没法判的 3；都过 0。
         self.assertRegex(source, r"process\.exit\(count\('FAIL'\) \? 1 : busy\.length \? 3 : 0\)")
         # 只有看快慢的那几条检查才会变成「没法判」；别的检查照常是失败。
+        # 演示码流的 6 条（帧率、卡了几秒、落后多少、排了多少、画得下多少），加「页面主线程放慢」那一条用例
+        # 的 5 条（帧到得够不够、排到了多少、什么时候追的、追之前和追之后各排着多少）。
         timed = re.findall(r"\btimed\((.+?), `", source)
-        self.assertEqual(len(timed), 6, timed)
+        self.assertEqual(len(timed), 11, timed)
         for condition in timed:
-            self.assertRegex(condition, r"Rate|slowSeconds|Lag|maxQueue|fit", condition)
+            self.assertRegex(condition, r"Rate|slowSeconds|Lag|[a-z]Queue|fit|caughtAt", condition)
 
 
 if __name__ == "__main__":

@@ -915,6 +915,7 @@ public actor SessionCoordinator {
             let interruption = await Self.stream(
                 to: session, generation: generation, feed: feed, input: inputRouter,
                 connectivity: env.connectivity, gate: sinkGate, notes: env.notes,
+                videoWaitsOn: source.capabilities.videoStampedOnArrival ? env.clock : nil,
                 audioRestart: audioRestart,
                 musicRestarted: { quiet in
                     await self.musicRestarted(after: quiet, run: thisRun, notes: env.notes)
@@ -1100,11 +1101,15 @@ public actor SessionCoordinator {
     /// 把源的帧送进一条会话，直到它中断（返回原因），或者源结束、被喊停（返回 nil）。
     /// 返回时这条会话已经拆完，它上面还按着的手指也已替它放开。
     ///
-    /// - Parameter formatChanged: 会话报出一个它要的格式时调（第一个是当前的）；返回 false 表示
-    ///   内容源跟不上、这条会话没法再用。
+    /// - Parameters:
+    ///   - videoWaitsOn: 画面帧的时间戳是这只钟上「到手那一刻」的内容源才给：量每一帧交给接收端之前等了多久
+    ///     （`VideoWaitWatch`）。
+    ///   - formatChanged: 会话报出一个它要的格式时调（第一个是当前的）；返回 false 表示
+    ///     内容源跟不上、这条会话没法再用。
     private static func stream(
         to session: any SinkSession, generation: Int, feed: FrameFeed, input: InputRouter,
         connectivity: (any ConnectivityMonitor)?, gate: SinkGate, notes: (any DiagnosticNotes)?,
+        videoWaitsOn waitClock: (any TimeSource)?,
         audioRestart: AudioRestartWatch, musicRestarted: @escaping @Sendable (TimeSpan) async -> Void,
         microphoneFor microphoneSource: (any ProjectionSource)?, microphoneBoard: MicrophoneUplinkBoard,
         formatChanged: @escaping @Sendable (NegotiatedFormat) async -> Bool,
@@ -1122,6 +1127,7 @@ public actor SessionCoordinator {
         let sender = Task {
             await pump(
                 feed, generation: generation, into: session, connectivity: connectivity,
+                videoWaitsOn: waitClock, notes: notes,
                 audioRestart: audioRestart, musicRestarted: musicRestarted)
         }
         // 会话自己报告断了、链路掉线了：先记下中断（正在等下一帧的马上醒），再取消发帧任务
@@ -1357,14 +1363,20 @@ public actor SessionCoordinator {
     /// 发帧循环：把源的帧一帧一帧送进会话，直到它中断（返回原因），或者源结束、被喊停（返回 nil）。
     ///
     /// - Parameters:
+    ///   - waitClock: 给了就量画面帧交给会话之前等了多久，等过的那几段记在 `notes` 里（`VideoWaitWatch`）。
     ///   - audioRestart: 声音被接收端占着的时候，每一包声音先给它看一眼（见 `AudioRestartWatch`）。
     ///   - musicRestarted: 它认到「音乐停了一阵又开始了」时调；返回之后这一包才送进会话——恢复在前，这一包
     ///     就是恢复之后的头一包。
     private static func pump(
         _ feed: FrameFeed, generation: Int, into session: any SinkSession,
-        connectivity: (any ConnectivityMonitor)?, audioRestart: AudioRestartWatch,
+        connectivity: (any ConnectivityMonitor)?, videoWaitsOn waitClock: (any TimeSource)?,
+        notes: (any DiagnosticNotes)?, audioRestart: AudioRestartWatch,
         musicRestarted: @Sendable (TimeSpan) async -> Void
     ) async -> (any Error)? {
+        var waits = VideoWaitWatch()
+        defer {
+            if let waitClock, let note = waits.ended(now: waitClock.now().nanos) { notes?.record(note) }
+        }
         do {
             while true {
                 switch await feed.next(generation: generation) {
@@ -1375,6 +1387,12 @@ public actor SessionCoordinator {
                     if connectivity?.current() == .down { throw LinkLost() }
                     if case .audio(let audio) = frame, let quiet = audioRestart.musicRestarts(with: audio) {
                         await musicRestarted(quiet)
+                    }
+                    if let waitClock, case .video(let video) = frame,
+                        let note = waits.taking(
+                            stamped: video.ptsNanos, bytes: video.annexB.count, now: waitClock.now().nanos)
+                    {
+                        notes?.record(note)
                     }
                     try await session.send(frame)
                 case .interrupted(.sessionClosed):

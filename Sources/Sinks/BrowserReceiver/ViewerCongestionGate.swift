@@ -60,4 +60,24 @@ struct ViewerCongestionGate: Sendable {
         if nowMicros - lastProgressMicros > Self.stalledTimeoutMicros { return .abort }
         return .drop
     }
+
+    /// 没有帧来的时候看的一眼（观众每说一句话时，`BrowserReceiverSession.handle`——在办这句话**之前**看，
+    /// 这句话的回话还没放进队列）：它是不是卡死了——拥塞着，手里有等它收的东西，从最后一次写成一条算起过了
+    /// `stalledTimeoutMicros`。答「是」的由会话断开它。
+    ///
+    /// 手里没有等它收的东西（`pendingBytes` 是 0：排着的、在途的都没有）谈不上卡死，从这一刻重新算——清过队之后
+    /// 缓过来了的观众，「拥塞」这个记号要等下一帧媒体到了才放下（`onMedia`），画面静着的时候它一直立着；这当中
+    /// 它隔十几秒才说一句（后台的标签页定时器被浏览器拖慢），不能因为「十秒没写成一条」被断开：没有东西可写。
+    ///
+    /// 只管这一样。缓没缓过来、接着丢不丢，等下一帧媒体到了再判（`onMedia`）：没有帧来就没有东西要给它，也没有
+    /// 要改的。画面静着、又没有声音的时候 `onMedia` 一直不来，卡死的观众原来要等画面再动才收得走。
+    mutating func stalledWhileIdle(pendingBytes: Int, completedSends: Int, nowMicros: Double) -> Bool {
+        guard congested else { return false }
+        if pendingBytes == 0 || completedSends != lastCompleted {
+            lastCompleted = completedSends
+            lastProgressMicros = nowMicros
+            return false
+        }
+        return nowMicros - lastProgressMicros > Self.stalledTimeoutMicros
+    }
 }

@@ -811,6 +811,11 @@ public actor CastController {
     ///
     /// 没对上过的车机不这样认：握手里的编号和宣告出来的身份是不是同一串，各家车机不一定一样，只在一台车上
     /// 对过；那一行照旧投（原来就是这样）。
+    ///
+    /// 不只是等着的那一台。**说得出这一次要投的是哪一台、它又对上过的，都这样认**（`start`）：用户点的那一行
+    /// 自己宣告着它的编号；自动连的、自动再试的那一行宣告着它的编号；经蓝牙替它去要、车机答「网已经通了」时
+    /// 清单里认作它的那一行（`castToCarAlreadyOnTheNetwork`）。握上手报的是别的编号就是另一台——连之前看不
+    /// 出来，握上手才知道——当场拆掉，它一帧画面都收不到，也不记到这台车名下。
     private struct StandIn: Sendable {
         /// 等着的那一台。
         let awaited: DiscoveredPeer
@@ -820,6 +825,9 @@ public actor CastController {
         let since: Instant
         /// 起这一次时已经握到过别的接收端的那几行（`awaitedIsNotAt`）：接着等时带回去。
         let notAt: Set<String>
+        /// 握上手不是它、拆掉之后接不接着等它。用户起头的（点了它、等着它、替它经蓝牙去要）接着等；控制器自己
+        /// 起的那一次（自动连、自动再试、听到它自己去要）不等——没有人在等，快照里不该凭空多出一项「正等着」。
+        var keepsWaiting = true
     }
     /// 「在后台开始投屏」先点起来的那一段保活正在走的那一遍（`holdTheKeepAliveForTheBackgroundRun`）：第几遍、
     /// 几时起的、起头时投屏的编号数到几（之后变了就是来过一次投屏）、下一次问的那只闹钟。没在保为 nil。
@@ -2222,11 +2230,40 @@ public actor CastController {
         return StandIn(awaited: awaited, round: awaitRounds, since: since, notAt: notAt)
     }
 
-    /// 替等着的那一台在一行没有编号的上面试的那一次，握上手报的编号不是它的（编排器当场拆了，
-    /// `SessionCoordinator.AnotherReceiverAnswered`）：那是另一台。这不是一次投屏的失败——不出失败卡、不自动
-    /// 再试、不按着它不自动连；接着等原来那一台，等的还是原来那一段（从点保存接着重试的那一下算起
-    /// `receiverReappearLimit`），过了点的照「没等到」留着。这个地址记下，这一次等待里那上面没有编号的那一行
-    /// 不再去连。
+    /// 在这一行上开始的这一次认的就是这一行宣告的那一台（它对上过）：握上手得报它的编号（`StandIn`）。没有
+    /// 编号的、没对上过的为 nil——照平常投。
+    /// - Parameter keepsWaiting: 握到别人之后接不接着等它（`StandIn.keepsWaiting`）。
+    private func standInOnItsOwnRow(_ peer: DiscoveredPeer, keepsWaiting: Bool) -> StandIn? {
+        guard
+            var stand = standIn(
+                for: peer, on: peer, since: environment.runtime.clock.now(), notAt: [])
+        else { return nil }
+        stand.keepsWaiting = keepsWaiting
+        return stand
+    }
+
+    /// 经蓝牙替「用过的车机」表里这一台（`key`）去要、车机答「网已经通了」，清单里认作它的是 `listed` 这一行：
+    /// 在上面开始的这一次是替它试的（`StandIn`）。表里没有它、它没对上过、那一行宣告的是别的编号为 nil。
+    private func standIn(
+        forTheCarNamed key: String, on listed: DiscoveredPeer, keepsWaiting: Bool
+    ) -> StandIn? {
+        guard let car = carsTable.first(where: { $0.key == key }) else { return nil }
+        let named = DiscoveredPeer(
+            id: car.endpoint ?? listed.id, name: car.name.isEmpty ? listed.name : car.name,
+            sinkID: SinkID(car.sinkID), identity: car.identity)
+        guard
+            var stand = standIn(
+                for: named, on: listed, since: environment.runtime.clock.now(), notAt: [])
+        else { return nil }
+        stand.keepsWaiting = keepsWaiting
+        return stand
+    }
+
+    /// 替一台对上过的车机在清单里认作它的那一行上试的那一次（`StandIn`：等着的那一台、用户点的那一行、蓝牙里
+    /// 点了名的那一台……），握上手报的编号不是它的（编排器当场拆了，`SessionCoordinator.AnotherReceiverAnswered`）：
+    /// 那是另一台。这不是一次投屏的失败——不出失败卡、不自动再试；接着等原来那一台，等的还是原来那一段（从
+    /// 起头的那一下算起 `receiverReappearLimit`），过了点的照「没等到」留着。这个地址记下，这一次等待里那一行
+    /// 不再去连。控制器自己起的那一次（`StandIn.keepsWaiting` 为假）不接着等，改成按着这一台不再自己去。
     ///
     /// 记录：`cast.end n= cause=withdrawn why=another_receiver`——这一次没有 `SessionEnding`，诊断记录里跟着快照
     /// 记的那一条也是「撤回」（`DiagnosticsRecorder`），「投屏记录」里是「开始前已取消」；`cast.await status=waiting
@@ -2240,6 +2277,16 @@ public actor CastController {
                 "frames": "\(session.probe.reading().totalFrames)",
                 "afterMs": "\((now.nanos - session.startedAt.nanos) / 1_000_000)",
             ])
+        guard stand.keepsWaiting else {
+            // 控制器自己起的那一次：没有人在等，不接着等。可那一行多半还在清单里、答话的还是别人：这一台从现在
+            // 起按着不自动连，蓝牙里听到它也先不自己去（都是十分钟，或者到用户动手）；自动再试的那一轮到此
+            // 为止。不这样的话它每在清单里闪一下就又连一次——每连一次就是邀请别人的车一次。
+            let key = ReceiverInterfaceSize.key(for: stand.awaited)
+            if retryRound != nil { endTheRetryRound(why: "another_receiver") }
+            holdOffAutoConnect(for: key, why: .carNotFound)
+            afterAnAttemptForACarCameToNothing(key)
+            return
+        }
         // 试的那一会儿里用户又去等别的一台了（给它存了热点、点了保存接着重试）：等的是他后点的那一台，不回头
         // 换成原来这一台。后点的后来又取消了也一样，所以还要核对等待轮次。
         guard awaiting == nil, state.awaitedReceiver == nil, stand.round == awaitRounds,
@@ -3225,6 +3272,9 @@ public actor CastController {
     /// 头一行可能是别人的车。
     /// - 它在清单里：投它那一行，不管排第几。
     /// - 它不在、清单里有一行没宣告编号的：可能就是它（握手里才知道），照旧投那一行。
+    /// - 上面两种，它握手里的编号对上过的：那一行上开始的这一次是替它试的（`StandIn`）——握上手报的是别的编号
+    ///   （没编号的那一行原来是另一台；宣告着它的那一行是它留下的旧宣告，地址上换了一台）就当场拆掉，那一台
+    ///   一帧画面都收不到。用户起头的那一回接着等它；控制器自己去要的那一回不等，这一台按着不再自己去。
     /// - 清单里只有宣告着别的编号的：不投（`reason=asked_car_not_listed`）。
     /// - 它正在删、蓝牙那一头正被叫停：不接（`reason=deleting`，同 `castToCarHeardOverBluetooth`）。
     /// - 那一回被用户接手了、蓝牙那一头还没停下（`bluetoothAskTakenOverFor`）：不接（`reason=taken_over`）。
@@ -3277,13 +3327,19 @@ public actor CastController {
         environment.runtime.note("ble.cast.stage", ["stage": "already_up"])
         // 蓝牙那一头是控制器自己去叫的、用户没动过手：这一次照自动的算（见 `castJoining`）。
         let automatic = automaticAsk != nil
+        // 点了名、那一台握手里的编号对上过：选中的这一行（没有编号的，或者宣告着它的编号——可能是它留下的旧
+        // 宣告）上开始的这一次是替它试的，握上手报的不是它的编号就当场拆掉（`StandIn`）。
+        var stand: StandIn?
+        if namesACar, let asked {
+            stand = standIn(forTheCarNamed: asked, on: peer, keepsWaiting: !automatic)
+        }
         // 试投不试投和别处一个口径（`hotspotPlan`）：没存着、而且手机的 Wi‑Fi 确实在它的网段上才试；别的照平常投
         // （试投那一组只许在手机已在车机网段上时发）。
         if case .probe = hotspotPlan(for: peer) {
-            start(peer, automatic: automatic, probing: true)
+            start(peer, automatic: automatic, probing: true, standingIn: stand)
             active?.asksCarWhenTheProbeTimesOut = false
         } else {
-            start(peer, automatic: automatic)
+            start(peer, automatic: automatic, standingIn: stand)
         }
         publish()
         return .taken
@@ -3960,16 +4016,19 @@ public actor CastController {
     /// - Parameter probing: 这一次是「不带凭据、只请手机来连」的试投（`hotspotPlan`）。
     /// - Parameter carKey: 带着热点去连的那一次（起头在暂定的那一台上，它没有身份）是替清单里哪一台用过的车机
     ///   起的（`RememberedCar.key`）；不知道、别的起法为 nil。内容源照那一台名下记着的起，见 `run` 的 `knownAs`。
-    /// - Parameter stand: 这一次是替等着的那一台在一行没有编号的上面试的（`StandIn`）：握上手报的编号不是它的
-    ///   就当场拆掉、接着等它。平常为 nil。
+    /// - Parameter given: 这一次是替等着的那一台、点了名的那一台在清单里认作它的那一行上试的（`StandIn`）：握上手
+    ///   报的编号不是它的就当场拆掉。没给的，这一行自己宣告着一台对上过的车机的编号时照它算（见下）。
     private func start(
         _ peer: DiscoveredPeer, automatic: Bool = false, joining: CarWiFiCredentials? = nil,
         probing: Bool = false, becauseHeard: Bool = false, standingFor carKey: String? = nil,
-        standingIn stand: StandIn? = nil
+        standingIn given: StandIn? = nil
     ) {
         guard !isDeleting(peer), !isBeingDeleted(carID: carKey),
-            stand.map({ $0.round == awaitRounds && !isDeleting($0.awaited) }) ?? true
+            given.map({ $0.round == awaitRounds && !isDeleting($0.awaited) }) ?? true
         else { return }
+        // 没说是替谁试的：这一行自己宣告着编号、那台车握手里的编号对上过，认的就是它（见 `StandIn`）。用户点的
+        // 握到别人之后接着等它；控制器自己起的不等。
+        let stand = given ?? standInOnItsOwnRow(peer, keepsWaiting: !automatic)
         guard let sink = environment.sinks.first(where: { $0.id == peer.sinkID }),
             let selected = state.selectedSource,
             let option = environment.sources.first(where: { $0.id == selected })

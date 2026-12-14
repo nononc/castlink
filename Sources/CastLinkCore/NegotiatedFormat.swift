@@ -30,9 +30,13 @@ public struct SourceCapabilities: Sendable, Equatable {
     /// 启动调用返回时画面还没有来：这个源先把自己准备好（开监听口、请对端来连），画面要等对端连上才有，
     /// 也可能等不来。上层据此在它交出第一帧之前不说「正在投屏」。
     public let firstPictureComesLater: Bool
+    /// 画面帧的时间戳（`VideoFrame.ptsNanos`）就是这一帧到内容源手里那一刻，读的是运行环境里的那只钟
+    /// （`RuntimeEnv.clock`）。转发现成码流的内容源是这样；自己出画面的内容源时间戳是它自己数的，不声明。
+    /// 编排器据此量一帧交给接收端之前等了多久（`VideoWaitWatch`）。
+    public let videoStampedOnArrival: Bool
     public init(
         codecs: [VideoCodec], maxWidth: Int, maxHeight: Int, maxFPS: Int, providesAudio: Bool,
-        firstPictureComesLater: Bool = false
+        firstPictureComesLater: Bool = false, videoStampedOnArrival: Bool = false
     ) {
         self.codecs = codecs
         self.maxWidth = maxWidth
@@ -40,13 +44,23 @@ public struct SourceCapabilities: Sendable, Equatable {
         self.maxFPS = maxFPS
         self.providesAudio = providesAudio
         self.firstPictureComesLater = firstPictureComesLater
+        self.videoStampedOnArrival = videoStampedOnArrival
     }
 
     /// 同一份能力，另外声明「启动之后画面才来」。这种内容源构造时包一下：调用方给的能力里写没写都算数。
     public func whoseFirstPictureComesLater() -> SourceCapabilities {
         SourceCapabilities(
             codecs: codecs, maxWidth: maxWidth, maxHeight: maxHeight, maxFPS: maxFPS,
-            providesAudio: providesAudio, firstPictureComesLater: true)
+            providesAudio: providesAudio, firstPictureComesLater: true,
+            videoStampedOnArrival: videoStampedOnArrival)
+    }
+
+    /// 同一份能力，另外声明「画面帧的时间戳就是到手那一刻」（`videoStampedOnArrival`）。
+    public func stampingVideoOnArrival() -> SourceCapabilities {
+        SourceCapabilities(
+            codecs: codecs, maxWidth: maxWidth, maxHeight: maxHeight, maxFPS: maxFPS,
+            providesAudio: providesAudio, firstPictureComesLater: firstPictureComesLater,
+            videoStampedOnArrival: true)
     }
 }
 

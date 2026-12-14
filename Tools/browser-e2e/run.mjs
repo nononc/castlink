@@ -1764,6 +1764,7 @@ async function backgroundResume({ bin, clip, chrome }, { name, query, expectDeco
     check(after - before >= FPS * 0.6, `回到前台后画面应持续前进：1 秒内换了 ${after - before} 帧`);
     check(s.errors.length === 0, `不应报错：${JSON.stringify(s.errors)}`);
     check(s.connects === 1, `切后台不该导致重连，实际连接 ${s.connects} 次`);
+    check(!s.catchUps, `切后台再回来不该触发「追到下一个关键帧」：追了 ${s.catchUps} 次`);
     return `${s.decoder}：后台 4.3s（期间照常收到 ${inBackground.framesIn} 帧），回到前台 ${caughtUpAfter}ms 即为最新画面，随后 1 秒上屏 ${after - before} 帧`;
   } finally {
     if (page) await page.close();
@@ -1828,6 +1829,7 @@ async function burst({ bin, clip60, chrome }, { name, query, expectDecoder }) {
     check(s.decoder === expectDecoder, `应走 ${expectDecoder}，实际 ${s.decoder}`);
     check(s.errors.length === 0, `不应报错：${JSON.stringify(s.errors)}`);
     check(s.connects === 1, `卡顿不该导致重连，实际连接 ${s.connects} 次`);
+    check(!s.catchUps, `一次性的突发不该触发「追到下一个关键帧」：追了 ${s.catchUps} 次`);
     check(before <= 4, `卡顿前屏幕内容应紧跟最新帧，落后 ${before} 帧`);
     check(after <= before + 2, `三次卡顿+突发之后延迟不应变大：卡顿前最多落后 ${before} 帧，之后最多落后 ${after} 帧（各次突发后 lag=${lags.map((v) => v.toFixed(2)).join('/')}s）`);
     // 页面自己数的「按帧到的间隔，屏上最多画得下几帧」（向手机自报里的 framesFit）：涌进来的那 24 帧挤在一起到，
@@ -1906,9 +1908,12 @@ async function refreshIdleWhenStreamStops({ bin, clip60, chrome }) {
 
 /**
  * 「画了几帧」和「上屏了几帧」页面分开数（WebCodecs）。画面每秒 60 帧来、隔一会儿停 400 毫秒再涌出一串：解码器
- * 一口气吐出来的几帧画在同一个刷新周期里，上屏的只有最后一帧——「画了的」比「上屏了的」多。「上屏了的」要和从
- * 外面一个刷新周期一个刷新周期看画面变没变数出来的对得上（探针也是每个刷新周期看一次）。原来页面只有一个数
- * （画一次加一），真 Chrome 里量到过 265 次绘制只落在 249 个有变化的刷新周期里，这个数就被当成了上屏的帧数。
+ * 一口气吐出来的几帧，页面只画每个刷新周期里最新的那一幅，别的放掉（另数 `framesSkipped`）——画了的和上屏了的
+ * 差不多，都比收到的少；收到的 = 画了的 + 放掉的（差几帧在途的）。「上屏了的」要和从外面一个刷新周期一个刷新
+ * 周期看画面变没变数出来的对得上（探针也是每个刷新周期看一次）。
+ *
+ * 原来页面每出一帧画一次、只有一个数（画一次加一），真 Chrome 里量到过 265 次绘制只落在 249 个有变化的刷新周期
+ * 里，这个数就被当成了上屏的帧数；页面慢的时候画不过来还会让解码器积压（见 `slowMainThread`）。
  * 向手机自报的那一份里两个数都有，而且都不比这条连接上收到的多。
  */
 async function drawnAndPresented({ bin, clip60, chrome }) {
@@ -1939,8 +1944,11 @@ async function drawnAndPresented({ bin, clip60, chrome }) {
     check(after.s.connects === 1, `不该重连，实际连接 ${after.s.connects} 次`);
     check(drawn <= got + 2 && presented <= drawn, `上屏的不比画了的多，画了的不比收到的多：收到 ${got}，画了 ${drawn}，上屏 ${presented}`);
     check(legacy === drawn, `原来那个数（framesShown）在这条路上数的是画了的：${legacy} 对 ${drawn}`);
-    // 三次各涌出二十几帧，一个刷新周期里画了好几帧的时候少不了：画了的至少比上屏的多出十来帧。
-    check(drawn - presented >= 10, `涌出来的那几串里画了的应比上屏了的多：画了 ${drawn}，上屏 ${presented}`);
+    // 三次各涌出二十几帧：一个刷新周期里解出来好几幅的时候只画最新的，放掉的少不了十来幅；画了的和上屏了的差不了几幅。
+    const skipped = after.s.framesSkipped - before.s.framesSkipped;
+    check(skipped >= 10, `涌出来的那几串里应有没画就被更新的一幅顶掉的：收到 ${got}，画了 ${drawn}，放掉 ${skipped}`);
+    check(drawn - presented <= 6, `一个刷新周期只画一幅：画了的和上屏了的应差不多：画了 ${drawn}，上屏 ${presented}`);
+    check(Math.abs(got - drawn - skipped) <= 6, `收到的 = 画了的 + 放掉的：收到 ${got}，画了 ${drawn}，放掉 ${skipped}`);
     // 探针和页面各自每个刷新周期看一次，先后差着一步；循环的码流里相邻两圈的同一帧在探针眼里是一个样（少数一次）。
     check(Math.abs(presented - seen) <= Math.max(6, seen * 0.05),
       `页面数的上屏帧数应和从外面看到的换帧次数对得上：页面 ${presented}，外面看到 ${seen}`);
@@ -1949,11 +1957,105 @@ async function drawnAndPresented({ bin, clip60, chrome }) {
     const report = server.reports[server.reports.length - 1];
     check(report.framesPresented <= report.framesDrawn && report.framesDrawn <= report.framesIn,
       `自报里：上屏的不比画了的多，画了的不比收到的多：${JSON.stringify({ in: report.framesIn, drawn: report.framesDrawn, presented: report.framesPresented })}`);
-    return `webcodecs @60fps、三次「停 400ms 再涌出一串」：收到 ${got} 帧，画了 ${drawn}，上屏 ${presented}（从外面看到换帧 ${seen} 次）；` +
+    return `webcodecs @60fps、三次「停 400ms 再涌出一串」：收到 ${got} 帧，画了 ${drawn}、放掉 ${skipped}，上屏 ${presented}（从外面看到换帧 ${seen} 次）；` +
       `自报：收到 ${report.framesIn}、画了 ${report.framesDrawn}、上屏 ${report.framesPresented}`;
   } finally {
     if (page) await page.close();
     try { server.child.kill('SIGCONT'); } catch {}
+    await server.stop();
+  }
+}
+
+/**
+ * 浏览器有 requestAnimationFrame、可就是不回叫（嵌在别的界面里的网页视图、被系统当成看不见的窗口）：解出来的帧
+ * 是约了下一次刷新才画的，不能一直放着等它——四分之一秒还没轮到，页面自己画上去。这里在页面自己的脚本跑起来
+ * 之前把这个函数换成「收下回调、永远不叫」的：码流放完之后屏上是最后一帧，一路上也换过几幅，画上去了才许操作。
+ */
+async function drawsWhenRefreshNeverComes({ bin, clip, chrome }) {
+  const server = await startServer(bin, ['--h264', clip, '--start-on-viewer', '--port', '0', '--bind', '127.0.0.1']);
+  let page;
+  try {
+    page = await openPage(chrome, `http://127.0.0.1:${server.port}/`, ';window.requestAnimationFrame = function () { return 0; };');
+    await page.waitFor(`window.__castlink && window.__castlink.stats().framesIn >= ${FRAMES}`, { timeout: 20000, what: `收齐 ${FRAMES} 帧` });
+    await sleep(800);  // 码流已停：留出最后一帧上屏的时间
+    const s = await stats(page);
+    const shown = await page.eval('window.__probe.read()');
+    check(s.decoder === 'webcodecs', `应走 webcodecs，实际 ${s.decoder}`);
+    check(s.errors.length === 0, `页面不应报错：${JSON.stringify(s.errors)}`);
+    check(page.exceptions.length === 0, `页面不应抛异常：${JSON.stringify(page.exceptions)}`);
+    check(s.connects === 1, `应只连接一次，实际 ${s.connects}`);
+    check(shown === FRAMES - 1, `刷新一直不来，码流静止后屏幕上也应是最后一帧 #${FRAMES - 1}，实际是 #${shown}`);
+    check(s.framesDrawn >= 3, `一路上应画过几幅（四分之一秒一幅）：画了 ${s.framesDrawn}`);
+    check(s.pictureHere === true, `画上去了才许操作：pictureHere 应为真，实际 ${s.pictureHere}`);
+    return `webcodecs、刷新一直不来：收到 ${s.framesIn} 帧，自己画了 ${s.framesDrawn} 幅、放掉 ${s.framesSkipped}，码流静止后屏上是最后一帧 #${shown}`;
+  } finally {
+    if (page) await page.close();
+    await server.stop();
+  }
+}
+
+/**
+ * 页面比码流慢（性能差的车机浏览器）：不让落后一路涨到几秒（WebCodecs）。这里用 CDP 把页面放慢四倍，1080p60 走
+ * 12 秒——这一档每秒少解十几帧，是结构上跟不上的。
+ *
+ * 原来排着等解的每秒多十几帧，十秒一百五十帧（落后两三秒），一路涨到 300 帧（五秒）整条连接重来、接着再涨；
+ * 这当中观众看着的是几秒前的画面，触摸照转。现在两样：
+ * - 解出来的帧每个刷新周期只画最新的那一幅（画不过来的放掉，不排着）；
+ * - 排着等解的过了半秒的量、一秒还没缓过来，页面自己追一次：排着的不解了，从下一个关键帧接上，不重连；最快
+ *   十秒一次。
+ * 这里看机制：攒到那个量之后追了、排着的清掉了、没有重连。慢得这么多的浏览器十秒里还是会再落后（下一次追赶
+ * 之前），那要把码流的帧率、尺寸降下来；只是慢一点的从此落后不过半秒上下。
+ */
+async function slowMainThread({ bin, chrome }) {
+  const fps = 60, rate = 4, seconds = 12, half = fps / 2;
+  const server = await startServer(bin, ['--demo', '--size', '1920x1080', '--port', '0', '--bind', '127.0.0.1'], fps);
+  let page;
+  try {
+    page = await openPage(chrome, `http://127.0.0.1:${server.port}/`);
+    await page.waitFor('window.__castlink && window.__castlink.stats().haveVideo && window.__castlink.stats().framesShown > 5', { timeout: 15000, what: '出画面' });
+    const crowdWatch = watchCrowding();
+    await page.send('Emulation.setCPUThrottlingRate', { rate });
+    const first = await stats(page);
+    check(first.decoder === 'webcodecs', `应走 webcodecs，实际 ${first.decoder}`);
+    check(first.catchUps === 0, `前提：放慢之前没追过：${first.catchUps}`);
+    let last = first;
+    const samples = [];
+    for (let second = 0; second < seconds; second++) {
+      await sleep(1000);
+      last = await stats(page);
+      samples.push({ queue: last.decodeQueue, caught: last.catchUps });
+    }
+    await page.send('Emulation.setCPUThrottlingRate', { rate: 1 });
+    const crowd = crowdWatch.finish();
+    const timed = (condition, message) => {
+      if (condition) return;
+      if (crowd && crowd.crowded) throw new TooCrowded(`${message}——这几秒机器太挤，没法判：${crowd.text}`);
+      throw new CheckFailed(crowd ? `${message}（这几秒机器上${crowd.text}，不算挤）` : message);
+    };
+    const text = samples.map((x) => `${x.queue}${x.caught ? `(追${x.caught})` : ''}`).join(' ');
+    const got = last.framesIn - first.framesIn, drawn = last.framesDrawn - first.framesDrawn;
+    check(last.errors.length === 0, `不应报错：${JSON.stringify(last.errors)}`);
+    check(last.connects === 1, `不该重连，实际连接 ${last.connects} 次；每秒排着的：${text}`);
+    // 下面五条看的都是「这十几秒里排了多少、什么时候追的」：机器挤的时候帧到得慢、每秒一次的读数对不上，
+    // 没法判（和别的看快慢的检查一样，见 crowding.mjs）。
+    const inRate = got / seconds;
+    timed(inRate > fps * 0.3, `前提：这十几秒里帧照常在收：收到 ${got}`);
+    const maxQueue = Math.max(...samples.map((x) => x.queue), 0);
+    timed(maxQueue > half, `前提：放慢四倍这一档确实跟不上（排着的过了半秒的量）：${text}`);
+    const caughtAt = samples.findIndex((x) => x.caught > 0);
+    timed(caughtAt >= 0, `排着的过了半秒的量、一秒还没缓过来，页面该自己追一次：${text}`);
+    // 追之前最多攒到多少：过线之后一秒就追，每秒涨十几帧——两秒的量（120 帧）以内。原来这时候已经一百多、还在涨。
+    const maxQueueBefore = Math.max(...samples.slice(0, caughtAt + 1).map((x) => x.queue), 0);
+    timed(maxQueueBefore <= fps * 2, `追之前不该攒到两秒的量：${text}`);
+    // 追了之后排着的清掉了（在等关键帧、或者刚接上）。
+    const minQueueAfter = Math.min(...samples.slice(caughtAt).map((x) => x.queue));
+    timed(minQueueAfter <= half / 2, `追了之后排着的该清掉：${text}`);
+    check(last.catchUps <= 2, `最快十秒追一次：12 秒里追了 ${last.catchUps} 次`);
+    check(drawn > 0 && drawn <= got, `画了的不比收到的多：收到 ${got}，画了 ${drawn}`);
+    return `webcodecs 1080p60、页面放慢 ${rate} 倍 ${seconds} 秒：收到 ${got} 帧，画了 ${drawn}，追了 ${last.catchUps} 次，没有重连；` +
+      `每秒排着等解的：${text}` + (crowd ? `；这几秒机器上${crowd.text}` : '');
+  } finally {
+    if (page) await page.close();
     await server.stop();
   }
 }
@@ -2020,6 +2122,7 @@ async function demoStream({ bin, chrome }, { name, query, expectDecoder, size, f
     timed(slowSeconds <= slowAllowed, `不应卡顿：有 ${slowSeconds} 秒上屏不足 ${fps * slowShare} 帧（容许 ${slowAllowed} 秒）`);
     timed(maxLag < 0.5 && minLag > -0.1, `播放头应贴住最新画面：落后最多 ${maxLag.toFixed(3)}s，超前最多 ${(-minLag).toFixed(3)}s`);
     timed(maxQueue < 30, `不应积压：队列最多 ${maxQueue}`);
+    check(!s.catchUps, `跟得上的画面不该触发「追到下一个关键帧」：追了 ${s.catchUps} 次`);
     // 帧是匀着来的（每秒不到 60 帧）：页面自己数的「画得下的」应当差不多就是收到的。
     const got = s.framesIn - first.framesIn, fit = s.fit - first.fit;
     check(fit <= got + 1, `「画得下的」不会比收到的多：收到 ${got}，画得下 ${fit}`);
@@ -3224,6 +3327,8 @@ const cases = [
   ['webcodecs-60fps-burst', (ctx) => burst(ctx, { name: 'webcodecs-60fps-burst', query: '', expectDecoder: 'webcodecs' })],
   ['webcodecs-drawn-and-presented', (ctx) => drawnAndPresented(ctx)],
   ['webcodecs-refresh-idle-when-stream-stops', (ctx) => refreshIdleWhenStreamStops(ctx)],
+  ['webcodecs-slow-main-thread', (ctx) => slowMainThread(ctx)],
+  ['webcodecs-draws-when-refresh-never-comes', (ctx) => drawsWhenRefreshNeverComes(ctx)],
   ['demo-1080p60-webcodecs', (ctx) => demoStream(ctx, { name: 'demo-1080p60-webcodecs', query: '', expectDecoder: 'webcodecs', size: '1920x1080', fps: 60, seconds: demoSeconds ?? 10 })],
   ['demo-1080p60-mse', (ctx) => demoStream(ctx, { name: 'demo-1080p60-mse', query: '?decoder=mse', expectDecoder: 'mse', size: '1920x1080', fps: 60, seconds: demoSeconds ?? 10 })],
   ['demo-720p30-mse', (ctx) => demoStream(ctx, { name: 'demo-720p30-mse', query: '?decoder=mse', expectDecoder: 'mse', size: '1280x720', fps: 30, seconds: demoSeconds ?? 8, steadyLossKnown: true })],
