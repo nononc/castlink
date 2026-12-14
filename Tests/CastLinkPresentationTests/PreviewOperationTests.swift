@@ -629,4 +629,39 @@ final class PreviewOperationTests: XCTestCase {
             viewModel.contains("!cardPreviewPlaying || cardPreview?.hasSameSurface(as: preview) != true"),
             "暂停后或切换目标后打开全屏须等新画面")
     }
+
+    /// 屏上的那一幅不新鲜了，「实时画面」当场撤掉（视图只在 Mac 上编，这里按接线钉住）：
+    /// - 取帧口说「不新鲜」（`PreviewEvent.stale`：被丢过帧之前排着的、上一条码流的）：撤掉；带着的那一帧照常
+    ///   送去显示，可不许它把「实时画面」立回来。
+    /// - 显示那一头说「接不上了」（`.lostReference`：这一帧建不出格式 / 样本）：撤掉，照「跟不上」去要一次
+    ///   关键帧；连着几回都这样就退回暂停，不没完没了地要。
+    func testThePreviewStopsBeingLiveWhenItsPictureIsStaleOrItsReferenceIsLost() throws {
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let live = try String(
+            contentsOf: root.appendingPathComponent("Sources/AppUI/Views/LivePreviewView.swift"),
+            encoding: .utf8)
+        let stale = try XCTUnwrap(live.range(of: "case .stale(let old):"), "不新鲜的那一种要有它自己的一支")
+        let cleared = try XCTUnwrap(live.range(of: "case .cleared:"))
+        XCTAssertTrue(
+            live[stale.upperBound..<cleared.lowerBound].contains(
+                "if hasLivePicture { hasLivePicture = false }"),
+            "收到「不新鲜」当场撤掉")
+        XCTAssertTrue(
+            live.contains("if live && !hasLivePicture && model.canOperatePreview { hasLivePicture = true }"),
+            "不新鲜的那一帧画上去不算有了实时画面")
+
+        let lost = try XCTUnwrap(
+            live.range(of: "else if outcome == .lostReference {"), "「接不上了」不能照静默跳过办")
+        let recovering = try XCTUnwrap(live.range(of: "else if outcome == .recoveredFromFailure {"))
+        XCTAssertLessThan(lost.lowerBound, recovering.lowerBound)
+        let branch = live[lost.upperBound..<recovering.lowerBound]
+        XCTAssertTrue(branch.contains("if hasLivePicture { hasLivePicture = false }"), "当场撤下操作")
+        XCTAssertTrue(branch.contains("model.previewFellBehind()"), "去要一次关键帧")
+        XCTAssertTrue(
+            branch.contains("consecutiveRecoveries >= Self.maxConsecutiveRecoveries"),
+            "连着几回都接不上：退回暂停，不没完没了地要")
+    }
 }

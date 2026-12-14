@@ -30,6 +30,24 @@ final class EventBoxHandoverTests: XCTestCase {
         }
     }
 
+    /// 等到排着的都写完、手机最后看到的那一份记好了（`EventBox.touchWritesAreSettled`）。
+    private func settled(_ box: EventBox, _ what: String) async throws {
+        let deadline = Date().addingTimeInterval(10)
+        while !(await box.touchWritesAreSettled) {
+            if Date() >= deadline { return XCTFail("等待超时：\(what)") }
+            try await Task.sleep(nanoseconds: 1_000_000)
+        }
+    }
+
+    /// 等到排着的只剩这么多条（前面的被写任务取走了，可能正卡在发送里）。
+    private func queued(_ count: Int, in box: EventBox, _ what: String) async throws {
+        let deadline = Date().addingTimeInterval(10)
+        while await box.pendingCount != count {
+            if Date() >= deadline { return XCTFail("等待超时：\(what)") }
+            try await Task.sleep(nanoseconds: 1_000_000)
+        }
+    }
+
     private func touch(_ phase: TouchEvent.Phase, _ finger: Int, x: Double, via box: EventBox) async {
         await EventBoxWire.touch(phase, finger, x: x, via: box)
     }
@@ -86,7 +104,138 @@ final class EventBoxHandoverTests: XCTestCase {
         await box.close()
     }
 
+    /// 按下已经发到手机了，抬手还排着没写出去（旧连接写不动）的当口换通道：手指的账上它已经抬起了，可手机
+    /// 最后看到的是它按着——新连接上要明说一声「都抬起了」。出过：排着的抬手跟着旧连接作废，账上又没有
+    /// 按着的手指，新连接上什么都不说，手机那头一直当它按着（长按），直到下一次触摸。
+    func testASwapWhileTheLiftIsStillQueuedTellsThePhoneTheFingersAreUp() async throws {
+        let box = EventBox()
+        let old = EventLink()
+        await box.attach(transport: old, cipher: cipher)
+        await touch(.began, 0, x: 0.25, via: box)
+        try await eventually("按下发到了手机") { old.sent.count == 2 }
+        old.stall()
+        // 旧连接从这里起写不动：拖动的那一份卡在发送里，抬手排在它后面。
+        await touch(.moved, 0, x: 0.5, via: box)
+        await touch(.ended, 0, x: 0.5, via: box)
+
+        let new = EventLink()
+        await box.attach(transport: new, cipher: cipher)
+        try await eventually("新连接上说了一声") { new.sent.count == 2 }
+        XCTAssertEqual(try words(on: new), ["0↑ 1↑"], "手机最后看到的是按着：明说都抬起了；旧的拖动、抬手不带过来")
+        XCTAssertFalse(try words(on: old).contains("0↑ 1↑"), "前提：抬手没在旧连接上发出去")
+
+        // 那根手指是真的抬起了（不是换通道时还按着的）：再按下照常算。
+        await touch(.began, 0, x: 0.1, via: box)
+        try await eventually("重新按下的照常发") { new.sent.count == 3 }
+        XCTAssertEqual(try words(on: new).last, "0↓20 1↑")
+        await box.close()
+    }
+
+    /// 同上，卡在发送里的就是抬手那一份：它写没写到手机说不准，照没写到办——新连接上说一声都抬起了。
+    func testASwapWhileTheLiftIsStuckInTheWriteTellsThePhoneTheFingersAreUp() async throws {
+        let box = EventBox()
+        let old = EventLink()
+        await box.attach(transport: old, cipher: cipher)
+        await touch(.began, 0, x: 0.25, via: box)
+        try await eventually("按下发到了手机") { old.sent.count == 2 }
+        old.stall()
+        await touch(.ended, 0, x: 0.25, via: box)
+
+        let new = EventLink()
+        await box.attach(transport: new, cipher: cipher)
+        try await eventually("新连接上说了一声") { new.sent.count == 2 }
+        XCTAssertEqual(try words(on: new), ["0↑ 1↑"])
+        await box.close()
+    }
+
+    /// 两根手指都按下发到了手机，两份抬手都排着没写出去：新连接上说一声（一份）都抬起了。
+    func testASwapWhileBothLiftsAreQueuedSaysOnceThatBothFingersAreUp() async throws {
+        let box = EventBox()
+        let old = EventLink()
+        await box.attach(transport: old, cipher: cipher)
+        await touch(.began, 0, x: 0.25, via: box)
+        await touch(.began, 1, x: 0.75, via: box)
+        try await eventually("两根都按下发到了手机") { old.sent.count == 3 }
+        old.stall()
+        await touch(.moved, 0, x: 0.5, via: box)
+        await touch(.ended, 0, x: 0.5, via: box)
+        await touch(.ended, 1, x: 0.75, via: box)
+
+        let new = EventLink()
+        await box.attach(transport: new, cipher: cipher)
+        try await eventually("新连接上说了一声") { new.sent.count == 2 }
+        try await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertEqual(try words(on: new), ["0↑ 1↑"], "只说一次")
+        await box.close()
+    }
+
+    /// 按下那一份自己卡在发送里（到没到手机说不准），抬手排在后面：照到了办，新连接上说一声都抬起了。
+    func testASwapWhileThePressIsStuckInTheWriteAndTheLiftIsQueuedTellsThePhoneTheFingersAreUp() async throws
+    {
+        let box = EventBox()
+        let old = EventLink(stallsAfterOpening: true)
+        await box.attach(transport: old, cipher: cipher)
+        try await eventually("旧连接的开场发出去了") { old.sent.count == 1 }
+        await touch(.began, 0, x: 0.25, via: box)
+        try await queued(0, in: box, "按下那一份被写任务取走了（卡在发送里）")
+        await touch(.ended, 0, x: 0.25, via: box)
+
+        let new = EventLink()
+        await box.attach(transport: new, cipher: cipher)
+        try await eventually("新连接上说了一声") { new.sent.count == 2 }
+        XCTAssertEqual(try words(on: new), ["0↑ 1↑"])
+        await box.close()
+    }
+
     /// 换通道时没有手指按着：新连接上不多说那一句「都抬起了」。
+    /// 按下发到了手机，换了通道：新通道上该说的那一声「都抬起了」还卡在发送里（没写成），通道又换了一条——
+    /// 第三条上还得说。手机看到的多半还是按着；第二条上的那一声跟着那条连接没了。
+    func testASecondSwapBeforeTheAllUpOfTheFirstWasWrittenSaysItAgain() async throws {
+        let box = EventBox()
+        let first = EventLink()
+        await box.attach(transport: first, cipher: cipher)
+        await touch(.began, 0, x: 0.25, via: box)
+        try await eventually("按下发到了手机") { first.sent.count == 2 }
+        try await settled(box, "按下那一份记成写成了")
+
+        let second = EventLink(stallsAfterOpening: true)
+        await box.attach(transport: second, cipher: cipher)
+        try await eventually("第二条上开场发了") { second.sent.count == 1 }
+        try await queued(0, in: box, "那一声「都抬起了」卡在发送里")
+
+        let third = EventLink()
+        await box.attach(transport: third, cipher: cipher)
+        try await eventually("第三条上说了一声") { third.sent.count == 2 }
+        // 第二条上卡着的那一下到没到手机说不准（连接被顶掉时它正在途中）：照没到办，再说一遍不碍事。
+        XCTAssertEqual(try words(on: third), ["0↑ 1↑"], "上一条上的那一声可能没到手机：这一条上再说")
+        try await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertEqual(try words(on: third), ["0↑ 1↑"], "只说一次")
+        await box.close()
+    }
+
+    /// 同上，第二条上的那一声写成了（到了手机）：第三条上不用再说。
+    func testASecondSwapAfterTheAllUpWasWrittenSaysNothingMore() async throws {
+        let box = EventBox()
+        let first = EventLink()
+        await box.attach(transport: first, cipher: cipher)
+        await touch(.began, 0, x: 0.25, via: box)
+        try await eventually("按下发到了手机") { first.sent.count == 2 }
+        try await settled(box, "按下那一份记成写成了")
+
+        let second = EventLink()
+        await box.attach(transport: second, cipher: cipher)
+        try await eventually("第二条上说了一声") { second.sent.count == 2 }
+        try await settled(box, "那一声记成写成了")
+        XCTAssertEqual(try words(on: second), ["0↑ 1↑"])
+
+        let third = EventLink()
+        await box.attach(transport: third, cipher: cipher)
+        try await eventually("第三条上开场发了") { third.sent.count == 1 }
+        try await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertEqual(try words(on: third), [], "手机已经听到过那一声")
+        await box.close()
+    }
+
     func testASwapWithNoFingerDownSaysNothingAboutTouches() async throws {
         let box = EventBox()
         let old = EventLink()
@@ -94,6 +243,7 @@ final class EventBoxHandoverTests: XCTestCase {
         await touch(.began, 0, x: 0.25, via: box)
         await touch(.ended, 0, x: 0.25, via: box)
         try await eventually("旧连接上一按一抬都发了") { old.sent.count == 3 }
+        try await settled(box, "抬手那一份写完了")
 
         let new = EventLink()
         await box.attach(transport: new, cipher: cipher)

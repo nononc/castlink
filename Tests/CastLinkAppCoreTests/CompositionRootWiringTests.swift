@@ -120,6 +120,9 @@ final class CompositionRootWiringTests: XCTestCase {
             "certificateImporter: certificateImporter,",
             // 设备状况、进程被冻过：造了还要开。
             "let watcher = DeviceConditionWatcher(notes: notes)\n            watcher.start()",
+            // 设备状况在记录清空之后、每一遍开投时再说一遍：现读（转回主线），两处都挂上。
+            "Task { @MainActor in watcher?.restate() }",
+            "notes.restateAtCastStart(restate)\n            diagnostics?.setup.recorder.afterCleared = restate",
             "let frozen = FreezeWatch(clock: SystemClock(), wallClock: { Date() }, notes: notes)\n            frozen.start()",
             // 没接住的异常、系统说要结束进程：各记一笔并写到盘上。
             "ExperimentalCarPlayRegistration.installExceptionRecorder(notes: notes, flush: { app.flush() })",

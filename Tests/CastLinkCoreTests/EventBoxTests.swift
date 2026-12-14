@@ -781,7 +781,7 @@ final class EventBoxTests: XCTestCase {
             "晾过一回只算一回")
     }
 
-    /// 通道换了（`reset`）：手指都当没按着，派过的槽、晾着的名单都清掉；账留着，取走才清。
+    /// 喊停了（`reset`）：手指都当没按着，派过的槽、晾着的名单都清掉；账留着，取走才清。
     func testResetForgetsSeatsButNotTheTally() {
         var table = TouchContactTable()
         _ = table.apply(finger: 4, x: 10, y: 10, phase: .began)
@@ -792,7 +792,7 @@ final class EventBoxTests: XCTestCase {
         XCTAssertEqual(
             table.takeTally(),
             .init(fingers: 3, reseated: 3, turnedAway: 1, together: 1, lastSpan: .init(from: 14, to: 14)),
-            "两指正同时按着时换了通道：那一回到此为止，照样记进账里")
+            "两指正同时按着时喊停了：那一回到此为止，照样记进账里")
         XCTAssertEqual(table.tally, .init(), "取走之后从头再记")
     }
 
@@ -831,13 +831,13 @@ final class EventBoxTests: XCTestCase {
                 lastSpan: .init(from: 79, to: 73)),
             "头一根抬起之后第二根再动的不数；两指从相距 79 个像素到 73 个，差得太少不算远近变了")
 
-        // 再捏一回是第 2 回；中途换了通道（手指都当没按着），接着动的那一根被当成重新按下，另一根再按下才又算一回。
+        // 再捏一回是第 2 回；中途喊停再开（手指都当没按着），接着动的那一根被当成重新按下，另一根再按下才又算一回。
         _ = table.apply(finger: 0, x: 10, y: 10, phase: .began)
         _ = table.apply(finger: 1, x: 90, y: 10, phase: .began)
         XCTAssertEqual(table.tally.together, 2)
         table.reset()
         _ = table.apply(finger: 0, x: 12, y: 10, phase: .moved)
-        XCTAssertEqual(table.tally.together, 2, "换了通道之后只接上一根")
+        XCTAssertEqual(table.tally.together, 2, "再开之后只接上一根")
         XCTAssertEqual(table.tally.togetherMoves, 6)
         _ = table.apply(finger: 1, x: 88, y: 10, phase: .moved)
         XCTAssertEqual(table.tally.together, 3, "另一根也接上了：又是两根同时按着")

@@ -2469,7 +2469,7 @@ const COPY_V2 = {
         get: 'Get hotspot', join: 'Join hotspot', find: 'Find car', connect: 'Connect', wait: 'Wait for video',
         trouble: 'Can’t find a car', status: 'Connection Status', sourceRate: 'Source', sendRate: 'Sending', rateUnit: 'fps',
         sent: 'Sent', dropped: 'Dropped', frameUnit: 'frames', queued: 'Queued', timeUnit: 'ms',
-        audio: 'Car Audio', playing: 'Playing', connected: 'Casting', viaWiFi: 'Wi-Fi direct', viaBLE: 'Via Bluetooth',
+        audio: 'Car Audio', playing: 'Playing', connected: 'Casting', viaWiFi: 'Wi‑Fi direct', viaBLE: 'Via Bluetooth',
         duringJoin: 'Settings for other cars are available while connecting.', reconnecting: 'Connection lost. Reconnecting.', waiting: 'Waiting to resume',
         elapsed: (n) => `Waiting ${n} s`, limit: (n) => `Up to ${n} s`,
       },
@@ -3811,9 +3811,11 @@ class Proto {
     if (wasLast) { this.store.lastReceiver = null; this.snap.lastReceiver = null; }
     // 车机表：从记着的那几台里拿掉，它那一行当场没了
     if (this.store.cars) this.store.cars = this.store.cars.filter((c) => `${c.sinkID}|${c.identity}` !== key);
-    // 控制器正替它接着办的——自己再试的那一轮、等它重新出现——到此为止（= theUserTookOver(why: "deleted")）
+    // 控制器正替它接着办的——自己再试的那一轮、等它重新出现——到此为止。只收替删掉的这一台办的（= CastController.deleteCar：
+    // 那一轮照它是替哪一台起的认，等着的照等的是哪一台认）；删的是上次用的那一台、而那一轮和等着的是替另一台的，不动
     const awaited = this.snap.awaitedReceiver?.peer;
-    if (wasLast || (awaited && sizeKeyB(awaited) === key)) { this.endRetryRound(); this.cancelOwner('await'); this.snap.awaitedReceiver = null; }
+    if (awaited && sizeKeyB(awaited) === key) { this.cancelOwner('await'); this.snap.awaitedReceiver = null; }
+    if (this.retryRound && sizeKeyB(this.retryRound.peer) === key) this.endRetryRound();
     if (wasLast) this.forgetTheManualDisconnect();
     // 上一次没成说的是它：那一句和「重试」一起没了
     if (this.snap.failedPeer && sizeKeyB(this.snap.failedPeer) === key) { this.snap.lastFailure = null; this.snap.failedPeer = null; this.snap.lastEnding = null; }

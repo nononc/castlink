@@ -81,16 +81,50 @@ public struct LivePreviewView: View {
             subscribed = true
             for await event in model.previewEvents() {
                 if Task.isCancelled { break }
+                // 不新鲜的画面（这一位被丢过帧之前排着的、上一条码流的，`PreviewEvent.stale`）：从这一下起不算
+                // 实时画面——带着的那一帧照常画、留作封面，可不许照着它操作，到下一个平常的一帧为止。
+                var live = true
+                let frame: VideoFrame
                 switch event {
-                case .frame(let frame):
+                case .frame(let fresh):
+                    frame = fresh
+                case .stale(let old):
+                    if hasLivePicture { hasLivePicture = false }
+                    guard let old else { continue }
+                    frame = old
+                    live = false
+                case .cleared:
+                    consecutiveRecoveries = 0
+                    bridge.clear()
+                    if hasPicture { hasPicture = false }
+                    if hasLivePicture { hasLivePicture = false }
+                    continue
+                }
+                do {
                     let outcome = bridge.enqueue(frame)
                     if outcome == .enqueued {
                         consecutiveRecoveries = 0
                         if !hasPicture { hasPicture = true }
-                        if !hasLivePicture && model.canOperatePreview { hasLivePicture = true }
+                        if live && !hasLivePicture && model.canOperatePreview { hasLivePicture = true }
                     } else if outcome == .droppedBackpressure {
                         // 解码器已经丢了参考帧，后续增量帧不能更新屏幕。不要等下一帧或重订时才撤下触控。
                         if hasLivePicture { hasLivePicture = false }
+                        model.previewFellBehind()
+                    } else if outcome == .lostReference {
+                        // 这一帧建不出格式 / 样本：之后的接不上了，屏上停着旧的一幅。当场撤下操作，照「跟不上」
+                        // 去要一次关键帧。连着几回都这样（这种码流这台手机解不了）就退回暂停，不没完没了地要。
+                        consecutiveRecoveries += 1
+                        if hasLivePicture { hasLivePicture = false }
+                        if consecutiveRecoveries >= Self.maxConsecutiveRecoveries {
+                            consecutiveRecoveries = 0
+                            bridge.pause()
+                            if subscribed {
+                                subscribed = false
+                                model.previewWillHide(.paused)
+                            }
+                            if isPlaying { isPlaying = false }
+                            return
+                        }
                         model.previewFellBehind()
                     } else if outcome == .recoveredFromFailure {
                         consecutiveRecoveries += 1
@@ -109,11 +143,6 @@ public struct LivePreviewView: View {
                         recoveryEpoch &+= 1
                         return
                     }
-                case .cleared:
-                    consecutiveRecoveries = 0
-                    bridge.clear()
-                    if hasPicture { hasPicture = false }
-                    if hasLivePicture { hasLivePicture = false }
                 }
             }
         }

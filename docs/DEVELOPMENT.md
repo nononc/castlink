@@ -187,7 +187,7 @@ ffmpeg -f x11grab -framerate 30 -i :0 -c:v libx264 -preset ultrafast -tune zerol
 ### 浏览器端到端测试
 
 ```sh
-node Tools/browser-e2e/run.mjs                # 全部用例，约 3 分钟
+node Tools/browser-e2e/run.mjs                # 全部用例，约 12 分钟
 node Tools/browser-e2e/run.mjs --only mse     # 仅运行名称包含 mse 的用例
 node Tools/browser-e2e/run.mjs --only demo-1080p60 --demo-seconds 300
 ```

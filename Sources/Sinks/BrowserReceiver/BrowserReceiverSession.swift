@@ -370,6 +370,11 @@ public actor BrowserReceiverSession {
             if picture { outbox.notePictureHeldBack() }
             outbox.dropPendingMedia()
             outbox.noteCleared()
+            // 排着的画面清掉了、之后的也不给它：从这一刻起它屏上停在旧图上，要等缓过来再从关键帧接上。等关键帧
+            // 这件事从这里就算（不等到 `.resume`）——还堵着的那几秒里它的触摸也不转（`viewerHasAFreshPicture`），
+            // 按着的手指当场取消。为它去要关键帧的那一下照旧在缓过来之后。
+            awaitingKeyframe = true
+            releaseTheGestureInFlight()
             return false
         case .drop:
             mediaHeldBack += 1
@@ -458,12 +463,16 @@ public actor BrowserReceiverSession {
     /// WebCodecs 路径：`ready` 时告诉页面的编码是**协商值**，而实际码流由内容源决定（CarPlay 由手机定）。
     /// 关键帧的实际编码与已告知的不一致时，先补发一条 format 纠正，页面据此重建解码器。
     /// 只在 Annex-B 透传时做：带 `description` 的 avcC 模式下，配置记录本身就绑定了编码。
+    ///
+    /// 页面重建解码器的那一会儿屏上是旧解码器的最后一幅：这位观众正按着的手指当场取消（见
+    /// `releaseTheGestureInFlight`）。
     private func announceCodecIfNeeded(_ video: VideoFrame) {
         guard video.keyframe, videoBytes == .annexB else { return }
         let actual = video.codec == .h265 ? "hvc1" : "h264"
         guard actual != announcedCodec else { return }
         announcedCodec = actual
         unsupportedNoticeSent = false
+        releaseTheGestureInFlight()
         enqueue(
             .text(
                 BrowserWire.encodeFormat(
@@ -573,6 +582,10 @@ public actor BrowserReceiverSession {
             case .initSegment(let data, let codec, let width, let height):
                 // format 与 init 段不可丢：没有它们，后面的片段浏览器无从解起。
                 unsupportedNoticeSent = false
+                // codec 串和上一段的不一样：页面要重建缓冲，那一会儿屏上不是新画面——正按着的手指取消。
+                // 一样的（码流只是换了尺寸）页面沿用现有缓冲、画面不断，不动。
+                if !announcedCodec.isEmpty, codec != announcedCodec { releaseTheGestureInFlight() }
+                announcedCodec = codec
                 enqueue(
                     .text(
                         BrowserWire.encodeFormat(
@@ -607,7 +620,8 @@ public actor BrowserReceiverSession {
     public var clockOffsetMicros: Double? { clock.offsetMicros }
 
     /// 这位观众屏上此刻有没有新画面：说过「准备好了」，而且关键帧已经给了它（没在等关键帧）。刚连上、页面
-    /// 换了解码器、收不动之后丢过帧在等关键帧、它播不了这路编码的时候都没有——它屏上是旧图，或者一片空白。
+    /// 换了解码器、收不动（排着的画面被清掉的那一刻起，到缓过来、关键帧给了它为止）、它播不了这路编码的时候
+    /// 都没有——它屏上是旧图，或者一片空白。
     private var viewerHasAFreshPicture: Bool { readyReceived && !awaitingKeyframe }
 
     /// 页面报来一次触点（滚轮在页面上也是折成触点报的）。
@@ -635,7 +649,8 @@ public actor BrowserReceiverSession {
     }
 
     /// 这位观众屏上的画面没了（见 `viewerHasAFreshPicture`）：它还按着的手指当场取消，这一下到全抬起来为止
-    /// 都不再转。每一处把 `awaitingKeyframe` 立起来的地方都叫一声。
+    /// 都不再转。每一处把 `awaitingKeyframe` 立起来的地方都叫一声；同一条连接上页面要重建解码器的那两处
+    /// （补发纠正的格式、MSE 换了 codec）也叫——那时关键帧正给它，可它屏上要等新解码器的头一幅。
     private func releaseTheGestureInFlight() {
         let cancelled = tracker.cancel()
         guard !cancelled.isEmpty else { return }

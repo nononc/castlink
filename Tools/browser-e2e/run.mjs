@@ -24,6 +24,7 @@ import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { launchChrome, sleep } from './cdp.mjs';
 import { start as watchCrowding } from './crowding.mjs';
+import { describeWindow, displayWindow, presentedBetween } from './display-window.mjs';
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const argv = process.argv.slice(2);
@@ -1080,8 +1081,8 @@ async function playOnce({ bin, clip, chrome }, { name, query, expectDecoder, hos
     const indices = seen.map((entry) => entry[0]);
     check(indices.every((value, index) => index === 0 || value > indices[index - 1]), `上屏顺序应严格递增：${indices.join(',')}`);
     check(indices.length >= FRAMES * 0.8, `应观察到绝大多数帧各自上屏（≥${FRAMES * 0.8}），实际 ${indices.length}`);
-    check(s.framesShown >= FRAMES * 0.8 && s.framesShown <= FRAMES,
-      `页面自报的已上屏帧数应与像素观察到的相符：自报 ${s.framesShown}，像素观察 ${indices.length}`);
+    check(s.framesPresented >= FRAMES * 0.8 && s.framesPresented <= FRAMES,
+      `页面自报的已上屏帧数应与像素观察到的相符：自报 ${s.framesPresented}（画了 ${s.framesDrawn}），像素观察 ${indices.length}`);
     if (expectDecoder === 'mse') {
       check(s.buffered.length === 1, `MSE 缓冲应是连续的一段：${JSON.stringify(s.buffered)}`);
       check(s.lag < 0.25, `播放头应贴着缓冲末尾，落后 ${s.lag.toFixed(3)}s`);
@@ -1111,7 +1112,7 @@ async function longRun({ bin, clip, chrome }, { name, query, expectDecoder, seco
     const firstPicture = Date.now() - opened;
     const changes = () => page.eval('window.__probe.seen.length');
     let previous = await stats(page), previousChanges = await changes(), maxLag = 0, maxQueue = 0, stalls = 0;
-    const first = { shown: previous.framesShown, changes: previousChanges };
+    const first = { page: previous, changes: previousChanges };
     let maxGap = 0;
     for (let second = 0; second < seconds; second++) {
       await sleep(1000);
@@ -1125,9 +1126,9 @@ async function longRun({ bin, clip, chrome }, { name, query, expectDecoder, seco
       previous = s; previousChanges = nowChanges;
     }
     const s = previous;
-    const pixelFrames = previousChanges - first.changes, reportedFrames = s.framesShown - first.shown;
+    const pixelFrames = previousChanges - first.changes, reportedFrames = presentedBetween(first.page, s);
     check(Math.abs(pixelFrames - reportedFrames) <= pixelFrames * 0.1,
-      `页面自报的上屏帧数应与像素观察相符：自报 ${reportedFrames}，像素 ${pixelFrames}`);
+      `页面自报的上屏帧数应与像素观察相符：${describeWindow(displayWindow(first.page, s, seconds), pixelFrames)}`);
     await page.screenshot(join(out, `${name}.png`));
     check(s.decoder === expectDecoder, `应走 ${expectDecoder}，实际 ${s.decoder}`);
     check(s.connects === 1, `全程不应重连，实际连接 ${s.connects} 次`);
@@ -1254,6 +1255,76 @@ async function touchesNeedAFreshPicture({ bin, clip, chrome }, { name, query, ex
     return `${last.decoder}：没有新画面时点击、拖动、滚轮，页面发出 0 条触点；新画面上屏后点正中落在 (${down.x.toFixed(3)}, ${down.y.toFixed(3)})`;
   } finally {
     if (page) await page.close();
+    await server.stop();
+  }
+}
+
+// 记下页面发东西用的那条连接（页面连上就会发「准备好了」）：用例拿它往页面里塞一条手机没发过的消息。
+const SOCKET_SPY = `(function(){
+  var send = WebSocket.prototype.send;
+  WebSocket.prototype.send = function(data){ window.__socket = this; return send.apply(this, arguments); };
+})();`;
+
+/**
+ * 同一条连接上换解码器的那一会儿不操作旧图（WebCodecs）。放着画面的时候手机补发一条格式（码流中途换了编码就会
+ * 这样）：页面关掉解码器、等下一个关键帧，屏上留着旧解码器的最后一幅。这时点击、拖动、滚轮，页面一条触点都不
+ * 往手机发；下一个关键帧解出来上了屏再点，落点照旧准，中间不重连。
+ *
+ * 那条格式是用例塞进页面的（真的服务不会无缘无故补发），塞之前先把服务停住——不然下一个关键帧转眼就到，
+ * 量不到中间这一段。
+ *
+ * 出过的事：这一下不动「这条连接上有画面上屏了」，重建的那一会儿照着旧图照样点得动。
+ */
+async function touchesStopWhenTheDecoderIsRebuilt({ bin, clip, chrome }) {
+  const server = await startServer(bin, ['--h264', clip, '--loop', '--port', '0', '--bind', '127.0.0.1']);
+  const center = at(0.5, 0.5);
+  let page;
+  const click = async () => {
+    await page.mouse('mousePressed', center.x, center.y, 1);
+    await page.mouse('mouseReleased', center.x, center.y, 0);
+  };
+  try {
+    page = await openPage(chrome, `http://127.0.0.1:${server.port}/`, TOUCH_SPY + SOCKET_SPY);
+    await page.waitFor('window.__castlink && window.__probe.seen.length > 15', { timeout: 10000, what: '首次出画面' });
+    const first = await stats(page);
+    check(first.decoder === 'webcodecs', `应走 webcodecs，实际 ${first.decoder}`);
+    check(first.pictureHere === true, '前提：这条连接上有画面上屏了');
+    await click();
+    await waitUntil(() => server.touches.length >= 2, '有画面时的点击到了手机', 5000);
+    const touchesBefore = server.touches.length;
+
+    server.child.kill('SIGSTOP');
+    await sleep(300);
+    const format = { type: 'format', decoder: 'webcodecs', codec: 'h264', description: '', width: W, height: H, fps: FPS, name: 'e2e' };
+    await page.eval(`(function(){ window.__socket.onmessage({ data: ${JSON.stringify(JSON.stringify(format))} }); return 1; })()`);
+    const rebuilt = await stats(page);
+    check(rebuilt.pictureHere === false,
+      `换解码器的那一下起不该算有画面上屏：${JSON.stringify({ haveVideo: rebuilt.haveVideo, pictureHere: rebuilt.pictureHere })}`);
+    const sentBefore = await page.eval('window.__touchesSent');
+    await click();
+    const from = at(0.25, 0.75), to = at(0.75, 0.75);
+    await page.mouse('mousePressed', from.x, from.y, 1);
+    await page.mouse('mouseMoved', to.x, to.y, 1);
+    await page.mouse('mouseReleased', to.x, to.y, 0);
+    for (let i = 0; i < 6; i++) await page.wheel(center.x, center.y, 0, 40);
+    await sleep(500);
+    const sentMeanwhile = (await page.eval('window.__touchesSent')) - sentBefore;
+    check(sentMeanwhile === 0, `新解码器的头一幅上屏之前点击、拖动、滚轮，页面一条触点都不该发：发了 ${sentMeanwhile} 条`);
+
+    server.child.kill('SIGCONT');
+    await page.waitFor('window.__castlink.stats().pictureHere === true', { timeout: 12000, what: '下一个关键帧解出来上了屏' });
+    await click();
+    await waitUntil(() => server.touches.length >= touchesBefore + 2, '新画面上屏之后的点击到了手机', 5000);
+    const [down, up] = server.touches.slice(touchesBefore);
+    check(down.phase === 'began' && near(down.x, 0.5) && near(down.y, 0.5), `新画面上的点击应落在 (0.5,0.5)：${JSON.stringify(down)}`);
+    check(up.phase === 'ended', `随后应抬起：${JSON.stringify(up)}`);
+    const last = await stats(page);
+    check(last.connects === 1, `换解码器不该重连，实际连接了 ${last.connects} 次`);
+    check(last.errors.length === 0, `不应报错：${JSON.stringify(last.errors)}`);
+    return `webcodecs：补发格式之后、下一个关键帧上屏之前点击 / 拖动 / 滚轮，页面发出 0 条触点；之后点正中落在 (${down.x.toFixed(3)}, ${down.y.toFixed(3)})，没有重连`;
+  } finally {
+    if (page) await page.close();
+    try { server.child.kill('SIGCONT'); } catch {}
     await server.stop();
   }
 }
@@ -1774,6 +1845,66 @@ async function burst({ bin, clip60, chrome }, { name, query, expectDecoder }) {
 }
 
 /**
+ * 画面停了，页面数「上屏了几帧」的那一圈跟着停（WebCodecs）。页面每画一帧约一次刷新、在回调里结算；原来画过头
+ * 一帧之后那一圈一直转（每个刷新周期约一次自己）——标签页开着、手机那头停了 4 秒，一帧没来、一帧没画，回调照样
+ * 跑了 240 回。这里把 `requestAnimationFrame` 包一层，只数页面为这件事约的（回调叫 `refreshed`；探针自己每个刷新
+ * 周期也约一次，不算）：停着的 4 秒里一回都不约；流回来之后照约、照数，画了的和上屏了的接着涨。
+ */
+async function refreshIdleWhenStreamStops({ bin, clip60, chrome }) {
+  const fps = 60;
+  const server = await startServer(bin, ['--h264', clip60, '--loop', '--port', '0', '--bind', '127.0.0.1'], fps);
+  let page;
+  try {
+    page = await openPage(chrome, `http://127.0.0.1:${server.port}/`);
+    await page.waitFor('window.__castlink && window.__probe.seen.length > 60', { timeout: 10000, what: '首次出画面' });
+    await page.eval(`(function () {
+      var real = window.requestAnimationFrame.bind(window);
+      window.__refreshAsks = 0;
+      window.requestAnimationFrame = function (callback) {
+        if (callback && callback.name === 'refreshed') window.__refreshAsks += 1;
+        return real(callback);
+      };
+      return 1;
+    })()`);
+    const read = async () => JSON.parse(await page.eval(
+      'JSON.stringify({ s: window.__castlink.stats(), asks: window.__refreshAsks })'));
+    const delta = (later, earlier) => ({
+      in: later.s.framesIn - earlier.s.framesIn, drawn: later.s.framesDrawn - earlier.s.framesDrawn,
+      presented: later.s.framesPresented - earlier.s.framesPresented, asks: later.asks - earlier.asks,
+    });
+    const began = await read();
+    check(began.s.decoder === 'webcodecs', `应走 webcodecs，实际 ${began.s.decoder}`);
+    await sleep(1000);
+    const streaming = delta(await read(), began);
+    check(streaming.drawn > 20 && streaming.asks > 20, `前提：画面在走的时候照画、照约：${JSON.stringify(streaming)}`);
+    // 手机那头不出帧了（连接还在）。等在途的那几帧画完、最后一次结算过去，再数 4 秒。
+    server.child.kill('SIGSTOP');
+    await sleep(500);
+    const stopped = await read();
+    await sleep(4000);
+    const idle = await read();
+    const quiet = delta(idle, stopped);
+    check(quiet.in === 0 && quiet.drawn === 0 && quiet.presented === 0, `前提：这 4 秒里一帧没来、一帧没画：${JSON.stringify(quiet)}`);
+    check(quiet.asks === 0, `画面停着的 4 秒里页面不该再约刷新：约了 ${quiet.asks} 回`);
+    // 流回来：照约、照数，不漏。
+    server.child.kill('SIGCONT');
+    await sleep(1500);
+    const back = await read();
+    const resumed = delta(back, idle);
+    check(back.s.errors.length === 0, `不应报错：${JSON.stringify(back.s.errors)}`);
+    check(resumed.drawn > 20 && resumed.presented > 0 && resumed.presented <= resumed.drawn,
+      `流回来之后画了的、上屏了的接着涨：${JSON.stringify(resumed)}`);
+    check(resumed.asks > 0 && resumed.asks <= resumed.drawn, `流回来之后有画才约、一幅至多约一回：${JSON.stringify(resumed)}`);
+    return `webcodecs @60fps：走着的 1 秒画了 ${streaming.drawn} 帧、约了 ${streaming.asks} 回刷新；停着的 4 秒约了 ${quiet.asks} 回；` +
+      `流回来 1.5 秒画了 ${resumed.drawn}、上屏 ${resumed.presented}、约了 ${resumed.asks} 回`;
+  } finally {
+    if (page) await page.close();
+    try { server.child.kill('SIGCONT'); } catch {}
+    await server.stop();
+  }
+}
+
+/**
  * 「画了几帧」和「上屏了几帧」页面分开数（WebCodecs）。画面每秒 60 帧来、隔一会儿停 400 毫秒再涌出一串：解码器
  * 一口气吐出来的几帧画在同一个刷新周期里，上屏的只有最后一帧——「画了的」比「上屏了的」多。「上屏了的」要和从
  * 外面一个刷新周期一个刷新周期看画面变没变数出来的对得上（探针也是每个刷新周期看一次）。原来页面只有一个数
@@ -1857,7 +1988,7 @@ async function demoStream({ bin, chrome }, { name, query, expectDecoder, size, f
       const s = await stats(page);
       maxLag = Math.max(maxLag, s.lag); minLag = Math.min(minLag, s.lag);
       maxQueue = Math.max(maxQueue, s.decodeQueue, s.queue);
-      if (s.framesShown - previous.framesShown < fps * slowShare) slowSeconds++;
+      if (presentedBetween(previous, s) < fps * slowShare) slowSeconds++;
       check(s.errors.length === 0, `第 ${second + 1} 秒页面报错：${JSON.stringify(s.errors)}`);
       previous = s;
     }
@@ -1871,7 +2002,9 @@ async function demoStream({ bin, chrome }, { name, query, expectDecoder, size, f
       throw new CheckFailed(crowd ? `${message}（这几秒机器上${crowd.text}，不算挤）` : message);
     };
     await page.screenshot(join(out, `${name}.png`));
-    const inRate = (s.framesIn - first.framesIn) / elapsed, shownRate = (s.framesShown - first.framesShown) / elapsed;
+    // 上屏了多少照上屏了的数（见 display-window.mjs），不照画了的。
+    const shownWindow = displayWindow(first, s, elapsed);
+    const inRate = shownWindow.receivedRate, shownRate = shownWindow.presentedRate;
     check(s.decoder === expectDecoder, `应走 ${expectDecoder}，实际 ${s.decoder}`);
     check(s.width === width && s.height === height, `画面应为 ${size}，实际 ${s.width}x${s.height}`);
     check(s.connects === 1, `全程不应重连，实际 ${s.connects} 次`);
@@ -1891,7 +2024,7 @@ async function demoStream({ bin, chrome }, { name, query, expectDecoder, size, f
     const got = s.framesIn - first.framesIn, fit = s.fit - first.fit;
     check(fit <= got + 1, `「画得下的」不会比收到的多：收到 ${got}，画得下 ${fit}`);
     if (fps < 60) timed(fit >= got * 0.9, `帧匀着来时「画得下的」应接近收到的：收到 ${got}，画得下 ${fit}`);
-    return `${s.decoder} ${s.width}x${s.height}@${fps}：${seconds}s 内共上屏 ${s.framesShown - first.framesShown} 帧（收到 ${got}，画得下 ${fit}），收 ${inRate.toFixed(1)}fps / 上屏 ${shownRate.toFixed(1)}fps，播放头最多落后 ${(maxLag * 1000).toFixed(0)}ms，队列最多 ${maxQueue}` +
+    return `${s.decoder} ${s.width}x${s.height}@${fps}：${seconds}s 内${describeWindow(shownWindow)}；画得下 ${fit}，收 ${inRate.toFixed(1)}fps / 上屏 ${shownRate.toFixed(1)}fps，播放头最多落后 ${(maxLag * 1000).toFixed(0)}ms，队列最多 ${maxQueue}` +
       (expectDecoder === 'mse' ? `，跳帧追赶 ${s.seeks} 次` : '') + lossNote + (crowd ? `；这几秒机器上${crowd.text}` : '');
   } finally {
     if (page) await page.close();
@@ -2359,7 +2492,8 @@ async function twoViewers({ bin, clip, chrome }) {
       check(r.width === W && r.height === H, `自报的画面尺寸应为 ${W}x${H}：${r.width}x${r.height}`);
       check(r.secure === true && r.errors === 0 && r.framesIn >= r.framesShown - 1, `自报内容不对：${JSON.stringify(r)}`);
     }
-    return `同时在线：webcodecs 上屏 ${wc.framesShown} 帧，mse 上屏 ${mse.framesShown} 帧；服务端收到两份播放自报（${reports.map((r) => `${r.decoder} ${r.codec} ${r.framesShown} 帧`).join('，')}）`;
+    // 自报里的 framesShown 是老口径（WebCodecs 上是画了的）：这里只拿它看两个观众都在放，不拿它判上屏了多少。
+    return `同时在线：webcodecs 画了 ${wc.framesDrawn} 帧（上屏 ${wc.framesPresented}），mse 上屏 ${mse.framesPresented} 帧（估的）；服务端收到两份播放自报（${reports.map((r) => `${r.decoder} ${r.codec} 老口径 ${r.framesShown} 帧`).join('，')}）`;
   } finally {
     for (const page of pages) await page.close();
     await server.stop();
@@ -3089,6 +3223,7 @@ const cases = [
   ['mse-60fps-burst', (ctx) => burst(ctx, { name: 'mse-60fps-burst', query: '?decoder=mse', expectDecoder: 'mse' })],
   ['webcodecs-60fps-burst', (ctx) => burst(ctx, { name: 'webcodecs-60fps-burst', query: '', expectDecoder: 'webcodecs' })],
   ['webcodecs-drawn-and-presented', (ctx) => drawnAndPresented(ctx)],
+  ['webcodecs-refresh-idle-when-stream-stops', (ctx) => refreshIdleWhenStreamStops(ctx)],
   ['demo-1080p60-webcodecs', (ctx) => demoStream(ctx, { name: 'demo-1080p60-webcodecs', query: '', expectDecoder: 'webcodecs', size: '1920x1080', fps: 60, seconds: demoSeconds ?? 10 })],
   ['demo-1080p60-mse', (ctx) => demoStream(ctx, { name: 'demo-1080p60-mse', query: '?decoder=mse', expectDecoder: 'mse', size: '1920x1080', fps: 60, seconds: demoSeconds ?? 10 })],
   ['demo-720p30-mse', (ctx) => demoStream(ctx, { name: 'demo-720p30-mse', query: '?decoder=mse', expectDecoder: 'mse', size: '1280x720', fps: 30, seconds: demoSeconds ?? 8, steadyLossKnown: true })],
@@ -3096,6 +3231,7 @@ const cases = [
   ['webcodecs-reconnect', (ctx) => reconnect(ctx, { name: 'webcodecs-reconnect', query: '', expectDecoder: 'webcodecs' })],
   ['mse-touches-need-a-fresh-picture', (ctx) => touchesNeedAFreshPicture(ctx, { name: 'mse-touches-need-a-fresh-picture', query: '?decoder=mse', expectDecoder: 'mse' })],
   ['webcodecs-touches-need-a-fresh-picture', (ctx) => touchesNeedAFreshPicture(ctx, { name: 'webcodecs-touches-need-a-fresh-picture', query: '', expectDecoder: 'webcodecs' })],
+  ['webcodecs-touches-stop-when-the-decoder-is-rebuilt', (ctx) => touchesStopWhenTheDecoderIsRebuilt(ctx)],
   ['mse-stale-connection', (ctx) => staleConnection(ctx, { name: 'mse-stale-connection', query: '?decoder=mse', expectDecoder: 'mse' })],
   ['webcodecs-stale-connection', (ctx) => staleConnection(ctx, { name: 'webcodecs-stale-connection', query: '', expectDecoder: 'webcodecs' })],
   ['quick-reconnect', (ctx) => quickReconnect(ctx, { name: 'quick-reconnect', query: '', expectDecoder: 'webcodecs' })],

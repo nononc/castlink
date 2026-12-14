@@ -170,9 +170,13 @@ final class AppDataSchemaTests: XCTestCase {
             "store: defaultsStore",
             "carWiFi: carWiFi",
             "clearDiagnostics:",
-            "for store in setup.stores { store.removeAll() }",
-            "DiagnosticsExports.removeAll(in: FileManager.default.temporaryDirectory)",
-            "setup.recorder.cleared(setup.info)",
+            "clearDiagnostics: { leftBefore in",
+            "try DiagnosticsClearing.clear(",
+            "stores: setup.stores, exportsIn: FileManager.default.temporaryDirectory,",
+            "leftBefore: leftBefore)",
+            "if leftBefore == nil { setup.recorder.cleared(setup.info) }",
+            "setup.recorder.cleared(setup.info, left: error as? DiagnosticsLeft)",
+            "throw error",
             "notes: diagnostics?.notes",
         ] {
             XCTAssertTrue(callSlice.contains(wired), "CastLinkApp.swift 启动全清缺少：\(wired)")

@@ -93,13 +93,23 @@ extension CastViewModel {
 
     /// 用户确认了「清空诊断信息」：各存储删空、导出过的文件删掉，随即补一条启动记录和一笔 `diagnostics.cleared`，再把此刻的快照记
     /// 一遍（车机清单、本机地址、设置、内容源）。设置、Wi‑Fi、证书、车机清单都不在这些存储里，不受影响。
-    public func clearDiagnostics() {
-        guard let diagnostics, canClearDiagnostics else { return }
-        for store in diagnostics.stores { store.removeAll() }
-        // 导出过的那几份也删掉：用户点「清空」时以为手机上的诊断都没了。
-        DiagnosticsExports.removeAll(in: FileManager.default.temporaryDirectory)
-        diagnostics.recorder.cleared(diagnostics.info)
+    ///
+    /// - Returns: false：没清（没有诊断记录、正投着），或者有文件没删掉——那一笔记的是
+    ///   `diagnostics.clear_incomplete`，不说「清空了」。
+    @discardableResult
+    public func clearDiagnostics() -> Bool {
+        guard let diagnostics, canClearDiagnostics else { return false }
+        // 各存储删空；导出过的那几份也删掉——用户点「清空」时以为手机上的诊断都没了。
+        var left: DiagnosticsLeft?
+        do {
+            try DiagnosticsClearing.clear(
+                stores: diagnostics.stores, exportsIn: FileManager.default.temporaryDirectory)
+        } catch {
+            left = error as? DiagnosticsLeft ?? DiagnosticsLeft(stores: 0, exports: 0, exportsListed: false)
+        }
+        diagnostics.recorder.cleared(diagnostics.info, left: left)
         diagnostics.recorder.record(snapshot)
+        return left == nil
     }
 }
 

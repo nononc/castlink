@@ -35,6 +35,8 @@ public struct DeviceCondition: Sendable, Equatable {
 ///
 /// 平台那一层在启动时、以及系统说「变了」的时候把读到的现状交进来（`observed`）。头一次两样各记一笔；
 /// 之后哪一样和上一笔不同才记哪一样，所以读记录时「某一刻的状况」就是那一刻之前最后的一笔。
+/// 记录清空之后、每一遍开投时另外现读一次、两样再各记一笔（`restate`）：那之前的那一笔可能已经不在手头的
+/// 记录里了。
 ///
 /// 记录：`device.thermal state=nominal|fair|serious|critical|unknown`；
 /// `device.battery level=<0...100|unknown> state=unplugged|charging|full|unknown`。
@@ -55,20 +57,40 @@ public final class DeviceConditionLog: @unchecked Sendable {
         lock.withLock {
             let before = noted
             noted = condition
-            if before?.thermal != condition.thermal {
-                notes.note(Self.thermalTopic, ["state": condition.thermal.rawValue])
-            }
+            if before?.thermal != condition.thermal { noteThermal(condition) }
             let sameBattery =
                 before.map { $0.batteryPercent == condition.batteryPercent && $0.power == condition.power }
                 ?? false
-            if !sameBattery {
-                notes.note(
-                    Self.batteryTopic,
-                    [
-                        "level": condition.batteryPercent.map(String.init) ?? "unknown",
-                        "state": condition.power.rawValue,
-                    ])
-            }
+            if !sameBattery { noteBattery(condition) }
         }
+    }
+
+    /// 把现状再说一遍：`condition` 是这一刻现读的，两样各记一笔，不管和上一笔一样不一样。之后还是变了才记。
+    ///
+    /// 两种时候要说：
+    /// - **记录清空之后**（首装、数据格式号变了、设置里手动清空）：清之前记的那两笔没了，这里却以为记过了，
+    ///   不再说的话，到下一次变之前记录里没有温控和电量。
+    /// - **每一遍开投时**：一遍投屏单独导出来只带开投前后那一段，启动时记的、半小时前变的那一笔都不在里面。
+    ///   开投后紧跟着的这两笔就是这一遍起头的状况，它们的时刻就是读的时刻。
+    /// 读不到的照写 `unknown`，不拿上一次读到的顶上。
+    public func restate(_ condition: DeviceCondition) {
+        lock.withLock {
+            noted = condition
+            noteThermal(condition)
+            noteBattery(condition)
+        }
+    }
+
+    private func noteThermal(_ condition: DeviceCondition) {
+        notes.note(Self.thermalTopic, ["state": condition.thermal.rawValue])
+    }
+
+    private func noteBattery(_ condition: DeviceCondition) {
+        notes.note(
+            Self.batteryTopic,
+            [
+                "level": condition.batteryPercent.map(String.init) ?? "unknown",
+                "state": condition.power.rawValue,
+            ])
     }
 }

@@ -17,6 +17,9 @@ import Foundation
 public enum AppDataSchema {
     public static let versionKey = "castlink.dataSchemaVersion"
     public static let pendingRetryKey = "castlink.dataSchemaPendingRetry"
+    /// 诊断没清干净的那一回是什么时候清的（自 1970 年的秒数）。之后的启动补清时只删最后一次写入不晚于这一刻
+    /// 的——那之后新记的投屏记录、新导出的文件不跟着没了。清干净了就拿掉。
+    public static let diagnosticsLeftAtKey = "castlink.dataSchemaDiagnosticsLeftAt"
     /// 钥匙串里的车机热点此刻是哪一代：每全清一次换一个（随机的一串，卸载重装之后也不会和以前的撞上）。
     /// 没有这一项是「还没有过记号」的那一代。
     public static let carWiFiGenerationKey = "castlink.carWiFiGeneration"
@@ -32,7 +35,7 @@ public enum AppDataSchema {
     /// 本 App 持久化数据使用的全部键前缀：全清只清这些前缀下的键，不碰系统替 App 存的键。
     public static let ownedPrefixes: [String] = ["castlink.", "easyconn.", "carplay."]
     /// 全清时保留的白名单键（安装标识与失败补清清单）；其余本 App 前缀下的任何键默认全清。
-    public static let keptKeys: Set<String> = [installIdentifierKey, pendingRetryKey]
+    public static let keptKeys: Set<String> = [installIdentifierKey, pendingRetryKey, diagnosticsLeftAtKey]
 
     /// 每次格式重置报告与追踪的数据类别。
     public enum Category: String, CaseIterable, Sendable, Hashable {
@@ -211,31 +214,46 @@ public enum AppDataSchema {
             left: carWiFiLeft ? [.carWiFi] : [])
     }
 
+    /// 诊断没清干净的那一回是什么时候清的（`diagnosticsLeftAtKey`）；没有这一格为 nil。
+    public static func diagnosticsLeftAt(in store: any KeyValueStore) -> Date? {
+        store.data(forKey: diagnosticsLeftAtKey).flatMap { String(data: $0, encoding: .utf8) }
+            .flatMap(Double.init).map(Date.init(timeIntervalSince1970:))
+    }
+
     /// 供 App 启动入口直接调用的统一协调方法（在 Linux 上也可直接真跑测试）：
     /// - 格式号一致且无待补清：什么都不清，也不调用 `clearDiagnostics`；
     /// - 仅补清非诊断类（如 `carWiFi`）：不调用 `clearDiagnostics`，保护用户新的现场记录；
     /// - 完整全清或补清诊断类：先清诊断再执行 `resetIfNeeded`。
+    ///
+    /// **补清诊断只收上一回留下的。** `clearDiagnostics` 抛了错（有文件没删掉）：诊断记进「待补清」，那一刻记在
+    /// `diagnosticsLeftAtKey`。之后的启动补清时把那一刻交给 `clearDiagnostics`（`leftBefore`）——只该删最后一次
+    /// 写入不晚于它的，那之后新记的不动；补清又没成的，那一刻不往后挪。全清（格式号不对）给的是 nil：都删。
+    /// 旧版本留下的「待补清」没有那一刻：照全清办。
+    ///
+    /// - Parameter now: 现在几点（记「没清干净的那一刻」用）；用例给假的。
     @discardableResult
     public static func prepareStorageOnLaunch(
         isolation: isolated (any Actor)? = #isolation,
         store: any KeyValueStore,
         carWiFi: (any CarWiFiStore)?,
-        clearDiagnostics: () throws -> Void,
+        clearDiagnostics: (_ leftBefore: Date?) throws -> Void,
         notes: (any DiagnosticNotes)?,
-        targetVersion: Int = currentVersion
+        targetVersion: Int = currentVersion,
+        now: () -> Date = { Date() }
     ) async -> ResetOutcome {
         guard needsReset(in: store, targetVersion: targetVersion) else {
             settle(carWiFi, in: store)
             return ResetOutcome(
                 previousVersion: targetVersion, currentVersion: targetVersion, cleared: [])
         }
-        let shouldClearDiagnostics =
-            storedVersion(in: store) != targetVersion
-            || pendingRetries(in: store).contains(.diagnostics)
+        let isFullReset = storedVersion(in: store) != targetVersion
+        let shouldClearDiagnostics = isFullReset || pendingRetries(in: store).contains(.diagnostics)
+        let leftAt = isFullReset ? nil : diagnosticsLeftAt(in: store)
+        let attemptedAt = now()
         var diagnosticsError = false
         if shouldClearDiagnostics {
             do {
-                try clearDiagnostics()
+                try clearDiagnostics(leftAt)
             } catch {
                 diagnosticsError = true
             }
@@ -246,11 +264,35 @@ public enum AppDataSchema {
             ? { @Sendable in
                 if diagFailed { throw DiagnosticsClearFailure() }
             } : nil
-        return await resetIfNeeded(
+        let outcome = await resetIfNeeded(
             store: store,
             carWiFi: carWiFi,
             clearDiagnostics: clearDiagAction,
             notes: notes,
+            targetVersion: targetVersion)
+        if shouldClearDiagnostics {
+            if !diagFailed {
+                store.set(nil, forKey: diagnosticsLeftAtKey)
+            } else if leftAt == nil {
+                store.set(Data("\(attemptedAt.timeIntervalSince1970)".utf8), forKey: diagnosticsLeftAtKey)
+            }
+        }
+        return outcome
+    }
+
+    /// 同上，`clearDiagnostics` 不分全清、补清的那一种写法（每一回都是全清）。
+    @discardableResult
+    public static func prepareStorageOnLaunch(
+        isolation: isolated (any Actor)? = #isolation,
+        store: any KeyValueStore,
+        carWiFi: (any CarWiFiStore)?,
+        clearDiagnostics: () throws -> Void,
+        notes: (any DiagnosticNotes)?,
+        targetVersion: Int = currentVersion
+    ) async -> ResetOutcome {
+        await prepareStorageOnLaunch(
+            isolation: isolation, store: store, carWiFi: carWiFi,
+            clearDiagnostics: { (_: Date?) in try clearDiagnostics() }, notes: notes,
             targetVersion: targetVersion)
     }
 

@@ -309,7 +309,9 @@ final class BrowserReceiverPageTests: XCTestCase {
     /// 「画了」和「上屏了」分开数（真 Chrome 里 265 次绘制只落在 249 个有变化的刷新周期里——解码器一口气
     /// 吐出来的两帧画在同一个周期里，上屏的只有后一帧）：
     /// - WebCodecs：画一次数一次（`framesDrawn`）；每个刷新周期（`requestAnimationFrame`）里只要画过，上屏数
-    ///   一次（`framesPresented`）。没有 `requestAnimationFrame` 的分不出来，画一次算上屏一次。
+    ///   一次（`framesPresented`）。没有 `requestAnimationFrame` 的分不出来，画一次算上屏一次。有画才约下一个
+    ///   刷新周期，结算完不再约：画面停了不空转（行为在 `Tools/ci/tests/test_browser_page_refresh.py` 里把这
+    ///   两个函数抠出来跑，真浏览器里的在 `webcodecs-refresh-idle-when-stream-stops`）。
     /// - MSE：上屏的是视频元素自己数的（原来的 `mseFrames()`）；画了的是它解出来的帧数，读不到就当和上屏一样。
     /// 原来那一项（`framesShown`）照旧不动，老的手机这一头认的还是它。真浏览器里量出来的在
     /// `Tools/browser-e2e/run.mjs` 的 `webcodecs-drawn-and-presented`。
@@ -328,8 +330,11 @@ final class BrowserReceiverPageTests: XCTestCase {
             "一个刷新周期里画过几次都只算上屏一次")
         XCTAssertTrue(
             script.contains(
-                "if(!refreshWatched){ refreshWatched=true; window.requestAnimationFrame(refreshed); }"),
-            "跟着刷新周期数的那一圈画过头一帧才起（MSE 这条路上不起）")
+                "if(!refreshAsked){ refreshAsked=true; window.requestAnimationFrame(refreshed); }"),
+            "有画才约下一个刷新周期，一个周期里只约一次（MSE 这条路上不画，不约）")
+        XCTAssertEqual(
+            script.components(separatedBy: "window.requestAnimationFrame(refreshed)").count - 1, 1,
+            "只有画的那一下约：结算的回调里不再约自己（约了的话画面停了也每个刷新周期白叫一回）")
         // 解码帧数一秒最多读一次：每个刷新周期都读会拖慢播放。
         XCTAssertTrue(
             script.contains(
@@ -448,6 +453,27 @@ final class BrowserReceiverPageTests: XCTestCase {
         XCTAssertEqual(script.components(separatedBy: "pictureGone();").count - 1, 5)
         // 别处不再单独清「出了画面」（清了它却留着「上了屏」）：只剩声明的那一处和 pictureGone 里的那一处。
         XCTAssertEqual(script.components(separatedBy: "liveVideo=false").count - 1, 2)
+    }
+
+    /// 同一条连接上换解码器（手机补发了一条格式：WebCodecs 这条路关掉解码器等下一个关键帧，MSE 这条路 codec
+    /// 变了重建缓冲）：屏上从这一刻起是旧解码器的最后一幅。还按着的手指放开，到新解码器的头一幅上屏（`drew`）
+    /// 为止触摸不发——原来这一下不动「上了屏」，重建的那一会儿点的是旧图。卡片不动（画面马上就来，不闪「正在
+    /// 恢复」）。头一回说格式（还没有解码器）、codec 没变沿用缓冲的不算。行为由真 Chrome 的用例
+    /// `webcodecs-touches-stop-when-the-decoder-is-rebuilt` 量，这里守着那几句还在。
+    func testTouchesStopWhileTheDecoderIsRebuiltOnTheSameConnection() {
+        let script = self.script
+        XCTAssertTrue(
+            script.contains("function decoderGone(){ pictureHere=false; releaseAll(); }"),
+            "换解码器：「上了屏」清掉、按着的手指放开；不动卡片（liveVideo 留着）")
+        XCTAssertTrue(
+            script.contains("} else { if(dec) decoderGone(); closeDecoder(); }"),
+            "WebCodecs：已经有解码器的时候来了格式才算换")
+        XCTAssertTrue(
+            script.contains(
+                "if(decoderKind==='mse'&&(!ms||m.codec!==mseCodec)){ if(ms) decoderGone(); setupMSE(m.codec); }"
+            ),
+            "MSE：已经有缓冲、codec 变了要重建的时候才算换")
+        XCTAssertEqual(script.components(separatedBy: "decoderGone();").count - 1, 2)
     }
 
     /// 解码接连出错的页面（这块屏解不了这路画面）不能一秒重连两三回：它每重连一回，手机那头都要重新给它一遍画面、

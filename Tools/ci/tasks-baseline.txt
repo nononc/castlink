@@ -13,6 +13,7 @@ App/CastLinkApp/CastLinkApp.swift: Task { @MainActor [weak self] in
 App/CastLinkApp/CastLinkApp.swift: Task { @MainActor [weak self] in
 App/CastLinkApp/CastLinkApp.swift: Task { @MainActor in
 App/CastLinkApp/CastLinkApp.swift: Task { @MainActor in
+App/CastLinkApp/CastLinkApp.swift: Task { @MainActor in watcher?.restate() }
 App/CastLinkApp/CastLinkApp.swift: autoCast = Task { [weak self] in
 App/CastLinkApp/CastLinkApp.swift: bluetoothCarWatch = Task { @MainActor [weak self] in
 App/CastLinkApp/CastLinkApp.swift: bluetoothReports = Task { for await event in reports { await controller.bluetoothListening(event) } }

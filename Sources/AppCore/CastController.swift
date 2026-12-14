@@ -672,6 +672,11 @@ public actor CastController {
     private var bluetoothAskIsFor: String?
     /// 记下「替哪一台要的」之后，连接器报过「在办」没有：之前就在路上的旧状态（没在办）不算这一回收了场。
     private var bluetoothAskWasSeenWorking = false
+    /// 替清单里一台要着的那一回被用户接手了（点了停止、点了投哪一台，`theUserTookOver`）：替的是哪一台。蓝牙
+    /// 那一头正交给投屏、收不回来的话，它回来说「网已经通了」的那一下不接（`castToCarAlreadyOnTheNetwork`）——
+    /// `bluetoothAskIsFor` 这时已经清了，照「不知道是替谁」办的话投的是清单里的头一行，可能是别人的车。新的一回
+    /// 起了头、连接器报了「没在办」（那一回收了场）就清。
+    private var bluetoothAskTakenOverFor: String?
     /// 连接器此刻的状态（App 那一圈照先后报来的，`bluetoothConnection(_:)`）。没人报过是 `.none`。
     private var bluetoothNow = BluetoothCarConnection.none
     /// 替那一台要的那一回没成、为什么：挂在它那一行，到下一回去要、用户接手为止。
@@ -1263,6 +1268,7 @@ public actor CastController {
         let before = state.cars
         bluetoothAskIsFor = key
         bluetoothAskWasSeenWorking = false
+        bluetoothAskTakenOverFor = nil
         bluetoothAskFailed = nil
         usersAsk = byTheUser ? UsersAsk(key: key, intent: intent) : nil
         refreshCarList()
@@ -1295,10 +1301,12 @@ public actor CastController {
                 bluetoothAskFailed = (key, why)
                 bluetoothAskIsFor = nil
             }
+            bluetoothAskTakenOverFor = nil
             // 没要到：那是没成（屏上有那一句和「重试」），不是被收掉的，回前台不接着要。
             if usersAsk?.wasSeenWorking == true { usersAsk = nil }
         case .none, .heard, .notHeard:
             if bluetoothAskWasSeenWorking { bluetoothAskIsFor = nil }
+            bluetoothAskTakenOverFor = nil
             theUsersAskWasCalledOff()
         }
         refreshCarList()
@@ -2074,7 +2082,10 @@ public actor CastController {
         {
             notAt = awaitedIsNotAt
         }
-        if let listed = state.receivers.current(of: peer), !notAt.contains(Self.rowKey(listed)) {
+        // 清单里可能是它的不止一行时（同一个编号的旧宣告还没撤），握到过别人的那一行跳过去，认下一行。
+        if let listed = state.receivers.candidates(for: peer).first(where: {
+            !notAt.contains(Self.rowKey($0))
+        }) {
             // 它握手里的编号对上过：清单里认作它的那一行上开始的这一次是替它试的，握上手不是它就拆掉、
             // 照「不在」等它（`StandIn`）。
             let stand = standIn(for: peer, on: listed, since: environment.runtime.clock.now(), notAt: notAt)
@@ -2160,19 +2171,20 @@ public actor CastController {
     private func awaitedReceiverMayHaveAppeared() {
         // 必须先检查真正的目标，不能拿原地址上尚未确认身份的那一行判断是否正在删除。
         // 这里不消费等待或取消闹钟：删除失败时仍按原期限重查，成功时由删除流程清掉。
-        guard let awaited = state.awaitedReceiver, !isDeleting(awaited.peer),
-            let listed = state.receivers.current(of: awaited.peer)
-        else {
-            return
-        }
+        guard let awaited = state.awaitedReceiver, !isDeleting(awaited.peer) else { return }
+        let candidates = state.receivers.candidates(for: awaited.peer)
+        guard !candidates.isEmpty else { return }
         guard let waiting = awaiting else {
             // 到点之后才出现的：不自动投，列表里那一行现在可以点了。
             state.awaitedReceiver = nil
             return
         }
-        // 这一次等待里在这一行上握到过别的接收端：不是它，接着等，不再去连（`theStandInWasAnotherReceiver`）。
+        // 这一次等待里在这一行上握到过别的接收端：不是它，不再去连（`theStandInWasAnotherReceiver`）。可能是它的
+        // 不止一行时（同一个编号的旧宣告还没撤、原来的地址上另有一行没有编号的）认下一行；都握到过别人了接着等。
         // 同一个地址上换了一种样子的（原来没有编号、现在带着它的编号宣告出来了）是另一行，照常往下走。
-        if awaitedIsNotAt.contains(Self.rowKey(listed)) { return }
+        guard let listed = candidates.first(where: { !awaitedIsNotAt.contains(Self.rowKey($0)) }) else {
+            return
+        }
         let waited = environment.runtime.clock.now().nanos &- waiting.since.nanos
         // 到了点、定时器的那一下还没轮到（App 被挂起过，回来时两件事一起到）：按到点算，不自动投。
         guard waited < Self.receiverReappearLimit.nanos else {
@@ -3204,9 +3216,18 @@ public actor CastController {
     }
 
     /// 蓝牙里车机说「网已经通了」、没给热点：直接在手机此刻的网络上找它、开投。
-    /// 清单里这一种协议的头一台就是它；它名下存着真的热点照旧带，没存着的不带凭据试投一次——**这一次试投没等来
-    /// 手机不再回头找蓝牙**（刚从蓝牙那一头来的，再去只会兜圈子），以「手机没有来连」收场，界面叫人填。清单里
-    /// 没有车机：答没接（`reason=car_not_listed`）——手机其实不在车机的网上，车机那一句帮不上忙。
+    /// 没点名的那一回（界面自己叫连接器的）清单里这一种协议的头一台就是它；它名下存着真的热点照旧带，没存着的
+    /// 不带凭据试投一次——**这一次试投没等来手机不再回头找蓝牙**（刚从蓝牙那一头来的，再去只会兜圈子），以「手机
+    /// 没有来连」收场，界面叫人填。清单里没有车机：答没接（`reason=car_not_listed`）——手机其实不在车机的网上，
+    /// 车机那一句帮不上忙。
+    ///
+    /// **替清单里一台要的那一回只投那一台**（`bluetoothAskIsFor`）：这一句没带热点，认不出答话的是谁，清单里的
+    /// 头一行可能是别人的车。
+    /// - 它在清单里：投它那一行，不管排第几。
+    /// - 它不在、清单里有一行没宣告编号的：可能就是它（握手里才知道），照旧投那一行。
+    /// - 清单里只有宣告着别的编号的：不投（`reason=asked_car_not_listed`）。
+    /// - 它正在删、蓝牙那一头正被叫停：不接（`reason=deleting`，同 `castToCarHeardOverBluetooth`）。
+    /// - 那一回被用户接手了、蓝牙那一头还没停下（`bluetoothAskTakenOverFor`）：不接（`reason=taken_over`）。
     @discardableResult
     public func castToCarAlreadyOnTheNetwork(via sink: SinkID) async -> BluetoothCarCastAnswer {
         // 控制器自己叫停的那一回回来开投：不接（同 `castToCarHeardOverBluetooth` 开头那一句）。
@@ -3215,18 +3236,39 @@ public actor CastController {
             bluetoothAskIsFor = nil
             return bluetoothCastNotTaken("called_off")
         }
+        // 这一回是替一台刚删掉的车机要的，蓝牙那一头正被叫停、还没停下：不接。
+        if stoppingAsksOfDeletedCars > 0 { return bluetoothCastNotTaken("deleting") }
         guard environment.allowsBluetoothCast else { return bluetoothCastNotTaken("off") }
         guard sink == state.selectedReceiverProtocol else { return bluetoothCastNotTaken("other_protocol") }
         guard state.session == nil else {
             _ = bluetoothCastNotTaken("already_casting")
             return .alreadyCasting
         }
-        // 清单里不止一台时取替它要的那一台（`bluetoothAskIsFor`）；不知道是替谁、它不在清单里的照旧取头一台。
+        // 替一台要着的那一回被用户接手了，这是它晚回来的那一句：不算数。排在「已经在投」后面——用户改投的那一次
+        // 正连着时，蓝牙那一头要听到的是「已经在投」，不是「没成」。
+        if bluetoothAskTakenOverFor != nil {
+            bluetoothAskTakenOverFor = nil
+            return bluetoothCastNotTaken("taken_over")
+        }
         let asked = bluetoothAskIsFor
         bluetoothAskIsFor = nil
         let rows = state.receivers.rows.filter { $0.peer.sinkID == sink }
-        let row = rows.first { ReceiverInterfaceSize.key(for: $0.peer) == asked } ?? rows.first
-        guard let peer = row?.peer else { return bluetoothCastNotTaken("car_not_listed") }
+        // 点了名、名下有编号的：只认它那一行，退也只退到没宣告编号的行。不知道是替谁的、点名的那一台自己没有
+        // 编号的（同一种协议共用一份的老记录）：照旧取头一行。
+        let namesACar =
+            asked.map {
+                $0 != ReceiverInterfaceSize.key(sinkID: sink.raw, identity: nil)
+                    && ReceiverInterfaceSize.isKept(key: $0)
+            } ?? false
+        let its = rows.first {
+            ReceiverInterfaceSize.key(for: $0.peer) == asked
+                || (namesACar
+                    && ReceiverInterfaceSize.key(sinkID: sink.raw, identity: $0.peer.identity) == asked)
+        }
+        let row = its ?? (namesACar ? rows.first { $0.peer.identity == nil } : rows.first)
+        guard let peer = row?.peer else {
+            return bluetoothCastNotTaken(rows.isEmpty ? "car_not_listed" : "asked_car_not_listed")
+        }
         guard let mine = claim(peer) else { return bluetoothCastNotTaken("other_protocol") }
         await quiesce(mine)
         guard mine == intent else { return bluetoothCastNotTaken("superseded") }
@@ -3559,6 +3601,12 @@ public actor CastController {
 
     /// 投到这台接收端。已经在投别的就先停掉，并等它拆完（端口放掉）再开始。
     /// 等的工夫里用户又点了别的（停止、改投另一台），这一次就作废。
+    ///
+    /// **给的这一行可能是界面早先看到的**（填热点表单的那十几秒之后「保存并投屏」交来的、慢了一拍的快照里
+    /// 的）。它宣告着编号、而清单里它那个地址上此刻已经不是它的：照编号认它现在在哪（`castWhenListed`）——
+    /// 换了地址的连新地址，原来的地址上是编号不同的另一台的不连那个地址、等着它。车机的热点常常是同一个网关
+    /// 地址，照那一行原来的地址去连，连的是别人的车。那一行还在清单里原样摆着的、它不在清单里而地址上也没有
+    /// 别人的（宣告刚没了）、没有编号的（说不出不是它）：照旧连它那个地址。
     public func cast(to row: ReceiverRow) async {
         // 上次用的那一台、不在列表里、手机也不在它的网段上（蓝牙没要到热点、用户填了「热点名称和密码」存好接着投的
         // 就是这一种）：照它的端点直接连是连不到的，走「连接车机热点并投屏」。
@@ -3566,7 +3614,25 @@ public actor CastController {
             await castToLastReceiverJoiningItsHotspot()
             return
         }
+        if isNoLongerWhereItWasSeen(row.peer) {
+            await castWhenListed(row.peer)
+            return
+        }
         await begin(row.peer)
+    }
+
+    /// 界面给的这一行宣告着编号，清单里那个地址上却已经不是它：它换了地址，或者那个地址上是编号不同的另一台
+    /// （见 `cast(to:)`）。
+    private func isNoLongerWhereItWasSeen(_ peer: DiscoveredPeer) -> Bool {
+        guard let identity = peer.identity else { return false }
+        let stillThere = state.receivers.rows.contains {
+            $0.peer.sinkID == peer.sinkID && $0.peer.id == peer.id && $0.peer.identity == identity
+        }
+        guard !stillThere else { return false }
+        switch state.receivers.whereabouts(of: peer) {
+        case .here, .takenByAnother: return true
+        case .absent: return false
+        }
     }
 
     private func isTheLastReceiverAwayFromThePhone(_ peer: DiscoveredPeer) -> Bool {
@@ -4254,8 +4320,9 @@ public actor CastController {
                             maxReconnects: policy.maxReconnects, backoff: policy.backoff,
                             maxBackoff: policy.maxBackoff, stableAfter: policy.stableAfter,
                             linkWaitAtStart: linkWaitAtStart, relaysMicrophone: relaysMicrophone,
-                            resolvePeer: { [weak self] original in
-                                await self?.reconnectTarget(for: original, castNumber: number)
+                            resolvePeer: { [weak self] original, answeredAsAnotherAt in
+                                await self?.reconnectTarget(
+                                    for: original, castNumber: number, notAt: answeredAsAnotherAt)
                                     ?? .unconfirmed(original)
                             },
                             locatePeer: locate,
@@ -4347,23 +4414,36 @@ public actor CastController {
     ///   「车机没回来」收场。记一笔 `cast.reconnect.held n= why=address_taken`，一次投屏只记头一回。
     ///
     /// 认的是这一次投屏认定的那一台：没人宣告、试连到的那一台在握手里报过编号的（`theReceiverSaidWhoItIs`），
-    /// 带着那个编号认。
+    /// 带着那个编号认。来问的这一行没有编号、这一次投屏认定了编号，就带上——**不看这一次投屏此刻记着的地址
+    /// 是不是来问的那个地址**：记着的地址跟着每一次去连的走（`SessionProgress`），来问的是上一次连上的那一台
+    /// （编排器记的），去连新地址没连上的那一回之后两边不一样。原来要两边一样才带，那一回之后的下一问就丢了
+    /// 编号、照没有编号的老地址去连。
+    ///
+    /// - Parameter notAt: 这一次投屏里答过「它就在这儿」、握上手却是别的接收端的那几个地址（编排器记着、每一回
+    ///   带来）。清单里宣告着它的编号的不止一行时（它换了地址，旧的那一条宣告还没撤）认不在这里面的那一行；
+    ///   都在里面照旧答头一行，编排器不去连。
     private func reconnectTarget(
-        for original: DiscoveredPeer, castNumber number: Int
+        for original: DiscoveredPeer, castNumber number: Int, notAt: Set<String> = []
     ) -> SessionCoordinator.ReconnectTarget {
         var wanted = original
         if original.identity == nil, let session = active, session.number == number {
             let known = session.progress.peer
-            if known.id == original.id, known.sinkID == original.sinkID, let identity = known.identity {
+            if known.sinkID == original.sinkID, let identity = known.identity {
                 wanted = DiscoveredPeer(
                     id: original.id, name: original.name, sinkID: original.sinkID, identity: identity,
                     origin: original.origin)
             }
         }
+        if let identity = wanted.identity {
+            let announced = state.receivers.candidates(for: wanted).filter { $0.identity == identity }
+            if let current = announced.first(where: { !notAt.contains($0.id) }) ?? announced.first {
+                return .connect(current)
+            }
+        }
         switch state.receivers.whereabouts(of: wanted) {
         case .here(let current):
-            let recognised = wanted.identity != nil && current.identity == wanted.identity
-            return recognised ? .connect(current) : .unconfirmed(current)
+            // 没有哪一行宣告着它的编号：原来那一行说不出是不是它。
+            return .unconfirmed(current)
         case .absent:
             return .unconfirmed(original)
         case .takenByAnother:
@@ -4673,6 +4753,7 @@ public actor CastController {
         heardStartsThatFailed = [:]
         waitsToBeHeard = nil
         usersAsk = nil
+        if let key = bluetoothAskIsFor { bluetoothAskTakenOverFor = key }
         bluetoothAskIsFor = nil
         bluetoothAskFailed = nil
         fetchingFirst = nil

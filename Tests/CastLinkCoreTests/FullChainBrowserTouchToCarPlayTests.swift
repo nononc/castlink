@@ -86,6 +86,10 @@ final class FullChainBrowserTouchToCarPlayTests: XCTestCase {
         let browser = VirtualCarBrowser(channel: channel)
         await browser.start()
         await browser.sendReady(decoder: "webcodecs")
+        // 头一幅画面到了浏览器再动手：新画面上屏之前的触摸接收端不转（照旧图点不算数），这里的每一下又只报
+        // 一次——压着负载跑的时候「准备好了」可能比那两帧画面先到，头一下按下就被丢了，等满 30 秒
+        // （压着 6 个空转进程 60 遍里有 22 遍）。
+        try await waitUntil("头一幅画面到了浏览器") { await !browser.videoFrames.isEmpty }
 
         /// 浏览器上报当前全部触点；随后等手机收到的最新触控报告变成预期的样子。
         func touch(_ points: String, expect state: String, _ what: String, line: UInt = #line) async throws {

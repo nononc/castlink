@@ -781,6 +781,11 @@ extension CastPresentation {
             }
             return receiverRow(for: car)
         }
+        // 这一行自己带着编号：说的就是它，不照同一个地址上的别的记录改认。它不在清单里、原来的地址上换了一台
+        // 的时候（另一台正在那儿投着，或者清单里另一台记着的车机挂着那个地址上的那一行），下面那两步照地址
+        // 找到的是那另一台——出过：在这一台的页面上改的热点、DPI、自动连接，点的「删除此车机」，都落到了
+        // 那另一台头上。
+        guard receiver.peer.identity == nil else { return nil }
         let shown = Self.wifiKey(for: receiver.peer)
         if let session = snapshot.session, session.peer.id == receiver.peer.id,
             session.peer.sinkID == receiver.peer.sinkID, session.peer.identity != nil,

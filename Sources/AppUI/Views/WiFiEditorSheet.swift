@@ -143,11 +143,15 @@ struct WiFiEditorSheet: View {
         run { await model.saveCarWiFi(save) }
     }
 
+    /// 存、清是要等的。等的工夫里这张表单为另一台重新打开了（`wifiEditorOpening` 变了）：回来的结果是上一台的，
+    /// 不拿它收起现在这一张、也不说现在这一张没存上。
     private func run(_ action: @escaping () async -> Bool) {
         busy = true
+        let opening = model.wifiEditorOpening
         Task {
             let succeeded = await action()
             busy = false
+            guard opening == model.wifiEditorOpening else { return }
             if succeeded { dismiss() } else { saveFailed = true }
         }
     }

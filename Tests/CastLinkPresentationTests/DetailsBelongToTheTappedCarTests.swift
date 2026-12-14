@@ -104,6 +104,80 @@ final class DetailsBelongToTheTappedCarTests: XCTestCase {
                 settingsOf: otherKey), "丙占了那个地址：这一页还是乙的，不给投丙的开始")
     }
 
+    /// 清单里记着乙和丙。乙不在，它原来的地址上宣告着的是丙：车机表里丙那一项挂着那个地址上的那一行。
+    private func withAnotherRememberedCarAtTheAddress(_ snapshot: inout CastSnapshot) {
+        snapshot.receivers.apply(.updated(Self.third), from: Self.easyConn)
+        let thirdKey = CastPresentation.wifiKey(for: Self.third)
+        snapshot.cars = [
+            CarEntry(
+                id: otherKey, name: Self.other.name, sinkID: Self.easyConn, remembered: true,
+                settingsKey: otherKey, phoneIsOnItsNetwork: false),
+            CarEntry(
+                id: thirdKey, name: Self.third.name, sinkID: Self.easyConn, remembered: true,
+                found: .network, receiver: ReceiverRow(peer: Self.third, isLastUsed: false),
+                settingsKey: thirdKey, phoneIsOnItsNetwork: true),
+        ]
+    }
+
+    /// 乙那一页带着乙的编号。乙原来的地址上现在是清单里记着的另一台（丙）：这一页名下的设置、「自动连接」
+    /// 和「删除此车机」认的还是乙的键。出过：照那个地址上挂着的那一台认成了丙——在乙的页面上点删除，删的
+    /// 是丙；改的热点、DPI、自动连接也是丙的。
+    func testManagementOnThePageStaysWithItsCarWhenARememberedCarTookItsAddress() async throws {
+        var (snapshot, _) = try await castingWithAnotherCarListed()
+        snapshot.session = nil
+        withAnotherRememberedCarAtTheAddress(&snapshot)
+
+        let opened = chinese.receiverDetails(openedFor: Self.other, in: snapshot)
+        XCTAssertFalse(opened.isListed, "前提：乙不在清单里，那个地址上是丙")
+        XCTAssertEqual(page(openedFor: Self.other, snapshot).settingsOf, otherKey, "热点、DPI 读写的是乙名下的")
+        let management = try XCTUnwrap(chinese.carManagement(about: opened.row, in: snapshot))
+        XCTAssertEqual(management.receiverKey, otherKey, "「自动连接」「删除此车机」认的是乙的键")
+        XCTAssertEqual(management.carName, Self.other.name)
+        XCTAssertTrue(management.canDelete, "乙没在投：删得了")
+    }
+
+    /// 同上，丙正在那个地址上投着：乙那一页还是乙的，「删除此车机」不因为丙在投就灰掉、也不指向丙。
+    func testManagementOnThePageStaysWithItsCarWhileAnotherCarIsCastAtItsOldAddress() async throws {
+        var (snapshot, _) = try await castingWithAnotherCarListed()
+        snapshot.session?.peer = Self.third
+        withAnotherRememberedCarAtTheAddress(&snapshot)
+        snapshot.cars[1].activity = .session(.presentNetwork)
+
+        let opened = chinese.receiverDetails(openedFor: Self.other, in: snapshot)
+        XCTAssertEqual(page(openedFor: Self.other, snapshot).settingsOf, otherKey)
+        let management = try XCTUnwrap(chinese.carManagement(about: opened.row, in: snapshot))
+        XCTAssertEqual(management.receiverKey, otherKey)
+        XCTAssertEqual(management.carName, Self.other.name)
+        XCTAssertTrue(management.canDelete, "投着的是丙，不是乙")
+    }
+
+    /// 那一行自己没有编号（试连到的），控制器在握手里认出了它是清单里的哪一台：照认出的那一台给——这条路
+    /// 照旧。
+    func testARowWithoutANumberIsStillManagedAsTheCarTheControllerRecognised() async throws {
+        var (snapshot, _) = try await castingWithAnotherCarListed()
+        let unnamed = DiscoveredPeer(
+            id: Self.third.id, name: "192.168.43.1", sinkID: Self.easyConn, origin: .probed)
+        snapshot.receivers.apply(.updated(unnamed), from: Self.easyConn)
+        snapshot.session?.peer = Self.third
+        let thirdKey = CastPresentation.wifiKey(for: Self.third)
+        snapshot.cars = [
+            CarEntry(
+                id: thirdKey, name: Self.third.name, sinkID: Self.easyConn, remembered: true,
+                found: .network, receiver: ReceiverRow(peer: unnamed, isLastUsed: false),
+                settingsKey: thirdKey, phoneIsOnItsNetwork: true, activity: .session(.presentNetwork))
+        ]
+        let row = ReceiverRow(peer: unnamed, isLastUsed: false)
+        XCTAssertEqual(
+            chinese.settingsCar(about: row, in: snapshot).map { CastPresentation.wifiKey(for: $0.peer) },
+            thirdKey)
+        XCTAssertEqual(chinese.carManagement(about: row, in: snapshot)?.receiverKey, thirdKey)
+        snapshot.session = nil
+        snapshot.cars[0].activity = .none
+        XCTAssertEqual(
+            chinese.carManagement(about: row, in: snapshot)?.receiverKey, thirdKey,
+            "没在投了：清单里那一台还挂着这一行，照它")
+    }
+
     /// 甲自己那一页：甲撤了宣告（实车连上两三秒就撤），那一页还是说这一次投屏，照样能停。
     func testThePageOfTheCarBeingCastCanStillStopItAfterTheCarLeavesTheList() async throws {
         var (snapshot, casting) = try await castingWithAnotherCarListed()

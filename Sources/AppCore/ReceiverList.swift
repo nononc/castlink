@@ -110,19 +110,34 @@ public struct ReceiverList: Sendable, Equatable {
 
     /// 先按身份找；找不到再看原来那一行。原来那一行上的算不算它：两头都有编号、编号不同才说得出不是；有一头
     /// 没有编号（没人宣告、试连到的，手填地址的）说不出来，照旧算它——是不是，连上之后它在握手里报了编号才知道。
+    ///
+    /// 可能是它的不止一行时（`candidates(for:)`）答的是头一行。
     public func whereabouts(of peer: DiscoveredPeer) -> Whereabouts {
-        if let identity = peer.identity,
-            let moved = rows.first(where: { $0.peer.sinkID == peer.sinkID && $0.peer.identity == identity })
-        {
-            return .here(moved.peer)
-        }
+        if let found = candidates(for: peer).first { return .here(found) }
         guard let atTheSameAddress = peers[Self.rowID(sink: peer.sinkID, peerID: peer.id)] else {
             return .absent
         }
-        if let wanted = peer.identity, let found = atTheSameAddress.identity, wanted != found {
-            return .takenByAnother(atTheSameAddress)
+        return .takenByAnother(atTheSameAddress)
+    }
+
+    /// 表里可能是这一台的那几行：先是宣告着它的编号的（照 `rows` 的先后），再是它原来的地址上说不出不是它的
+    /// 那一行（有一头没有编号）。
+    ///
+    /// 平常至多一行。不止一行的时候：同一个编号有两条宣告——它换了地址，旧的那一条还没撤，旧地址上答话的
+    /// 可能已经是另一台；或者它自己宣告出来了，原来的地址上另有一行没有编号的。要一行一行排除的（握上手
+    /// 发现不是它的那一行不再认）用这个，不用 `whereabouts(of:)`——那里只答头一行，头一行是旧的那一条的话，
+    /// 后面真的那一行永远轮不到。
+    public func candidates(for peer: DiscoveredPeer) -> [DiscoveredPeer] {
+        var found: [DiscoveredPeer] = []
+        if let identity = peer.identity {
+            found = rows.map(\.peer).filter { $0.sinkID == peer.sinkID && $0.identity == identity }
         }
-        return .here(atTheSameAddress)
+        if let atTheSameAddress = peers[Self.rowID(sink: peer.sinkID, peerID: peer.id)],
+            peer.identity == nil || atTheSameAddress.identity == nil
+        {
+            found.append(atTheSameAddress)
+        }
+        return found
     }
 
     private mutating func rebuild() {

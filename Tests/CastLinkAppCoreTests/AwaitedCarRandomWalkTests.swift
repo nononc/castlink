@@ -141,6 +141,146 @@ final class AwaitedCarRandomWalkTests: XCTestCase {
         await controller.stopDiscovery()
     }
 
+    /// 清单里可能是我的车的不止一行：它原来的地址上一行没有编号的、或者宣告着它的编号的，另两个地址上各一条
+    /// 宣告着它的编号的；各个地址上答话的是谁随时换（宣告是旧的、那里已经换了一台）。不管怎么排：
+    /// - 报别的编号的那几条会话一帧画面都没收到，「上次用的」始终是我的车；
+    /// - 清单里的行、车机表里的项，标识不重复；
+    /// - **不干等**：正等着它，清单里有一行可能是它、那个地址上答话的正是它、这一次等待里没在那一行上握到过
+    ///   别人——这时它该已经去投那一行了，不该还只是等着。出过：旧的那条宣告排在前面，握到过别人之后每一回
+    ///   还是只看那一行，后面真的那一行轮不到，一直等到点。
+    func testWhicheverRowIsStaleTheRealCarIsNotLeftWaiting() async throws {
+        for seed in 1...24 {
+            try await walkAmongSeveralRows(seed: UInt64(seed), steps: 40)
+        }
+    }
+
+    private enum Rows {
+        static let original = Cars.address
+        static let second = "192.168.43.91:10930"
+        static let third = "192.168.43.20:10930"
+        static let addresses = [original, second, third]
+        static func announced(at address: String) -> DiscoveredPeer {
+            DiscoveredPeer(id: address, name: "我的车", sinkID: HeldSink.sinkID, identity: "HU-MINE")
+        }
+        static func key(_ peer: DiscoveredPeer) -> String { "\(peer.id)|\(peer.identity ?? "")" }
+    }
+
+    private func walkAmongSeveralRows(seed: UInt64, steps: Int) async throws {
+        let world = World()
+        let sink = HeldSink(announcing: Cars.mine)
+        var environment = CastEnvironment(
+            runtime: world.runtime, sinks: [sink], sources: world.sources, store: world.store)
+        environment.carListProtocols = [HeldSink.sinkID]
+        let controller = CastController(environment)
+
+        // 先投成一次（握手里报的就是它的编号）：从此我的车是对上过的。再停掉、下线。
+        sink.sayIdentity(Cars.mine.identity)
+        await controller.startDiscovery()
+        try await waitUntil("我的车出现在清单里") { await controller.snapshot.receivers.rows.count == 1 }
+        await controller.cast(to: try unwrap(await controller.snapshot.receivers.rows.first))
+        try await waitUntil("内容源起来了") { world.captures.latestSource?.isStarted == true }
+        try await world.emitFrame(0)
+        try await waitUntil("正在出画面") { isStreaming(await controller.snapshot) }
+        await controller.stopCasting()
+        try await waitUntil("那一次拆完了") { sink.teardowns == 1 }
+        sink.report(.disappeared(id: Cars.address))
+        try await waitUntil("我的车下线了") { await controller.snapshot.receivers.rows.isEmpty }
+
+        var dice = Dice(state: seed &* 7919)
+        var trail: [String] = []
+        var frame = 1
+        // 各个地址上此刻答话的是谁；这一次等待里握到过别人的那几行；看过的会话数到第几条。
+        var answers: [String: String] = [:]
+        for address in Rows.addresses {
+            answers[address] = "HU-MINE"
+            sink.sayIdentity("HU-MINE", at: address)
+        }
+        var rejected: Set<String> = []
+        var sessionsSeen = sink.connects
+        for _ in 0..<steps {
+            switch dice.below(14) {
+            case 0, 1:
+                trail.append("等它")
+                let before = await controller.snapshot
+                // 这会儿没在等、也没在投：新的一次等待，握到过别人的那几行从头记。
+                if before.session == nil, before.awaitedReceiver?.state != .waiting { rejected = [] }
+                await controller.castWhenListed(Cars.mine)
+            case 2:
+                trail.append("原地址·没有编号的一行")
+                sink.report(.appeared(Cars.unnamed))
+            case 3, 4, 5:
+                let address = Rows.addresses[dice.below(3)]
+                trail.append("\(address)·宣告着它的编号")
+                sink.report(.appeared(Rows.announced(at: address)))
+            case 6:
+                let address = Rows.addresses[dice.below(3)]
+                trail.append("\(address)·下线")
+                sink.report(.disappeared(id: address))
+            case 7, 8:
+                let address = Rows.addresses[dice.below(3)]
+                let now = answers[address] == "HU-MINE" ? Cars.theirs : "HU-MINE"
+                answers[address] = now
+                sink.sayIdentity(now, at: address)
+                trail.append("\(address)·答话的换成\(now == "HU-MINE" ? "我的车" : "别的")")
+            case 9:
+                trail.append("不等了")
+                await controller.stopWaitingForReceiver()
+            case 10:
+                trail.append("停止")
+                await controller.stopCasting()
+            case 11:
+                let seconds = 1 + dice.below(25)
+                trail.append("过\(seconds)秒")
+                world.clock.advance(by: .seconds(Int64(seconds)))
+            default:
+                trail.append("出一帧")
+                if world.captures.latestSource?.isStarted == true {
+                    world.captures.latestCapture?.emit(ptsNanos: Int64(frame) * 33_333_333)
+                    frame += 1
+                }
+            }
+            await settle(controller)
+            let soFar = "种子 \(seed)，走到：\(trail.joined(separator: " → "))"
+            // 新建的会话里报别的编号的：记下是哪一行；一帧都不该收到。
+            while sessionsSeen < sink.connects {
+                sessionsSeen += 1
+                guard let made = sink.made(session: sessionsSeen), made.identity == Cars.theirs else {
+                    continue
+                }
+                rejected.insert(Rows.key(made.target))
+            }
+            for number in 1...max(1, sink.connects) {
+                guard let made = sink.made(session: number), made.identity == Cars.theirs else { continue }
+                XCTAssertEqual(
+                    sink.videoFrames(inSession: number).count, 0,
+                    "第 \(number) 条会话（连的是 \(made.target.id)）是别人的车，却收到了画面。\(soFar)")
+            }
+            let snapshot = await controller.snapshot
+            XCTAssertEqual(snapshot.lastReceiver?.identity, Cars.mine.identity, "上次用的被记成了别的。\(soFar)")
+            let rows = snapshot.receivers.rows
+            XCTAssertEqual(Set(rows.map(\.id)).count, rows.count, "清单里有两行同一个标识。\(soFar)")
+            XCTAssertEqual(Set(snapshot.cars.map(\.id)).count, snapshot.cars.count, "车机表里有两项同一个标识。\(soFar)")
+            guard snapshot.session == nil, snapshot.awaitedReceiver?.state == .waiting else { continue }
+            for row in rows.map(\.peer) {
+                let mightBeIt = row.identity == nil ? row.id == Rows.original : row.identity == "HU-MINE"
+                guard mightBeIt, answers[row.id] == "HU-MINE", !rejected.contains(Rows.key(row)) else {
+                    continue
+                }
+                XCTFail("清单里 \(row.id) 那一行就是它、没握到过别人，却还只是等着。\(soFar)")
+            }
+        }
+
+        await controller.stopCasting()
+        await controller.stopWaitingForReceiver()
+        await settle(controller)
+        let soFar = "种子 \(seed)，走完：\(trail.joined(separator: " → "))"
+        try await waitUntil("都拆完了。\(soFar)") { sink.teardowns == sink.connects }
+        let last = await controller.snapshot
+        XCTAssertNil(last.session, soFar)
+        XCTAssertNil(last.awaitedReceiver, soFar)
+        await controller.stopDiscovery()
+    }
+
     /// 握手里报别的编号的那几条会话：一帧都没收到；回数不超过开始等的回数的两倍（每一行一次等待里最多一次）。
     private func check(_ sink: HeldSink, waitsBegun: Int, _ soFar: String) throws {
         var strangers = 0

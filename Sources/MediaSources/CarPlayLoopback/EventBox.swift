@@ -212,8 +212,8 @@ struct TouchContactTable {
         return contacts.indices.first { !taken.contains($0) }
     }
 
-    /// 通道没了、喊停了：手指都当没按着。账不清（它是这一次投屏的，见 `takeTally`）；两根正同时按着的
-    /// 那一回到此为止，照样记进账里。
+    /// 喊停了：手指都当没按着，晾着的名单也清掉——下一场是另一位接收端来的手指。账不清（它是这一次投屏的，
+    /// 见 `takeTally`）；两根正同时按着的那一回到此为止，照样记进账里。
     mutating func reset() {
         closeSpan()
         contacts = Array(repeating: nil, count: contacts.count)
@@ -222,7 +222,7 @@ struct TouchContactTable {
         turnedAway = []
     }
 
-    /// 还按着的手指到此作废（换了一条事件通道；它们按下的那一份等通道等得过期了）：从这一刻起当它们没按着，
+    /// 还按着的手指到此作废（换了一条事件通道；通道没了；它们按下的那一份等通道等得过期了）：从这一刻起当它们没按着，
     /// 它们之后的移动、抬起都不理——到重新按下才再算。不这样的话，作废之后它接着一动，就被当成新按下的一指
     /// 报给手机：一下凭空按在半路上的触摸。
     ///
@@ -357,10 +357,15 @@ actor EventBox {
         /// 这一条说的是昼夜。换通道时没发完的不带过去：新通道的开场说的就是最新的昼夜，带过去手机会连着
         /// 收到两条。
         var saysNightMode = false
+        /// 这一条是触控报告的话：手机收到它之后，哪几个槽按着（位图）。别的命令为 nil。
+        var touchDown: UInt8?
     }
 
     /// 通道建好前排队的命令最多保留这么久、这么多条：只为跨过「画面已走、通道差几十毫秒才建好」
     /// 的短窗口，很久以前的操作不该在连上那一刻被回放。
+    ///
+    /// 触控报告两样都从严：条数超了、挤掉的是触控报告的，这一段触摸整个不算（`sendCommand`）；通道挂着却
+    /// 写不动、触控报告在队里排过了这个时限的，缓过来时也不回放（`voidTouchesThatWaitedTooLong`）。
     static let pendingLifetime = TimeSpan.seconds(3)
     static let maxPending = 64
 
@@ -374,6 +379,24 @@ actor EventBox {
     /// 触控报告是报给手机上哪一个 HID 设备的（最近一次 `sendTouch` 说的）：换通道时替还按着的手指说「都抬起
     /// 了」要用。
     private var touchDevice: String?
+    /// 手机在现在这条通道上最后收到的那份触控报告里，哪几个槽按着（位图；写成了的才算，见 `commandWritten`）。
+    /// 和手指的账（`touches`）不是一回事：账照的是排进来的每一下，这里照的是手机真的看到的。抬手排着还没写
+    /// 出去的时候，账上已经抬起了，手机看到的还是按着——换通道时照这一个说「都抬起了」。
+    private var phoneSawDown: UInt8 = 0
+    /// 写任务手上正写着的那一条是触控报告的话，它写成之后哪几个槽按着；手上没有、不是触控报告为 nil。
+    /// 卡在这一下里换通道的，它到没到手机说不准。
+    private var touchBeingWritten: UInt8?
+    /// 欠手机一声「都抬起了」：这一通里它在上一条通道上见过手指按着（或者可能见过），那条通道被顶掉了、断了，
+    /// 这一声还没在哪条通道上写成（没有通道可说；排着；正卡在发送里）。
+    /// 一通之内手机那头的手指跟着手机走、不跟着通道走：这一声没到之前它一直当它们按着。所以这当中
+    /// - 通道断了（`channelLost`），下一条还没来：记着，下一条挂上时说（`carriedOver`）；
+    /// - 通道又换了一条：新的那一条上还得说（`attach`）——上一条上的那一声跟着那条连接没了，而那时
+    ///   `phoneSawDown` 已经清了、正写着的那一份说的是「都抬起」，光看那两样会以为手机那头没有按着的；
+    /// - 排着的触控报告等过了点作废（`voidTouchesThatWaitedTooLong`）：这一声也在里面被拿掉了，得补回去——它
+    ///   不是几秒以前的操作。
+    /// 哪条通道上写成了任何一份触控报告（手机看到的就是那一份说的），这一通不在了（`hangUp`：手机那头这一通
+    /// 的触控设备跟着没了），或者喊停了（整个接收端收了），就不欠了。
+    private var allUpOwed = false
     /// 这一次投屏触控的账（见 `TouchContactTable.Tally`）：喊停时记一笔用，读它不用等。
     nonisolated let touchTallies = TouchTallyBox()
     /// 发出去的命令各是哪一类（见 `SentCommandLedger`）：读应答的那一头拿 CSeq 来对，读它不用等。
@@ -450,6 +473,10 @@ actor EventBox {
         let buffered = pending
         let attachNow = clock?.now()
         let replacing = self.transport != nil
+        // 旧通道上手机最后看到的有没有手指按着（写成了的那一份里按着的，或者正卡在发送里的那一份里按着的——
+        // 它到没到说不准，照到了办；还有欠着没写成的那一声「都抬起了」，`allUpOwed`：上一回换通道该说的在
+        // 旧通道上没写成，或者这一通的上一条通道断了、到现在才又有通道）。要在下面摘掉旧通道之前看。
+        let phoneMayHoldFingers = phoneSawDown != 0 || (touchBeingWritten ?? 0) != 0 || allUpOwed
         // 手指的账这里先不动：留着（之前没有通道）还是作废（换通道），下面 `carriedOver` 定。
         let previous = detach(keepingTouches: true)
         generation += 1
@@ -470,6 +497,7 @@ actor EventBox {
                         await self?.channelBroke(generation: current)
                         return
                     }
+                    await self?.commandWritten(generation: current)
                     ReceiverInterleaving.at(.commandSent)
                 }
             }
@@ -485,7 +513,9 @@ actor EventBox {
         if mainAudioTaken, let body = try? BinaryPlist.serialize(CarPlayModes.takeMainAudio()) {
             pending.append(Pending(body: body, key: nil, queuedAt: attachNow, kind: "modes"))
         }
-        pending.append(contentsOf: carriedOver(buffered, replacing: replacing, at: attachNow))
+        pending.append(
+            contentsOf: carriedOver(
+                buffered, replacing: replacing, phoneMayHoldFingers: phoneMayHoldFingers, at: attachNow))
         if !pending.isEmpty { wake?.yield(()) }
         ReceiverInterleaving.at(.eventBoxSwapped)
         await previous?.close()
@@ -498,28 +528,40 @@ actor EventBox {
     /// 手指的账没清——那几份触控报告是照它出的，清了的话挂上之后只动一根手指，报告里就只剩它一根。有一份
     /// 触控报告过期了的话（很久以前的操作不在连上那一刻回放），这一段触摸整个不算：排着的触控报告都不发，
     /// 还按着的手指作废（`TouchContactTable.cancelAll`）——只补后半段，手机看到的是凭空按在半路上的一指。
+    /// 这一通的上一条通道断了的时候手机见过手指按着的（`channelLost` 记下的 `allUpOwed`），在这一条上先说
+    /// 一声「都抬起了」，排在补发的前面。
     ///
     /// **换通道**（旧的那条还挂着、被这一条顶掉）：排着的是给旧连接的。
     /// - 对手机请求的应答不带：手机在新通道里会收到一条它没问过的应答。
     /// - 触控报告不带：迟到的触摸落在已经换了的画面上。换的那一刻还按着的手指作废，并在这条通道上明说一声
-    ///   「都抬起了」。
+    ///   「都抬起了」。**「还按着」照手机看到的算**（`phoneMayHoldFingers`），不只照手指的账：按下已经发到
+    ///   手机、抬手还排着没写出去的时候，账上它已经抬起了，排着的抬手又跟着旧连接作废——不说这一声，手机
+    ///   那头一直当它按着，直到下一次触摸。抬手写到了手机的不多说。
     /// - 昼夜不带（开场说的就是最新的）。别的（要关键帧、按键、主声音）没过期的照带。
-    private func carriedOver(_ buffered: [Pending], replacing: Bool, at now: Instant?) -> [Pending] {
+    private func carriedOver(
+        _ buffered: [Pending], replacing: Bool, phoneMayHoldFingers: Bool, at now: Instant?
+    ) -> [Pending] {
         func expired(_ item: Pending) -> Bool {
             guard let now, let queuedAt = item.queuedAt else { return false }
             return now.nanos - queuedAt.nanos > Self.pendingLifetime.nanos
         }
         var carried = buffered.filter { !$0.saysNightMode && !$0.raw && !expired($0) }
         let touchesAreStale = replacing || buffered.contains { $0.kind == Self.touchKind && expired($0) }
-        guard touchesAreStale else { return carried }
-        carried.removeAll { $0.kind == Self.touchKind }
-        let released = touches.cancelAll()
-        touchTallies.set(touches.tally)
+        var released: Data?
+        if touchesAreStale {
+            carried.removeAll { $0.kind == Self.touchKind }
+            released = touches.cancelAll()
+            touchTallies.set(touches.tally)
+        }
         // 手机在旧通道上见过它们按下：明说一声都抬起了，排在别的前面。等通道等过期的那一种手机从没见过，不说。
-        if replacing, let released, let device = touchDevice,
-            let body = try? BinaryPlist.serialize(Self.touchCommand(released, uuid: device))
+        let phoneHeldThem = phoneMayHoldFingers || (replacing && released != nil)
+        if phoneHeldThem, let device = touchDevice,
+            let body = try? BinaryPlist.serialize(
+                Self.touchCommand(released ?? CarPlayHID.touchReport([]), uuid: device))
         {
-            carried.insert(Pending(body: body, key: nil, queuedAt: now, kind: Self.touchKind), at: 0)
+            carried.insert(
+                Pending(body: body, key: nil, queuedAt: now, kind: Self.touchKind, touchDown: 0), at: 0)
+            allUpOwed = true
         }
         return carried
     }
@@ -543,23 +585,29 @@ actor EventBox {
         await hangUp(callsUpTo: call)
     }
 
-    /// 第 `call` 通电话和它之前的都不在了：摘掉挂在它们名下的事件通道、关掉连接，手指状态和没发完的命令
-    /// 清掉。之后来的命令照「通道还没建好」排队，下一通的事件连接挂上来时补发没过期的。本来就没挂着通道时
-    /// 什么都不动——排着队等第一条通道的命令留着。
+    /// 第 `call` 通电话和它之前的都不在了：摘掉挂在它们名下的事件通道、关掉连接，没发完的命令清掉，还按着
+    /// 的手指作废（`channelLost`）。之后来的命令照「通道还没建好」排队，下一通的事件连接挂上来时补发没过期
+    /// 的。本来就没挂着通道时排着的不动——排着队等第一条通道的命令留着。
+    ///
+    /// 欠手机的那一声「都抬起了」（`allUpOwed`）到此不欠了，挂没挂着通道都一样：那是这一通里的事，手机那头
+    /// 这一通的触控设备跟着这一通没了，下一通从没有手指按着起。手机挂断时事件连接和控制连接谁先读到头没有
+    /// 准：事件连接先到头的话那一声已经记上了（`channelBroke`），在这里勾掉——两种先后下一通听到的一样。
     ///
     /// **挂着的是更新的一通的通道时不动。** 来摘的是控制连接自己的任务，从「这一通被顶掉了 / 结束了」到
     /// 「来摘通道」之间隔着挂起点；这段工夫里新的一通可能已经验证完、它的事件连接也挂上了。不认是哪一通的
     /// 话，晚到的这一下摘掉的是新一通的通道——触控、按键、要关键帧从此都发不出去，而且没有任何报错，
     /// 直到下一次重连。挂的时候没说归哪一通的（`attach` 的 `call` 没给），照旧一律摘。
     private func hangUp(callsUpTo call: Int) async {
-        guard transport != nil else { return }
+        // 最近挂过的那条通道（还挂着，或者已经断了）是更新的一通的：不是来摘它的。
         if let attachedCall, attachedCall > call { return }
-        let dropped = detach()
+        allUpOwed = false
+        guard transport != nil else { return }
+        let dropped = channelLost(owingTheAllUp: false)
         ReceiverInterleaving.at(.eventBoxDetached)
         await dropped?.close()
     }
 
-    /// 第 `generation` 次挂上的那条连接读到头了（手机关了事件通道）：摘掉它。已经被换掉的不算。
+    /// 第 `generation` 次挂上的那条连接读到头了（手机关了事件通道）：摘掉它。已经被换掉的、已经摘掉的不算。
     func channelEnded(generation: Int) async {
         await channelBroke(generation: generation)
     }
@@ -574,33 +622,70 @@ actor EventBox {
 
     /// 命令入队。通道尚未建立时先排队（与画面流互不等待），attach 时按序补发未过期的；
     /// 队列只在条数超限时丢最旧。`wake` 为空（未 attach）时只排队、不唤醒写任务。
-    func sendCommand(_ plist: BinaryPlist.Value, coalescing: Coalescing = .none) {
+    /// - Parameter touchDown: 这一条是触控报告的话，手机收到它之后哪几个槽按着（`Pending.touchDown`）。
+    func sendCommand(_ plist: BinaryPlist.Value, coalescing: Coalescing = .none, touchDown: UInt8? = nil) {
         // 喊停之后来的命令直接丢：留着的话会在下一次启动、通道建好时被回放。
         guard !closed, let body = try? BinaryPlist.serialize(plist) else { return }
         let now = clock?.now()
         let kind = SentCommandLedger.kind(of: plist)
         switch coalescing {
         case .none:
-            pending.append(Pending(body: body, key: nil, queuedAt: now, kind: kind))
+            pending.append(Pending(body: body, key: nil, queuedAt: now, kind: kind, touchDown: touchDown))
         case .replaceLast(let key):
             if let last = pending.indices.last, pending[last].key == key {
                 pending[last].body = body
                 pending[last].queuedAt = now
+                pending[last].touchDown = touchDown
                 return
             }
-            pending.append(Pending(body: body, key: key, queuedAt: now, kind: kind))
+            pending.append(Pending(body: body, key: key, queuedAt: now, kind: kind, touchDown: touchDown))
         case .startAnew(let key):
-            pending.append(Pending(body: body, key: key, queuedAt: now, kind: kind))
+            pending.append(Pending(body: body, key: key, queuedAt: now, kind: kind, touchDown: touchDown))
         case .unique(let key):
             if pending.contains(where: { $0.key == key }) { return }
-            pending.append(Pending(body: body, key: key, queuedAt: now, kind: kind))
+            pending.append(Pending(body: body, key: key, queuedAt: now, kind: kind, touchDown: touchDown))
         }
         // 仅在未 attach（无通道可消费）时限制积压条数——避免手机连上前命令无界堆积；
         // attach 之后由单写任务持续排空，不在这里丢命令（否则一口气来 300 条会被截掉）。
         if wake == nil, pending.count > Self.maxPending {
-            pending.removeFirst(pending.count - Self.maxPending)
+            let over = pending.count - Self.maxPending
+            let losesATouch = pending.prefix(over).contains { $0.kind == Self.touchKind }
+            pending.removeFirst(over)
+            // 挤掉的里面有触控报告：这一段触摸缺了头，后面的照发的话手机看到的是凭空按在半路上的一指。
+            // 整段不算（规矩同 `carriedOver` 里过期的那一种）。手机还没见过它，不用说什么。
+            if losesATouch { voidQueuedTouches() }
         }
         wake?.yield(())
+    }
+
+    /// 排着的这一段触摸不算了（缺了头、排得太久）：排着的触控报告都不发，还按着的手指作废——它们之后的移动、
+    /// 抬起都不理，到重新按下才再算（`TouchContactTable.cancelAll`）。别的命令不动。
+    private func voidQueuedTouches() {
+        pending.removeAll { $0.kind == Self.touchKind }
+        _ = touches.cancelAll()
+        touchTallies.set(touches.tally)
+    }
+
+    /// 写任务来取下一条时，队头是一份排了超过 `pendingLifetime` 的触控报告（这条通道写不动了好一阵，刚缓
+    /// 过来）：很久以前的操作不在这一刻回放，这一段触摸整个不算（`voidQueuedTouches`）。手机在这条通道上
+    /// 见过手指按着的（`phoneSawDown`——写任务手上这时没有在写的，它说的就是手机此刻看到的），先说一声都
+    /// 抬起了：不说它那头一直当它们按着。换通道时该说的那一声还排着没写成的（`allUpOwed`）也一样——它刚
+    /// 跟着排着的那些一起被拿掉了，补回去。别的命令（按键、要关键帧）排了多久都照发。
+    ///
+    /// 队头是触控报告才去看钟：别的命令（要关键帧、按键）出队时不问「现在几点」——问钟的地方多一处，先后就多
+    /// 一种（`KeyframeChaserTests` 拿「下一位来问钟的」认「有一条命令正在入队」，出队也问的话会被它认错）。
+    private func voidTouchesThatWaitedTooLong() {
+        guard let head = pending.first, head.kind == Self.touchKind, let queuedAt = head.queuedAt,
+            let now = clock?.now(), now.nanos - queuedAt.nanos > Self.pendingLifetime.nanos
+        else { return }
+        voidQueuedTouches()
+        // 手机在这条通道上见过手指按着，或者换通道时欠着的那一声还没写成（刚才一并拿掉了）：说一声都抬起了。
+        guard phoneSawDown != 0 || allUpOwed, let device = touchDevice,
+            let body = try? BinaryPlist.serialize(
+                Self.touchCommand(CarPlayHID.touchReport([]), uuid: device))
+        else { return }
+        pending.insert(
+            Pending(body: body, key: nil, queuedAt: now, kind: Self.touchKind, touchDown: 0), at: 0)
     }
 
     /// 车机那头的昼夜变了。记下最新的；事件通道挂着就马上告诉手机（一次切换一条，不合并：昼夜是低频的离散
@@ -650,7 +735,8 @@ actor EventBox {
         let key = "\(Self.touchMoveKey)\(update.downMask)"
         let coalescing: Coalescing =
             !update.pureMove ? .none : update.keepsPrevious ? .startAnew(key) : .replaceLast(key)
-        sendCommand(Self.touchCommand(update.report, uuid: uuid), coalescing: coalescing)
+        sendCommand(
+            Self.touchCommand(update.report, uuid: uuid), coalescing: coalescing, touchDown: update.downMask)
     }
 
     /// 喊停：关掉通道。之后到下一次 `open()` 之前，再来的连接当场关掉、再来的命令丢掉。
@@ -664,12 +750,20 @@ actor EventBox {
     /// 待发命令数（诊断/测试用）。
     var pendingCount: Int { pending.count }
 
+    /// 排着的都交给写任务了，它手上也没有哪一份触控报告还没写完（**给用例用**）：这时「手机最后看到的」
+    /// 已经照写成了的那一份记好了。发送在写任务那一头返回、和这里记上之间隔着一步，用例看到连接上多了一帧
+    /// 就去换通道的话，记没记上看运气。
+    var touchWritesAreSettled: Bool { pending.isEmpty && touchBeingWritten == nil }
+
     // MARK: - 私有
 
     /// 写任务取下一条：出队时才编 CSeq，保证线上 CSeq 连续（被合并掉的命令不占号）。
     private func dequeue(generation: Int) -> Data? {
-        guard generation == self.generation, wake != nil, !pending.isEmpty else { return nil }
+        guard generation == self.generation, wake != nil else { return nil }
+        voidTouchesThatWaitedTooLong()
+        guard !pending.isEmpty else { return nil }
         let next = pending.removeFirst()
+        touchBeingWritten = next.touchDown
         if next.raw { return next.body }
         let body = next.body
         cseq += 1
@@ -684,23 +778,60 @@ actor EventBox {
         return frame
     }
 
-    private func channelBroke(generation: Int) async {
+    /// 写任务手上那一条写成了（发送返回了）：是触控报告的话，手机现在看到的就是它说的那几个槽按着。
+    /// 已经被换掉的通道上晚回来的不算。
+    private func commandWritten(generation: Int) {
         guard generation == self.generation else { return }
-        let dropped = detach()
+        if let down = touchBeingWritten {
+            phoneSawDown = down
+            // 手机现在看到的就是这一份说的：换通道时欠它的那一声不欠了。
+            allUpOwed = false
+        }
+        touchBeingWritten = nil
+    }
+
+    private func channelBroke(generation: Int) async {
+        // 已经摘掉了的不再摘一遍：摘通道时关连接，那条连接的读循环被关醒、随后来说「到头了」——代次还是它的
+        // （下一条没挂上之前不变）。再摘一遍，这当中排进来等下一条通道的命令、按下的手指就都清掉了。
+        guard generation == self.generation, transport != nil else { return }
+        let dropped = channelLost(owingTheAllUp: true)
         ReceiverInterleaving.at(.eventBoxDetached)
         await dropped?.close()
+    }
+
+    /// 挂着的通道没了，这一场还在（这一通结束了、被新的一通顶掉了；手机关了事件连接；写不出去断了）：摘掉它，
+    /// 返回待关闭的连接。和换通道（`carriedOver`）一个规矩，只是下一条通道还没来：
+    /// - 这一刻还按着的手指作废——它们之后的移动、抬起都不理，到重新按下才再算（`TouchContactTable.cancelAll`）。
+    ///   把手指的账整个清掉的话，还按着的那根接着一动就被当成新按下的一指、排进队里，下一条通道挂上时发给
+    ///   手机：凭空按在半路上的一指，随后它一抬，手机看到的是在那里点了一下。手机重拨走的正是这条路——新的
+    ///   一通验证通过先摘旧通道（`callTookOver`），它的事件连接随后才到。
+    /// - 这一通还在的（断的只是事件连接，`owingTheAllUp`）：手机在这条通道上见过手指按着的（照 `attach` 里
+    ///   那三样算），欠它一声「都抬起了」，它重连事件口时说——不说它就一直当它们按着，直到下一次触摸。
+    private func channelLost(owingTheAllUp: Bool) -> (any Transport)? {
+        let phoneMayHoldFingers = phoneSawDown != 0 || (touchBeingWritten ?? 0) != 0 || allUpOwed
+        let dropped = detach(keepingTouches: true)
+        _ = touches.cancelAll()
+        touchTallies.set(touches.tally)
+        allUpOwed = owingTheAllUp && phoneMayHoldFingers
+        return dropped
     }
 
     /// 同步摘除当前通道的全部状态（不跨 await，避免 actor 重入时新旧状态交错），
     /// 返回待关闭的旧连接。
     ///
-    /// - Parameter keepingTouches: 手指的账留着不清（`attach` 这样叫：留还是作废由 `carriedOver` 定）。
+    /// - Parameter keepingTouches: 手指的账留着不清（`attach` 这样叫：留还是作废由 `carriedOver` 定；
+    ///   `channelLost` 也这样叫，它自己把还按着的作废）。不留的只有喊停（`close`）：整个清掉。
     private func detach(keepingTouches: Bool = false) -> (any Transport)? {
         wake?.finish()
         wake = nil
         writer?.cancel()
         writer = nil
         pending.removeAll()
+        // 手机在这条通道上看到过什么：摘掉就清（`attach`、`channelLost` 摘之前已经看过，该在下一条通道上说的
+        // 它们接着会重新记上；喊停的不欠）。
+        phoneSawDown = 0
+        touchBeingWritten = nil
+        allUpOwed = false
         if !keepingTouches { touches.reset() }
         // 两指正同时按着的那一回到这里算完了（见 `TouchContactTable.reset`）：账变了，抄一份出去。
         touchTallies.set(touches.tally)

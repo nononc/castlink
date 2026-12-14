@@ -71,14 +71,49 @@ fi
     # 启动 App：真的 simctl 启动成了打一行「<包名>: <进程号>」。这里的「App」是一个睡着的进程（号记在
     # FAKE_APP_PIDS 里，用例收场时收掉）；FAKE_APP_GONE 时报的是一个已经退出、收过尸的进程的号（一启动就崩了）；
     # FAKE_LAUNCH_SAYS_NOTHING 时什么都不打。
+    # FAKE_STATE：那一台在清单里的状态（`Booting`、`Shutting Down`、`Creating`……）。FAKE_STATE_THEN 给了的话，
+    # 清单被要过 FAKE_STATE_LISTS 回之后换成它（过渡态停稳了）。
+    # `list devices -j`：那一台「上一次启动」的时刻（lastBootedAt）——FAKE_LAST_BOOTED 给了就是它；不然是假的
+    # bootstatus 上一回真的启动它时记在 FAKE_BOOTED 里的；都没有就不带这一项。前后各摆一台别的，时刻不一样。
     "xcrun": f"""#!/bin/bash
 echo "$*" >> "$FAKE_XCRUN_LOG"
 state() {{
-    if [ "$1" = "{UDID}" ] && [ -n "${{FAKE_STATE:-}}" ]; then echo "$FAKE_STATE"
+    if [ "$1" = "{UDID}" ] && [ -n "${{FAKE_STATE:-}}" ]; then
+        lists=$(grep -c '^simctl list devices available$' "$FAKE_XCRUN_LOG")
+        if [ -n "${{FAKE_STATE_THEN:-}}" ] && [ "$lists" -gt "${{FAKE_STATE_LISTS:-1}}" ]; then echo "$FAKE_STATE_THEN"
+        else echo "$FAKE_STATE"; fi
     elif [ "$1" = "${{FAKE_ALREADY_ON:-}}" ]; then echo Booted
     else echo Shutdown; fi
 }}
-if [ "$1 $2 $3 $4" = "simctl list devices available" ]; then
+if [ "$1 $2 $3 $4" = "simctl list devices -j" ]; then
+    booted="${{FAKE_LAST_BOOTED:-$(cat "${{FAKE_BOOTED:-/nowhere}}" 2> /dev/null)}}"
+    echo '{{'
+    echo '  "devices" : {{'
+    echo '    "com.apple.CoreSimulator.SimRuntime.iOS-26-5" : ['
+    echo '      {{'
+    echo '        "lastBootedAt" : "2031-01-01T00:00:00Z",'
+    echo '        "dataPath" : "\\/Users\\/dev\\/Library\\/Developer\\/CoreSimulator\\/Devices\\/{OTHER_UDID}\\/data",'
+    echo '        "udid" : "{OTHER_UDID}",'
+    echo '        "state" : "Shutdown",'
+    echo '        "name" : "iPhone 17 Pro"'
+    echo '      }},'
+    echo '      {{'
+    [ -z "$booted" ] || echo '        "lastBootedAt" : "'"$booted"'",'
+    echo '        "dataPath" : "\\/Users\\/dev\\/Library\\/Developer\\/CoreSimulator\\/Devices\\/{UDID}\\/data",'
+    echo '        "udid" : "{UDID}",'
+    echo '        "isAvailable" : true,'
+    echo '        "state" : "Booted",'
+    echo '        "name" : "iPhone 17e"'
+    echo '      }},'
+    echo '      {{'
+    echo '        "udid" : "{NEW_UDID}",'
+    echo '        "name" : "iPhone 16",'
+    echo '        "lastBootedAt" : "2019-06-01T00:00:00Z"'
+    echo '      }}'
+    echo '    ]'
+    echo '  }}'
+    echo '}}'
+elif [ "$1 $2 $3 $4" = "simctl list devices available" ]; then
     echo "== Devices =="
     echo "-- iOS 16.4 --"
     echo "    iPhone 16 ({OLD_UDID}) ($(state {OLD_UDID}))"
@@ -89,6 +124,10 @@ if [ "$1 $2 $3 $4" = "simctl list devices available" ]; then
     echo "    iPhone 17 Pro ({OTHER_UDID}) ($(state {OTHER_UDID}))"
 elif [ "$1 $2" = "simctl bootstatus" ]; then
     # FAKE_USER_BACK_AT_BOOT：启动的当中用户回来了；FAKE_BOOT_SECONDS：启动要多久；FAKE_BOOT_CODE：启动的退出码。
+    # 清单里它关着的才是真的启动一回：记下这一刻（`list devices -j` 的 lastBootedAt）。本来开着的不算。
+    if [ -n "${{FAKE_BOOTED:-}}" ] && [ "$(state "$3")" = Shutdown ]; then
+        date -u '+%Y-%m-%dT%H:%M:%SZ' > "$FAKE_BOOTED"
+    fi
     [ -z "${{FAKE_USER_BACK_AT_BOOT:-}}" ] || : > "$FAKE_USER_BACK"
     sleep "${{FAKE_BOOT_SECONDS:-0}}"
     exit "${{FAKE_BOOT_CODE:-0}}"
@@ -163,7 +202,20 @@ class MacSimTrialTests(unittest.TestCase):
         self.out = os.path.join(self.home, "castlink-setup", "sim-trial")
         self.calls = os.path.join(self.root, "xcrun.log")
         self.apps = os.path.join(self.root, "app-pids")
+        self.booted = os.path.join(self.root, "booted-at")
+        self.mark = os.path.join(self.out, f"started-{UDID}")
         self.addCleanup(self.stop_the_fake_apps)
+
+    def write_mark(self, asked):
+        """留一个「这个脚本启动的」记号：`asked` 是那一遍叫它启动的时刻（自 1970 年的秒数）；None 是老版本留下的空记号。"""
+        os.makedirs(self.out, exist_ok=True)
+        with open(self.mark, "w", encoding="utf-8") as mark:
+            if asked is not None:
+                mark.write(f"asked={asked}\n")
+
+    @staticmethod
+    def utc(epoch):
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(epoch))
 
     def stop_the_fake_apps(self):
         """假的「App」是睡着的进程：用例收场时收掉，不留到十分钟后自己醒。"""
@@ -183,6 +235,7 @@ class MacSimTrialTests(unittest.TestCase):
             "PLIST_BUDDY": os.path.join(self.bin, "PlistBuddy"),
             "FAKE_XCRUN_LOG": self.calls,
             "FAKE_APP_PIDS": self.apps,
+            "FAKE_BOOTED": self.booted,
         }
         environment.update(settings)
         # 输出写到文件里：脚本后台那只看门的还要再转一圈才收，接着管道的话这里就得陪它等。
@@ -623,14 +676,86 @@ class MacSimTrialTests(unittest.TestCase):
 
     # MARK: 那台模拟器归不归这一遍收
 
-    def test_a_simulator_in_any_state_but_on_is_this_trials_to_start_and_shut_down(self):
+    def test_a_simulator_that_is_starting_or_stopping_and_never_settles_is_left_alone(self):
+        # 有人正在启动它、关它、建它（不是这一遍动的），等了也没停稳：不做——不启动、不换设置、不装、不关，
+        # 也不留「这个脚本启动的」记号。早先除了「开着」之外的状态都算这一遍的：照样启动、试完关掉。
         for state in ("Shutting Down", "Booting", "Creating"):
             with self.subTest(state):
-                code, said, called = self.trial(APP_WAIT="1", FAKE_STATE=state)
+                code, said, called = self.trial(
+                    APP_WAIT="1", FAKE_STATE=state, SETTLE_WAIT="2", CONTENT_SIZE="extra-large")
+                self.assertEqual(code, 3, said)
+                self.assertIn("没停稳：不做", said)
+                self.assertEqual([call for call in called if not call.startswith("simctl list ")], [], called)
+                self.assertEqual([name for name in os.listdir(self.out) if name.startswith("started-")], [])
+                os.remove(self.calls)
+
+    def test_a_simulator_that_finishes_shutting_down_or_being_created_is_then_this_trials_to_start(self):
+        for state in ("Shutting Down", "Creating"):
+            with self.subTest(state):
+                code, said, called = self.trial(
+                    APP_WAIT="1", FAKE_STATE=state, FAKE_STATE_THEN="Shutdown", FAKE_STATE_LISTS="1")
                 self.assertEqual(code, 0, said)
                 self.assertNotIn("本来就开着", said)
-                self.assertIn(f"开始：iPhone 17e，iOS 26.0（{UDID}）", said)
                 self.assertIn(f"simctl shutdown {UDID}", called)
+                self.assertFalse(os.path.exists(self.mark), "关了，记号收掉")
+                os.remove(self.calls)
+
+    def test_a_simulator_someone_else_is_starting_is_used_once_it_is_on_but_never_shut_down_or_changed(self):
+        code, said, called = self.trial(
+            APP_WAIT="1", FAKE_STATE="Booting", FAKE_STATE_THEN="Booted", FAKE_STATE_LISTS="1")
+        self.assertEqual(code, 0, said)
+        self.assertIn("这台模拟器本来就开着：试完不关它，只把 App 停掉", said)
+        self.assertEqual([call for call in called if call.startswith("simctl shutdown")], [], called)
+        self.assertEqual(called.count(f"simctl terminate {UDID} com.example.castlink"), 1)
+        self.assertFalse(os.path.exists(self.mark))
+        os.remove(self.calls)
+        # 要换字号的：不替它换，直接退出，什么都不碰。
+        code, said, called = self.trial(
+            APP_WAIT="1", CONTENT_SIZE="extra-large", FAKE_STATE="Booting", FAKE_STATE_THEN="Booted",
+            FAKE_STATE_LISTS="1")
+        self.assertEqual(code, 2, said)
+        self.assertEqual([call for call in called if not call.startswith("simctl list ")], [], called)
+
+    def test_a_mark_only_counts_for_the_boot_it_was_written_for(self):
+        # 上一遍留下了记号（没收场）。那之后别人把它关了又开、它上一次启动在记号之前、清单里说不出它几时启动的：
+        # 这一回开机都不是这个脚本叫的——不关它，对不上的记号拿掉。早先记号在、它开着就算自己的，试完关掉。
+        asked = int(time.time()) - 7200
+        cases = (
+            ("那之后一小时又启动过", self.utc(asked + 3600)), ("超出时限一秒", self.utc(asked + 901)),
+            ("上一次启动在记号之前", self.utc(asked - 60)), ("清单里没有上一次启动的时刻", None),
+            ("时刻不是世界时写法", self.utc(asked + 10).replace("Z", "+08:00")),
+        )
+        for why, booted in cases:
+            with self.subTest(why):
+                self.write_mark(asked)
+                settings = {} if booted is None else {"FAKE_LAST_BOOTED": booted}
+                code, said, called = self.trial(APP_WAIT="1", FAKE_ALREADY_ON=UDID, **settings)
+                self.assertEqual(code, 0, said)
+                self.assertIn("这台模拟器本来就开着：试完不关它，只把 App 停掉", said)
+                self.assertNotIn("上一遍试验启动的", said)
+                self.assertEqual([call for call in called if call.startswith("simctl shutdown")], [], called)
+                self.assertFalse(os.path.exists(self.mark), "对不上的记号拿掉")
+                os.remove(self.calls)
+
+    def test_a_mark_that_does_not_say_when_it_was_written_proves_nothing(self):
+        # 老版本留下的空记号：说不出是哪一回开机的。
+        self.write_mark(None)
+        code, said, called = self.trial(
+            APP_WAIT="1", FAKE_ALREADY_ON=UDID, FAKE_LAST_BOOTED=self.utc(int(time.time())))
+        self.assertEqual(code, 0, said)
+        self.assertEqual([call for call in called if call.startswith("simctl shutdown")], [], called)
+        self.assertFalse(os.path.exists(self.mark))
+
+    def test_the_window_in_which_a_boot_counts_as_this_scripts_can_be_set(self):
+        asked = int(time.time()) - 7200
+        for window, booted, ours in (("60", asked + 60, True), ("60", asked + 61, False), (None, asked + 900, True)):
+            with self.subTest(f"{window} {booted - asked}"):
+                self.write_mark(asked)
+                settings = {} if window is None else {"BOOT_WINDOW": window}
+                code, said, called = self.trial(
+                    APP_WAIT="1", FAKE_ALREADY_ON=UDID, FAKE_LAST_BOOTED=self.utc(booted), **settings)
+                self.assertEqual(code, 0, said)
+                self.assertEqual(f"simctl shutdown {UDID}" in called, ours, called)
                 os.remove(self.calls)
 
     def test_a_stale_mark_on_a_simulator_that_is_off_changes_nothing(self):
@@ -645,13 +770,14 @@ class MacSimTrialTests(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.out, f"started-{UDID}")))
         self.assertTrue(os.path.exists(os.path.join(self.out, f"started-{OTHER_UDID}")), "另一台的记号不归这一遍管")
 
-    def test_a_trial_cut_off_midway_leaves_its_mark_and_the_next_one_shuts_the_simulator_down(self):
-        # ssh 断了：这一遍连同它的看门一起没了，收场没走到。记号留着；下一遍看到那一台开着、认得出，试完关掉。
+    def cut_short(self, **settings):
+        """跑一遍，走到启动 App 之后连同它的看门一起掐掉（ssh 断了）：收场没走到。"""
         environment = {
             "PATH": self.bin + os.pathsep + os.environ["PATH"], "HOME": self.home,
             "PLIST_BUDDY": os.path.join(self.bin, "PlistBuddy"), "FAKE_XCRUN_LOG": self.calls,
-            "FAKE_APP_PIDS": self.apps, "APP_WAIT": "60",
+            "FAKE_APP_PIDS": self.apps, "FAKE_BOOTED": self.booted, "APP_WAIT": "60",
         }
+        environment.update(settings)
         with open(os.path.join(self.root, "cut.txt"), "w", encoding="utf-8") as output:
             running = subprocess.Popen(
                 ["bash", SCRIPT, "/nowhere/CastLink.app", "iPhone 17e"], env=environment, stdout=output,
@@ -668,14 +794,28 @@ class MacSimTrialTests(unittest.TestCase):
         finally:
             os.killpg(running.pid, signal.SIGKILL)
             running.wait()
-        self.assertTrue(os.path.exists(os.path.join(self.out, f"started-{UDID}")), "没收场：记号留着")
         os.remove(self.calls)
+
+    def test_a_trial_cut_off_midway_leaves_its_mark_and_the_next_one_shuts_the_simulator_down(self):
+        # ssh 断了：这一遍连同它的看门一起没了，收场没走到。记号留着（里面记着几时叫它启动的）；下一遍看到那一台
+        # 开着、它上一次启动就是那一刻：认得出，试完关掉。
+        self.cut_short()
+        self.assertTrue(os.path.exists(self.mark), "没收场：记号留着")
+        with open(self.mark, encoding="utf-8") as mark:
+            written = mark.read()
+        self.assertRegex(written, r"^asked=\d+\n$")
+
+        # 下一遍又被掐了：记号还是原来那一个（它开着，这一遍没有再启动它——改写的话就对不上那一回开机了）。
+        time.sleep(1.1)
+        self.cut_short(FAKE_ALREADY_ON=UDID)
+        with open(self.mark, encoding="utf-8") as mark:
+            self.assertEqual(mark.read(), written)
 
         code, said, called = self.trial(APP_WAIT="1", FAKE_ALREADY_ON=UDID)
         self.assertEqual(code, 0, said)
         self.assertIn("这台模拟器是上一遍试验启动的、没收场：这一遍试完关掉", said)
         self.assertIn(f"simctl shutdown {UDID}", called)
-        self.assertFalse(os.path.exists(os.path.join(self.out, f"started-{UDID}")))
+        self.assertFalse(os.path.exists(self.mark))
 
     def test_whatever_goes_wrong_on_a_simulator_that_was_already_on_it_is_never_shut_down(self):
         cases = (
@@ -748,11 +888,13 @@ class MacSimTrialTests(unittest.TestCase):
     def test_a_simulator_left_on_by_a_trial_that_was_cut_short_is_shut_down_by_the_next(self):
         # 上一遍启动了这台模拟器、没走到收场就被掐了（ssh 断了）：留下「是这个脚本启动的」记号。下一遍看到它开着、
         # 记号在：是自己留下的，试完照样关——不然它一直开着，没有人收。
-        os.makedirs(self.out)
-        with open(os.path.join(self.out, f"started-{UDID}"), "w", encoding="utf-8"):
-            pass
-        code, said, called = self.trial(APP_WAIT="1", FAKE_ALREADY_ON=UDID)
+        # 认得出靠的是时刻对得上：记号里记着几时叫它启动的，清单里它上一次启动就在那之后不久。
+        asked = int(time.time()) - 7200
+        self.write_mark(asked)
+        code, said, called = self.trial(
+            APP_WAIT="1", FAKE_ALREADY_ON=UDID, FAKE_LAST_BOOTED=self.utc(asked + 200))
         self.assertEqual(code, 0, said)
+        self.assertIn("这台模拟器是上一遍试验启动的、没收场：这一遍试完关掉", said)
         self.assertIn(f"simctl shutdown {UDID}", called)
         self.assertFalse(os.path.exists(os.path.join(self.out, f"started-{UDID}")), "关了，记号收掉")
 

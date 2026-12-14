@@ -280,6 +280,38 @@ final class StuckSendTests: XCTestCase {
         try await runMatrix(.stop, bound: 1)
     }
 
+    /// 最后一幅画面卡在发送里的时候收场：三处的数对得上——亿连收场的那一笔总账（`easyconn.pulls` 的
+    /// `written` / `writeFailed`）、编排器记的这条会话送出去多少（`session.sent`，界面上最后看到的「已发送」
+    /// 「丢帧」就是它）。
+    ///
+    /// 出过的事：收尾一开头就记了总账，那时卡着的那一幅还在发送里——既没算写成也没算没写成；等收尾把视频口
+    /// 关了、那一下发送落了地（被打断，算没写成），`session.sent` 里多出来一幅，总账里没有。
+    func testTheClosingTotalsAgreeWhenTheLastPictureWasStuckInTheWrite() async throws {
+        for (holder, stall) in Self.cells() where holder != .audioWriter {
+            let what = "\(stall.rawValue)，\(holder.rawValue)，收场"
+            let rig = try await startCast(seed: 7, liveness: .seconds(30))
+            try await jam(rig, holder: holder, stall: stall, what)
+            rig.run.cancel()
+            await rig.source.stop()
+            let (run, notes) = (rig.run, rig.world.notes)
+            try await waitUntil("\(what)：收了尾", timeoutSeconds: 10) { run.isDone }
+            try await waitUntil("\(what)：两笔都记了", timeoutSeconds: 10) {
+                !notes.notes(about: "easyconn.pulls").isEmpty && !notes.notes(about: "session.sent").isEmpty
+            }
+            XCTAssertEqual(notes.notes(about: "easyconn.pulls").count, 1, "\(what)：总账只记一笔")
+            let pulls = try XCTUnwrap(notes.notes(about: "easyconn.pulls").last)
+            let sent = try XCTUnwrap(notes.notes(about: "session.sent").last)
+            let number = { (note: DiagnosticNote, name: String) in note[name].flatMap(Int.init) ?? -1 }
+            XCTAssertEqual(
+                number(pulls, "written"), number(sent, "written"), "\(what)：写成了的幅数两处一样")
+            XCTAssertEqual(
+                number(pulls, "dropped") + number(pulls, "skipped") + number(pulls, "writeFailed"),
+                number(sent, "notDelivered"), "\(what)：没送到的幅数两处一样（卡着的那一幅算在里面）")
+            XCTAssertGreaterThanOrEqual(number(pulls, "writeFailed"), 1, "\(what)：卡着的那一幅被打断，算没写成")
+            try await cleanUp(rig, what)
+        }
+    }
+
     /// 热点掉线：编排器马上转去等热点，不等停滞时限，也不算成一次失败。
     func testLinkLossIsReportedWhileASendIsStuck() async throws {
         try await runMatrix(.linkLost, bound: 1)

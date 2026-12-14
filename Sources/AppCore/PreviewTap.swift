@@ -11,6 +11,11 @@ public enum PreviewEvent: Sendable, Equatable {
     /// 这一次投屏结束了：把画面清掉。下一次投屏开始之后从它的头一个关键帧起。
     /// （投着的时候接收端断了重连、为换画面尺寸重新开始的那一趟都不给它：停在最后一帧，新的关键帧来了接着画。）
     case cleared
+    /// 这一位的画面从这一下起**不新鲜了**：它跟不上、被丢过帧（排着的那几帧是丢之前的，后面接不上了），或者
+    /// 内容源换了一条码流（排着的、屏上的是上一条码流的）。带着的那一帧照常画——留作封面，画面不闪——可不算
+    /// 实时画面：不许照着它操作，到下一个 `.frame`（一定是起得了解码的关键帧）为止。不带帧的只是说这一声
+    /// （换码流的那一刻它那头没有排着的，屏上停着上一条码流的最后一幅）。
+    case stale(VideoFrame?)
 }
 
 /// 预览那一头为什么收起（界面在要退订的时候说一声，见 `CastController.previewWillHide(_:)`）。
@@ -33,7 +38,8 @@ public enum PreviewHideReason: String, Sendable, CaseIterable {
 /// 规矩：
 /// - **不拖慢投屏**：`offer` 不等任何人。每位订的人最多排 `backlog` 帧，排满时新来的这一帧不进，而且从它起
 ///   到下一个关键帧之前的都不进——宁可预览自己卡住，也不给解码器一段缺了帧的码流。这样停住的一位，这里
-///   只是告诉上面一声（`whenStalled`）：要不要替它要关键帧、隔多久要，是控制器的事。
+///   只是告诉上面一声（`whenStalled`）：要不要替它要关键帧、隔多久要，是控制器的事。排着的那几帧照常给它，
+///   可带着「不新鲜」（`PreviewEvent.stale`）——它们是丢之前的，后面接不上了；界面不拿它们当实时画面。
 /// - **没人订时不动画面**：每帧只看一眼开头是不是参数集（是就记下那几十个字节），画面的字节一个不拷。
 /// - **订上就是看得见，不订了就是看不见**：流被丢弃、取它的任务被取消，这一位就走了。
 /// - 发给接收端的那一路一个字节不动：这里只是多拿一份引用；只有给关键帧补参数集时才新拼一块。
@@ -69,6 +75,16 @@ final class PreviewTap: @unchecked Sendable {
         var stalledAt: Instant?
         /// 它那头现在是空的——还没给过画面，或者上一个给它的就是「清屏」：这时再清不用再说。
         var cleared = true
+        /// 已经对它说过「不新鲜」了（排着的改成了 `.stale`、或者单独说过一声），下一个平常的一帧还没给：
+        /// 这当中再丢、再换码流不重复说。
+        var stale = false
+
+        /// 排着的那几帧从这一下起不算实时画面（`PreviewEvent.stale`）：照常给，留作封面。
+        func queuedIsStale() {
+            for index in queue.indices {
+                if case .frame(let frame) = queue[index] { queue[index] = .stale(frame) }
+            }
+        }
         var left = false
         var frames = 0
         var drops = 0
@@ -197,6 +213,9 @@ final class PreviewTap: @unchecked Sendable {
                 if viewer.waiter == nil, viewer.queue.count >= Self.backlog {
                     viewer.awaitingKeyframe = true
                     viewer.drops += 1
+                    // 排着的是丢之前的：从这一下起它后面接不上了，不算实时画面。
+                    viewer.queuedIsStale()
+                    viewer.stale = true
                     if viewer.stalledAt == nil {
                         viewer.stalledAt = now()
                         stalledNow = stallHandler
@@ -211,6 +230,7 @@ final class PreviewTap: @unchecked Sendable {
                 viewer.needsRequestedKeyframe = false
                 viewer.stalledAt = nil
                 viewer.cleared = false
+                viewer.stale = false
                 viewer.frames += 1
                 if let waiter = viewer.waiter {
                     viewer.waiter = nil
@@ -227,8 +247,12 @@ final class PreviewTap: @unchecked Sendable {
     /// 内容源要重新起一条码流了（新的一次投屏、为换画面尺寸重新开始的那一趟）：记着的参数集是上一条码流的，
     /// 不要了；每位订的人都重新从关键帧起——上一条码流排着没取走的画面照常给完，新码流在它的关键帧之前的不给。
     /// 画面不清（清不清是 `clear()` 的事）。返回这条码流的口子；上一条码流的口子从这一下起作废。
+    ///
+    /// 上一条码流的画面从这一下起不新鲜了（`PreviewEvent.stale`）：排着的带着「不新鲜」给；它那头没有排着的、
+    /// 屏上停着一幅的，当场单独说一声。屏上是空的（还没给过画面、刚清过屏）不说。
     func beginStream() -> Inlet {
-        lock.withLock {
+        var wake: [CheckedContinuation<PreviewEvent?, Never>] = []
+        let inlet = lock.withLock { () -> Inlet in
             stream += 1
             accepting = true
             parameterSets = ParameterSetCache()
@@ -238,10 +262,23 @@ final class PreviewTap: @unchecked Sendable {
                 // 新码流的头一帧就是关键帧：不用替谁去要。
                 viewer.needsRequestedKeyframe = false
                 viewer.stalledAt = nil
+                guard !viewer.cleared else { continue }
+                viewer.queuedIsStale()
+                guard !viewer.stale else { continue }
+                viewer.stale = true
+                guard viewer.queue.isEmpty else { continue }
+                if let waiter = viewer.waiter {
+                    viewer.waiter = nil
+                    wake.append(waiter)
+                } else {
+                    viewer.queue.append(.stale(nil))
+                }
             }
             reportedStallAt = nil
             return Inlet(tap: self, stream: stream)
         }
+        for waiter in wake { waiter.resume(returning: .stale(nil)) }
+        return inlet
     }
 
     /// 一次投屏结束了：排着的画面扔掉，每位订的人收到一次「清屏」，之后从关键帧起。记着的参数集也不要了。
@@ -257,6 +294,7 @@ final class PreviewTap: @unchecked Sendable {
                 viewer.awaitingKeyframe = true
                 viewer.needsRequestedKeyframe = false
                 viewer.stalledAt = nil
+                viewer.stale = false
                 guard !viewer.cleared else { continue }
                 viewer.cleared = true
                 if let waiter = viewer.waiter {

@@ -364,6 +364,11 @@ let package = Package(
             ],
             path: "Sources/Tools/CastLinkPreview"
         ),
+        .testTarget(
+            name: "CastLinkPreviewTests",
+            dependencies: [
+                "CastLinkPreview", "CastLinkCore", "CastLinkPorts", "SystemRuntime", "PosixNetworking",
+            ]),
 
         // [裁:数据线 开始]
         // 开发机一侧经数据线连 iPhone 上的端口（列设备、探端口、端口转发）。只用 Foundation，不依赖包里别的目标。

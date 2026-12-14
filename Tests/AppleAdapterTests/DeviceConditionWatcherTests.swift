@@ -36,6 +36,25 @@ final class DeviceConditionWatcherTests: XCTestCase {
             "\(battery)")
     }
 
+    /// 记录清空之后、每一遍开投时再说一遍：这台机器的状况没变，照样两样各多一笔。
+    @MainActor
+    func testRestatingNotesTheCurrentConditionAgain() {
+        let notebook = Notebook()
+        let watcher = DeviceConditionWatcher(notes: notebook)
+        watcher.start()
+        let pair = [DeviceConditionLog.thermalTopic, DeviceConditionLog.batteryTopic]
+        XCTAssertEqual(notebook.notes.map(\.topic), pair)
+        watcher.restate()
+        watcher.restate()
+        XCTAssertEqual(notebook.notes.map(\.topic), pair + pair + pair, "每说一遍两样各一笔")
+        for note in notebook.notes.dropFirst(2) {
+            let known =
+                note.topic == DeviceConditionLog.thermalTopic
+                ? ["nominal", "fair", "serious", "critical"] : ["unplugged", "charging", "full", "unknown"]
+            XCTAssertTrue(known.contains(note["state"] ?? ""), "\(note)")
+        }
+    }
+
     @MainActor
     func testOnAMacTheBatteryIsReportedAsUnreadable() {
         let read = DeviceConditionWatcher.current()

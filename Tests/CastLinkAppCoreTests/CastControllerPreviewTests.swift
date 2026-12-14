@@ -22,19 +22,16 @@ final class CastControllerPreviewTests: XCTestCase {
         }
 
         var events: [PreviewEvent] { lock.withLock { seen } }
-        /// 看到的写成 `K0`（关键帧，后面是合成编码器写在帧里的序号）、`d1`（增量帧）、`cleared`。
-        var trace: [String] {
-            events.map { event in
-                guard case .frame(let frame) = event else { return "cleared" }
-                let index = SyntheticVideoEncoder.tag(of: frame).map { "\($0.frameIndex)" } ?? "?"
-                return (frame.keyframe ? "K" : "d") + index
-            }
-        }
-        /// 看到的每一帧的时间戳（`LingeringSource` 拿它当记号）；清屏写成 nil。
+        /// 看到的写成 `K0`（关键帧，后面是合成编码器写在帧里的序号）、`d1`（增量帧）、`cleared`；不新鲜的
+        /// （`PreviewEvent.stale`）前面多一个 `~`，不带帧的那一声是 `~`。
+        var trace: [String] { events.map(previewTraceWord) }
+        /// 看到的每一帧的时间戳（`LingeringSource` 拿它当记号）；清屏、不带帧的「不新鲜」写成 nil。
         var stamps: [Int64?] {
             events.map { event in
-                guard case .frame(let frame) = event else { return nil }
-                return frame.ptsNanos
+                switch event {
+                case .frame(let frame), .stale(let frame?): return frame.ptsNanos
+                case .cleared, .stale(nil): return nil
+                }
             }
         }
         func cancel() { task?.cancel() }
@@ -585,7 +582,7 @@ final class CastControllerPreviewTests: XCTestCase {
         }
         XCTAssertEqual(rig.previewKeyframeReasons, ["stalled"])
         XCTAssertEqual(preview.trace.last, "K\(PreviewTap.backlog)", "静止的画面：拿最近一帧重编成的关键帧")
-        XCTAssertEqual(preview.trace.first, "K0")
+        XCTAssertEqual(preview.trace.first, "~K0", "排着的那 30 帧是被丢之前的：照常给，可不算实时画面")
         preview.cancel()
         await rig.controller.stopCasting()
     }
@@ -1302,13 +1299,7 @@ private final class GatedWatcher: @unchecked Sendable {
 
     var events: [PreviewEvent] { lock.withLock { seen } }
     /// 看到的写成 `K0`、`d1`、`cleared`（和 `Watcher.trace` 一样）。
-    var trace: [String] {
-        events.map { event in
-            guard case .frame(let frame) = event else { return "cleared" }
-            let index = SyntheticVideoEncoder.tag(of: frame).map { "\($0.frameIndex)" } ?? "?"
-            return (frame.keyframe ? "K" : "d") + index
-        }
-    }
+    var trace: [String] { events.map(previewTraceWord) }
 
     func take(_ count: Int) {
         let waiting = lock.withLock { () -> CheckedContinuation<Bool, Never>? in
@@ -1433,4 +1424,19 @@ private final class LingeringSources: @unchecked Sendable {
     }
 
     var made: [LingeringSource] { lock.withLock { list } }
+}
+
+/// 预览那一头看到的一下写成一个词：`K0`（关键帧，后面是合成编码器写在帧里的序号）、`d1`（增量帧）、`cleared`；
+/// 不新鲜的（`PreviewEvent.stale`）前面多一个 `~`，不带帧的那一声是 `~`。
+private func previewTraceWord(_ event: PreviewEvent) -> String {
+    func word(_ frame: VideoFrame) -> String {
+        let index = SyntheticVideoEncoder.tag(of: frame).map { "\($0.frameIndex)" } ?? "?"
+        return (frame.keyframe ? "K" : "d") + index
+    }
+    switch event {
+    case .frame(let frame): return word(frame)
+    case .stale(let frame?): return "~" + word(frame)
+    case .stale(nil): return "~"
+    case .cleared: return "cleared"
+    }
 }

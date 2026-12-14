@@ -213,6 +213,15 @@ final class Startup: ObservableObject {
             let watcher = DeviceConditionWatcher(notes: notes)
             watcher.start()
             deviceCondition = watcher
+            // 记录清空之后、每一遍开投时，把温控和电量现读一次再记一遍：清空把启动时记的那两笔删了（下面核
+            // 数据格式号时的全清、设置里的手动清空）；一遍投屏单独导出来只带开投前后那一段。这两处不一定在
+            // 主线上叫（电量只能在主线上读），转回主线再读。另起的这个任务只读两样、记两笔，不碰投屏：不用
+            // 谁取消它、等它——那一遍这时已经停了的话，记下的也还是那一刻真读到的；重复叫只是多说一遍。
+            let restate: @Sendable () -> Void = { [weak watcher] in
+                Task { @MainActor in watcher?.restate() }
+            }
+            notes.restateAtCastStart(restate)
+            diagnostics?.setup.recorder.afterCleared = restate
             let frozen = FreezeWatch(clock: SystemClock(), wallClock: { Date() }, notes: notes)
             frozen.start()
             freezeWatch = frozen
@@ -227,11 +236,20 @@ final class Startup: ObservableObject {
             _ = await AppDataSchema.prepareStorageOnLaunch(
                 store: defaultsStore,
                 carWiFi: carWiFi,
-                clearDiagnostics: {
-                    if let setup = diagnostics?.setup {
-                        for store in setup.stores { store.removeAll() }
-                        DiagnosticsExports.removeAll(in: FileManager.default.temporaryDirectory)
-                        setup.recorder.cleared(setup.info)
+                clearDiagnostics: { leftBefore in
+                    guard let setup = diagnostics?.setup else { return }
+                    // 全清（`leftBefore` 为 nil）之后记录器从头记；补清上一回留下的那几份时不动它——这一次
+                    // 运行已经在记的不清。没清干净不吞：抛出去，诊断进「待补清」，记录里不说「清空了」。
+                    do {
+                        try DiagnosticsClearing.clear(
+                            stores: setup.stores, exportsIn: FileManager.default.temporaryDirectory,
+                            leftBefore: leftBefore)
+                        if leftBefore == nil { setup.recorder.cleared(setup.info) }
+                    } catch {
+                        if leftBefore == nil {
+                            setup.recorder.cleared(setup.info, left: error as? DiagnosticsLeft)
+                        }
+                        throw error
                     }
                 },
                 notes: diagnostics?.notes)

@@ -157,6 +157,17 @@ struct SampleBufferDisplaySurface {
     }
 }
 
+/// 建格式描述、建样本的那两下。平常是 `SampleBufferBuilder` 的；用例换成建不出来的（真的那两下不会听话地失败）。
+@MainActor
+struct SampleBufferMaking {
+    var format: (VideoCodec, [Data]) -> CMVideoFormatDescription?
+    var sample: (VideoSamplePacket, CMVideoFormatDescription) -> CMSampleBuffer?
+
+    static let live = SampleBufferMaking(
+        format: { SampleBufferBuilder.makeFormatDescription(codec: $0, parameterSets: $1) },
+        sample: { SampleBufferBuilder.makeSampleBuffer(from: $0, formatDescription: $1) })
+}
+
 /// 驱动 `AVSampleBufferDisplayLayer` 实时硬件解码渲染预览画面：
 /// - 绝不阻塞投屏主路：显示层来不及（`!isReadyForMoreMediaData`）即丢帧并等下一帧关键帧；
 /// - 解码层 `.failed`、或者系统说要先清一下才能接着解（`requiresFlushToResumeDecoding`，App 前后台切换时硬件
@@ -167,12 +178,16 @@ public final class SampleBufferVideoDisplay {
     public enum EnqueueOutcome: Equatable, Sendable {
         /// 成功送入显示层。
         case enqueued
-        /// 尚未等到关键帧/无 VCL 切片/格式非法，静默跳过。
+        /// 尚未等到关键帧、无 VCL 切片：没有可送的，屏上的画面没有因此落后，静默跳过。
         case skipped
         /// 显示层背压（`isReadyForMoreMediaData == false`），已丢弃并等待下一个关键帧。
         case droppedBackpressure
         /// 显示层处于 `.failed`、或者系统要求先清再解：已 `flush()` 并等待下一个关键帧。
         case recoveredFromFailure
+        /// 这一帧该送、可送不成（建不出格式描述、建不出样本）：没送，之后到下一个关键帧之间的都接不上。屏上
+        /// 停着之前的那一幅——和「静默跳过」不是一回事：那一种（只有参数集、本来就在等关键帧）屏上的画面
+        /// 没有落后，这一种落后了。
+        case lostReference
     }
 
     /// 通知的登记。跟着显示对象一起没了的时候自己注销（预览的层会重建，每个层一个显示对象）。
@@ -185,6 +200,7 @@ public final class SampleBufferVideoDisplay {
 
     public let layer: AVSampleBufferDisplayLayer
     private let surface: SampleBufferDisplaySurface
+    private let making: SampleBufferMaking
     private var packetizer = VideoSamplePacketizer()
     private var formatDescription: CMVideoFormatDescription?
     private let onNeedsRecovery: (() -> Void)?
@@ -202,10 +218,11 @@ public final class SampleBufferVideoDisplay {
 
     init(
         layer: AVSampleBufferDisplayLayer, surface: SampleBufferDisplaySurface,
-        onNeedsRecovery: (() -> Void)? = nil
+        making: SampleBufferMaking = .live, onNeedsRecovery: (() -> Void)? = nil
     ) {
         self.layer = layer
         self.surface = surface
+        self.making = making
         self.onNeedsRecovery = onNeedsRecovery
         self.layer.videoGravity = .resizeAspect
         observation.token = NotificationCenter.default.addObserver(
@@ -249,23 +266,19 @@ public final class SampleBufferVideoDisplay {
         guard let packet = packetizer.feed(frame) else {
             return recovered ? .recoveredFromFailure : .skipped
         }
+        // 这一帧该送、可送不成：之后到下一个关键帧之间的都接不上，屏上停着之前的那一幅——照实说
+        // （`.lostReference`），不照「静默跳过」说：上层要据此撤下操作、去要关键帧。
         if let parameterSets = packet.parameterSets {
-            guard
-                let built = SampleBufferBuilder.makeFormatDescription(
-                    codec: packet.codec, parameterSets: parameterSets)
-            else {
+            guard let built = making.format(packet.codec, parameterSets) else {
                 packetizer.reset()
                 formatDescription = nil
-                return .skipped
+                return .lostReference
             }
             formatDescription = built
         }
-        guard let formatDescription,
-            let sampleBuffer = SampleBufferBuilder.makeSampleBuffer(
-                from: packet, formatDescription: formatDescription)
-        else {
+        guard let formatDescription, let sampleBuffer = making.sample(packet, formatDescription) else {
             packetizer.markDropped()
-            return .skipped
+            return .lostReference
         }
         surface.enqueue(sampleBuffer)
         return .enqueued

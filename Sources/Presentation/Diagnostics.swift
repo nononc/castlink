@@ -263,12 +263,21 @@ public protocol DiagnosticsStore: AnyObject, Sendable {
     func flush()
     /// 把存着的记录全部删掉（用户在设置里点了「清空诊断信息」）：这一次的、留着的前几份，各路都删。之后
     /// `records()` 是空的，再写的从头记。排在它前面的写先写完再删，排在它后面的照常写。
-    func removeAll()
+    /// - Returns: false：有东西没删掉，还留在盘上（删不掉不吞：叫的那一头要知道这一次没清干净）。
+    @discardableResult
+    func removeAll() -> Bool
+    /// 补清上一回没删干净留下的：只删最后一次写入不晚于 `cutoff`（那一回清的时刻）的那几份，那之后写过的
+    /// 不动——它们是那一回之后新记的。不存文件的存储没有「留下的」，什么都不做。
+    /// - Returns: false：还有没删掉的。
+    @discardableResult
+    func removeLeftovers(writtenBy cutoff: Date) -> Bool
 }
 
 extension DiagnosticsStore {
     public func flush() {}
     public func previousRunRecords() -> [DiagnosticsRecord] { [] }
+    @discardableResult
+    public func removeLeftovers(writtenBy cutoff: Date) -> Bool { true }
 }
 
 /// 只在内存里的存储（预览、演示与用例）。
@@ -286,8 +295,10 @@ public final class InMemoryDiagnosticsStore: DiagnosticsStore, @unchecked Sendab
         lock.withLock { stored }
     }
 
-    public func removeAll() {
+    @discardableResult
+    public func removeAll() -> Bool {
         lock.withLock { stored = [] }
+        return true
     }
 }
 
@@ -442,17 +453,56 @@ public final class FileDiagnosticsStore: DiagnosticsStore, @unchecked Sendable {
         onQueue { Self.read(events.previous) }
     }
 
+    /// 删文件的那一下（`DiagnosticsFileOperations`）：平常是文件系统的，用例换成删不掉的。
+    var fileOperations = DiagnosticsFileOperations.live
+
     /// 两路的每一份文件都删掉。在写记录的队列上做：先排着的写完才轮到它，它之后的写进新的文件。
-    public func removeAll() {
+    /// 有一份删不掉的返回 false（它还在盘上）；本来就不在的不算。
+    @discardableResult
+    public func removeAll() -> Bool {
+        onQueue { remove(Self.files(of: events) + Self.files(of: periodic)) }
+    }
+
+    /// 只删最后一次写入不晚于 `cutoff` 的那几份（见 `DiagnosticsStore.removeLeftovers`）。
+    @discardableResult
+    public func removeLeftovers(writtenBy cutoff: Date) -> Bool {
         onQueue {
-            let files = FileManager.default
-            for url in Self.files(of: events) + Self.files(of: periodic) { try? files.removeItem(at: url) }
-            // 记着的大小归零、留着的解码结果放掉：不这样做外面也看不出差别（下一次写至多空挪一格，留着的那几份
-            // 认得出文件没了），做了是让这几样和磁盘上的对得上。
-            events.size = 0
-            periodic.size = 0
-            settled.removeAllObjects()
+            remove(
+                (Self.files(of: events) + Self.files(of: periodic)).filter { url in
+                    guard let modified = Self.modified(url) else { return false }
+                    return modified <= cutoff
+                })
         }
+    }
+
+    private static func modified(_ url: URL) -> Date? {
+        (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
+    }
+
+    /// 在写记录的队列上：把这几份删掉。返回 false：有一份里面的记录还在。
+    ///
+    /// 删不掉的那一份退一步截成空的：里面的记录没了就算清了。不这样的话，删不掉的要是这一次还在写的那一份，
+    /// 之后的记录接着往里写——它「最后一次写入」跟着往后走，补清（只收那一刻之前的）永远轮不到它，清之前的
+    /// 记录就一直留在里面。
+    private func remove(_ urls: [URL]) -> Bool {
+        let files = FileManager.default
+        var clean = true
+        for url in urls {
+            try? fileOperations.remove(url)
+            guard files.fileExists(atPath: url.path) else { continue }
+            try? fileOperations.truncate(url)
+            if Self.size(of: url) > 0 { clean = false }
+        }
+        // 记着的大小照盘上的来（删掉了是零，没删掉的还是它那么大）、留着的解码结果放掉：让这几样和磁盘上的
+        // 对得上。
+        events.size = Self.size(of: events.current)
+        periodic.size = Self.size(of: periodic.current)
+        settled.removeAllObjects()
+        return clean
+    }
+
+    private static func size(of url: URL) -> Int {
+        ((try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? NSNumber)?.intValue ?? 0
     }
 
     private static func files(of stream: Stream) -> [URL] {
@@ -769,12 +819,16 @@ struct ThroughputSummary {
     private var bpsTotal = 0.0
     private var minFps = Double.infinity
     private var last: ThroughputMeter.Reading?
+    /// 攒着的这一段里最后一个读数是什么时候加的；没有读数为 nil。没攒满就交出来的那一段记在这一刻上
+    /// （见 `DiagnosticsRecorder.flushThroughput`）。
+    private(set) var lastAt: Date?
 
     /// 加一个读数。它已经落在这一段之外时，先交出这一段的汇总，它算下一段的第一个。
     mutating func add(_ reading: ThroughputMeter.Reading, at time: Date) -> DiagnosticsRecord.Throughput? {
         var closed: DiagnosticsRecord.Throughput?
         if let started, time.timeIntervalSince(started) >= Self.window { closed = flush() }
         if started == nil { started = time }
+        lastAt = time
         samples += 1
         fpsTotal += reading.framesPerSecond
         bpsTotal += reading.bitsPerSecond
@@ -819,22 +873,31 @@ public final class DiagnosticsNotebook: DiagnosticNotes, @unchecked Sendable {
     private let now: @Sendable () -> Date
     private let lock = NSLock()
     private var counts: [String: Int] = [:]
+    private var restaters: [@Sendable () -> Void] = []
 
     public init(store: any DiagnosticsStore, now: @escaping @Sendable () -> Date = { Date() }) {
         self.store = store
         self.now = now
     }
 
+    /// 每一遍开投时把「变了才记」的那些现状再说一遍：`cast.start` 那一笔写下去之后叫 `restate`（在记这一笔的
+    /// 那条线上，锁外面；它自己往这一本里记的排在 `cast.start` 后面，算这一遍的）。一遍投屏单独导出来只带开投
+    /// 前后那一段，更早记的现状不在里面（手机的温控和电量：`DeviceConditionLog.restate`）。可以挂几个。
+    public func restateAtCastStart(_ restate: @escaping @Sendable () -> Void) {
+        lock.withLock { restaters.append(restate) }
+    }
+
     public func record(_ note: DiagnosticNote) {
-        let count = lock.withLock { () -> Int in
+        let (count, restaters) = lock.withLock { () -> (Int, [@Sendable () -> Void]) in
             if note.topic == Self.castStartTopic { counts.removeAll() }
             counts[note.topic, default: 0] += 1
-            return counts[note.topic, default: 0]
+            return (counts[note.topic, default: 0], note.topic == Self.castStartTopic ? self.restaters : [])
         }
         if count <= Self.perTopicLimit {
             var record = DiagnosticsRecord(time: now(), process: .app, kind: .note)
             record.note = DiagnosticsRecord.Note(note)
             store.append(record)
+            restaters.forEach { $0() }
             return
         }
         guard count == Self.perTopicLimit + 1 else { return }
@@ -860,9 +923,14 @@ public final class DiagnosticsRecorder {
     private var settings: DiagnosticsRecord.Settings?
     private var source: String??
     private var session: DiagnosticsRecord.Session?
+    /// 正记着的这一遍的投屏编号（快照里带着的；不带为 nil）。
+    private var castNumber: Int?
     private var phase: DiagnosticsRecord.Phase?
     private var ending: SessionEnding?
     private var summary = ThroughputSummary()
+    /// 记录清空、`cleared` 把「启动」「清空了」两条写下去之后叫：清之前记的现状没了，「变了才记」的那些要再说
+    /// 一遍（手机的温控和电量：`DeviceConditionLog.restate`）。没清干净的那一种也叫——能删的已经删了。
+    public var afterCleared: (() -> Void)?
 
     public init(store: any DiagnosticsStore, now: @escaping () -> Date = Date.init) {
         self.store = store
@@ -883,7 +951,11 @@ public final class DiagnosticsRecorder {
     /// 解码器、调试参数）这里补不出来，要到下一次启动才再有。
     ///
     /// 正投着的时候不该叫它（界面那一头不让清）：这一遍开头的记录没了，剩下半截谁也读不了。
-    public func cleared(_ info: DiagnosticsInfo) {
+    ///
+    /// - Parameter left: 这一次没清干净（`DiagnosticsClearing` 抛的）。给了它，记的那一笔不是
+    ///   `diagnostics.cleared`，是 `diagnostics.clear_incomplete stores= exports= listed=`：读记录的人看得出
+    ///   前面还可能留着清之前的东西。
+    public func cleared(_ info: DiagnosticsInfo, left: DiagnosticsLeft? = nil) {
         receivers = []
         issues = [:]
         addresses = nil
@@ -895,11 +967,25 @@ public final class DiagnosticsRecorder {
         // 「会话结束」又记一条（Mac 上视图模型那一层的用例查出来的）。
         summary = ThroughputSummary()
         append(.launched) { $0.info = info }
-        append(.note) { $0.note = DiagnosticsRecord.Note(topic: Self.clearedTopic, fields: []) }
+        defer { afterCleared?() }
+        guard let left else {
+            append(.note) { $0.note = DiagnosticsRecord.Note(topic: Self.clearedTopic, fields: []) }
+            return
+        }
+        append(.note) {
+            $0.note = DiagnosticsRecord.Note(
+                topic: Self.clearIncompleteTopic,
+                fields: [
+                    .init(name: "stores", value: "\(left.stores)"),
+                    .init(name: "exports", value: "\(left.exports)"),
+                    .init(name: "listed", value: left.exportsListed ? "1" : "0"),
+                ])
+        }
     }
 
     /// 用户清空记录之后记的那一笔。
     public static let clearedTopic = "diagnostics.cleared"
+    public static let clearIncompleteTopic = "diagnostics.clear_incomplete"
 
     public func lifecycle(foreground: Bool) {
         if !foreground { flushThroughput() }
@@ -946,8 +1032,12 @@ public final class DiagnosticsRecorder {
         if let closed = summary.add(reading, at: now()) { append(.throughput) { $0.throughput = closed } }
     }
 
+    /// 攒着没满的那一段发送速率交出来。记在它最后一个读数的那一刻上，不记在此刻：换了一遍投屏的时候（接收端
+    /// 换了画面格式、控制器重新开始的那一趟），控制器已经先记了新一遍的 `cast.start`，照此刻记的话这一段会被
+    /// 分到新的一遍里（投屏记录照 `cast.start` 的时刻分段）。
     private func flushThroughput() {
-        if let rest = summary.flush() { append(.throughput) { $0.throughput = rest } }
+        let at = summary.lastAt
+        if let rest = summary.flush() { append(.throughput, at: at) { $0.throughput = rest } }
     }
 
     private func recordSession(_ snapshot: CastSnapshot) {
@@ -955,7 +1045,12 @@ public final class DiagnosticsRecorder {
             DiagnosticsRecord.Session(
                 peer: Self.peer($0.peer), source: $0.source.raw, launch: Self.launchInApp)
         }
-        if let previous = session, started != previous {
+        // 是不是换了一遍投屏：接收端、内容源变了算；都没变、投屏编号变了也算——接收端换了画面格式、控制器对
+        // 同一台车重新开始的那一趟（`cast.start by=format`）就是这样。不看编号的话那一趟没有「开始」这一条，
+        // 投屏记录里它那一段认不出是哪台车。两头都带着编号才比（老的替身不带）。
+        let number = snapshot.session?.castNumber
+        let renumbered = started != nil && number != nil && castNumber != nil && number != castNumber
+        if let previous = session, started != previous || renumbered {
             flushThroughput()
             // 这一次结束了（或换成了另一次）：结束记录要么在 lastEnding 里，要么是撤回（排着队还没开始就停的）。
             if let ending = snapshot.lastEnding, ending != self.ending {
@@ -975,6 +1070,7 @@ public final class DiagnosticsRecorder {
         guard let started, let live = snapshot.session else { return }
         if session == nil {
             session = started
+            castNumber = number
             append(.sessionStarted) { $0.session = started }
         }
         var now = Self.phase(live.phase, reconnects: live.reconnects)
@@ -997,8 +1093,11 @@ public final class DiagnosticsRecorder {
         self.ending = ending
     }
 
-    private func append(_ kind: DiagnosticsRecord.Kind, _ fill: (inout DiagnosticsRecord) -> Void) {
-        var record = DiagnosticsRecord(time: now(), process: .app, kind: kind)
+    /// - Parameter at: 这一条记在哪一刻；不给是此刻。
+    private func append(
+        _ kind: DiagnosticsRecord.Kind, at time: Date? = nil, _ fill: (inout DiagnosticsRecord) -> Void
+    ) {
+        var record = DiagnosticsRecord(time: time ?? now(), process: .app, kind: kind)
         fill(&record)
         store.append(record)
     }
@@ -1205,16 +1304,59 @@ public enum DiagnosticsExports {
     /// 导出过的都删掉（用户点了「清空诊断信息」）。返回删掉了几份。
     @discardableResult
     public static func removeAll(in temporary: URL) -> Int {
+        clear(in: temporary).removed
+    }
+
+    /// 清导出过的文件清成了什么样。
+    public struct Clearance: Sendable, Equatable {
+        /// 删掉了几份。
+        public var removed = 0
+        /// 删不掉、还在盘上的有几份。
+        public var left = 0
+        /// 该看的目录都列得出来（目录不存在不算列不出来）。列不出来：里面还有没有不知道，不能当成没有。
+        public var listed = true
+
+        public var isClean: Bool { left == 0 && listed }
+    }
+
+    /// 导出过的都删掉，说得出删没删干净。`cutoff` 给了是补清上一回留下的：只删最后一次写入不晚于它的，
+    /// 那之后导出的不动。
+    public static func clear(in temporary: URL, writtenBy cutoff: Date? = nil) -> Clearance {
+        clear(in: temporary, writtenBy: cutoff, using: .live)
+    }
+
+    static func clear(
+        in temporary: URL, writtenBy cutoff: Date?, using operations: DiagnosticsFileOperations
+    ) -> Clearance {
         let files = FileManager.default
-        var removed = 0
-        for url in exported(in: temporary) where (try? files.removeItem(at: url)) != nil { removed += 1 }
-        try? files.removeItem(at: directory(in: temporary))
-        return removed
+        var result = Clearance()
+        let found = listing(in: temporary, using: operations)
+        result.listed = found.listed
+        for url in found.files {
+            if let cutoff {
+                guard
+                    let modified = (try? files.attributesOfItem(atPath: url.path))?[.modificationDate]
+                        as? Date, modified <= cutoff
+                else { continue }
+            }
+            try? operations.remove(url)
+            if files.fileExists(atPath: url.path) { result.left += 1 } else { result.removed += 1 }
+        }
+        // 自己的那个子目录：都清干净了才整个拿掉（补清的时候里面可能有之后导出的，不动）。
+        if cutoff == nil, result.isClean { try? operations.remove(directory(in: temporary)) }
+        return result
     }
 
     /// 盘上现在有的导出文件：子目录里的，和以前的版本直接写在临时目录里的（只认我们自己起的那种名字的文件——
     /// `castlink-diagnostics-….json`，见 `DiagnosticsBundle.fileName`；目录和别的名字不碰）。
     static func exported(in temporary: URL) -> [URL] {
+        listing(in: temporary, using: .live).files
+    }
+
+    /// 同上，连同「该看的两个目录是不是都列得出来」：目录在、却列不出来的算列不出来；目录不存在的不算。
+    private static func listing(
+        in temporary: URL, using operations: DiagnosticsFileOperations
+    ) -> (files: [URL], listed: Bool) {
         let files = FileManager.default
         func ours(_ url: URL) -> Bool {
             var isDirectory: ObjCBool = false
@@ -1222,11 +1364,16 @@ public enum DiagnosticsExports {
             return name.hasPrefix("castlink-diagnostics-") && name.hasSuffix(".json")
                 && files.fileExists(atPath: url.path, isDirectory: &isDirectory) && !isDirectory.boolValue
         }
-        let inside =
-            (try? files.contentsOfDirectory(at: directory(in: temporary), includingPropertiesForKeys: nil))
-            ?? []
-        let beside = (try? files.contentsOfDirectory(at: temporary, includingPropertiesForKeys: nil)) ?? []
-        return (inside + beside).filter(ours).sorted { $0.path < $1.path }
+        var listed = true
+        var found: [URL] = []
+        for directory in [directory(in: temporary), temporary] {
+            do {
+                found += try operations.contents(directory)
+            } catch {
+                if files.fileExists(atPath: directory.path) { listed = false }
+            }
+        }
+        return (found.filter(ours).sorted { $0.path < $1.path }, listed)
     }
 }
 
@@ -1288,5 +1435,67 @@ enum DiagnosticsCoding {
 
     static func decodeBundle(_ data: Data) throws -> DiagnosticsBundle {
         try decoder().decode(DiagnosticsBundle.self, from: data)
+    }
+}
+
+/// 删文件、把文件截成空的、列目录的那几下。平常就是文件系统的；用例换成删不掉的、列不出来的。
+struct DiagnosticsFileOperations: Sendable {
+    var remove: @Sendable (URL) throws -> Void
+    var truncate: @Sendable (URL) throws -> Void
+    var contents: @Sendable (URL) throws -> [URL]
+
+    static let live = DiagnosticsFileOperations(
+        remove: { try FileManager.default.removeItem(at: $0) },
+        truncate: { url in
+            let handle = try FileHandle(forWritingTo: url)
+            defer { try? handle.close() }
+            try handle.truncate(atOffset: 0)
+        },
+        contents: { try FileManager.default.contentsOfDirectory(at: $0, includingPropertiesForKeys: nil) })
+}
+
+/// 清诊断没清干净：还有东西留在盘上。
+public struct DiagnosticsLeft: Error, Equatable, Sendable {
+    /// 没删干净的存储有几个。
+    public let stores: Int
+    /// 删不掉的导出文件有几份。
+    public let exports: Int
+    /// 放导出文件的目录列不列得出来（列不出来：里面还有没有不知道）。
+    public let exportsListed: Bool
+
+    public init(stores: Int, exports: Int, exportsListed: Bool) {
+        self.stores = stores
+        self.exports = exports
+        self.exportsListed = exportsListed
+    }
+}
+
+/// 「清空诊断信息」动磁盘的那一半：各存储删空、导出过的文件删掉。启动时格式号不对的全清、设置里用户点的清空
+/// 都走这里。
+///
+/// **没删干净不吞**：有一份文件删不掉、放导出文件的目录列不出来，抛 `DiagnosticsLeft`——启动那一头照它把诊断
+/// 记进「待补清」（`AppDataSchema`），记录里不说「清空了」。删得掉的照删；本来就不在的不算没清干净。
+public enum DiagnosticsClearing {
+    /// - Parameter leftBefore: 给了是补清：上一回（那一刻）没清干净，这一次只删最后一次写入不晚于那一刻的，
+    ///   那之后新记的、新导出的不动。不给是全清。
+    public static func clear(
+        stores: [any DiagnosticsStore], exportsIn temporary: URL, leftBefore: Date? = nil
+    ) throws {
+        try clear(stores: stores, exportsIn: temporary, leftBefore: leftBefore, using: .live)
+    }
+
+    static func clear(
+        stores: [any DiagnosticsStore], exportsIn temporary: URL, leftBefore: Date? = nil,
+        using operations: DiagnosticsFileOperations
+    ) throws {
+        var unclean = 0
+        for store in stores {
+            let clean = leftBefore.map { store.removeLeftovers(writtenBy: $0) } ?? store.removeAll()
+            if !clean { unclean += 1 }
+        }
+        let exports = DiagnosticsExports.clear(in: temporary, writtenBy: leftBefore, using: operations)
+        guard unclean == 0, exports.isClean else {
+            throw DiagnosticsLeft(stores: unclean, exports: exports.left, exportsListed: exports.listed)
+        }
     }
 }

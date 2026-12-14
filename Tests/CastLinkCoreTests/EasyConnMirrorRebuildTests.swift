@@ -36,8 +36,12 @@ final class EasyConnMirrorRebuildTests: XCTestCase {
         private var audioPacketCount = 0
         private var heartbeatCount = 0
 
-        init(_ fabric: InMemoryFabric) {
+        /// 握手里报的车机编号；nil 是不报。
+        private let huid: String?
+
+        init(_ fabric: InMemoryFabric, huid: String? = nil) {
             self.fabric = fabric
+            self.huid = huid
             fabric.serve(TransportEndpoint("car:10930")) { invite in
                 Task { await self.answer(invite) }
             }
@@ -65,7 +69,8 @@ final class EasyConnMirrorRebuildTests: XCTestCase {
             guard let c2p = await connect(10922) else { return }
             try? await c2p.transport.send(EasyConnFraming.business(0x10000))
             _ = try? await c2p.reader.nextBusiness()  // 0x10001
-            try? await c2p.transport.send(EasyConnFraming.business(0x10010, Data("{}".utf8)))
+            let carInfo = huid.map { #"{"HUID":"\#($0)"}"# } ?? "{}"
+            try? await c2p.transport.send(EasyConnFraming.business(0x10010, Data(carInfo.utf8)))
             let reply = try? await c2p.reader.nextBusiness()  // 0x10011
             lock.withLock { info = reply?.body ?? Data() }
             guard let p2c = await connect(10922) else { return }
@@ -310,9 +315,9 @@ final class EasyConnMirrorRebuildTests: XCTestCase {
             rebuildLimit: TimeSpan? = EasyConnLiveness.standard.mirrorRebuildLimit,
             holdingAt topic: String? = nil, nudges: Bool = true,
             heartbeat: TimeSpan? = nil, link: VirtualConnectivityMonitor? = nil,
-            videoStallAfter: TimeSpan = .milliseconds(3300), prefetch: Int = 0
+            videoStallAfter: TimeSpan = .milliseconds(3300), prefetch: Int = 0, huid: String? = nil
         ) {
-            car = HandCar(fabric)
+            car = HandCar(fabric, huid: huid)
             let recorded = notes
             var holding: HoldingNotes?
             if let topic { holding = HoldingNotes(recorded, holdingAt: topic) }
@@ -1114,6 +1119,25 @@ final class EasyConnMirrorRebuildTests: XCTestCase {
         try await waitUntil("画面接上了", timeoutSeconds: 10) { rig.count("easyconn.mirror.reopened") == 1 }
         let primed = try await car.pull("补发的新尺寸关键帧")
         XCTAssertEqual(primed, EasyConnMirrorVideo.wireFrame(annexB: resized))
+        XCTAssertFalse(failure.happened)
+        await session.teardown()
+    }
+
+    /// 握手里报编号的车机（实车都报）：画面的口重新连上，照旧先补上一个关键帧——那一幅当初就是发给它的。
+    /// 垫帧要对上「这一幅是发给哪一台的」；拿错了编号去对，报编号的车机画面回来时就一直黑着等新的关键帧。
+    func testACarThatSaysItsNumberIsStillPrimedWhenTheMirrorComesBack() async throws {
+        let rig = Rig(huid: "HU-MINE")
+        let session = try await connectAndShowThreeFrames(rig)
+        XCTAssertNotNil(session.receiverIdentity, "前提：握手里报了编号")
+        let (failure, car) = (Failure(session), rig.car)
+        try await stallTheVideoPort(rig, session)
+        try await waitUntil("开始只重建画面", timeoutSeconds: 10) { rig.count("easyconn.mirror.rebuild") == 1 }
+        rig.advance(toMillis: 4660)
+        let opened = await car.openMirror()
+        XCTAssertTrue(opened)
+        try await waitUntil("画面接上了", timeoutSeconds: 10) { rig.count("easyconn.mirror.reopened") == 1 }
+        let primed = try await car.pull("补发的上一个关键帧")
+        XCTAssertEqual(primed, EasyConnMirrorVideo.wireFrame(annexB: Self.picture))
         XCTAssertFalse(failure.happened)
         await session.teardown()
     }

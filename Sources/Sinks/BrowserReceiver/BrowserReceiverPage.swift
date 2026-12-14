@@ -103,17 +103,18 @@ public enum BrowserReceiverPage {
           // 只有后一帧——真 Chrome 里量到过 265 次绘制只落在 249 个有变化的刷新周期里。画一次数一次（framesDrawn）；
           // 每个刷新周期里只要画过，上屏数一次（framesPresented）。页面在后台时浏览器不叫刷新：画了的照数，上屏的不涨。
           // 没有 requestAnimationFrame 的老浏览器分不出来，画一次算上屏一次。上面那个「画得下的」是照帧到的间隔估的，
-          // 这两个是数出来的。跟着刷新周期数的那一圈画过头一帧才起：MSE 这条路上用不着它，不白占着。
-          var paintedSinceRefresh=0, refreshWatched=false;
+          // 这两个是数出来的。有画才约下一个刷新周期、一个周期里画几次只约一次，到了结算完就不再约：画面停了这一圈
+          // 跟着停（原来画过头一帧就一直转，停流的时候每个刷新周期白叫一回）。MSE 这条路上不画，从来不约。
+          var paintedSinceRefresh=0, refreshAsked=false;
           function painted(){
             stats.framesDrawn++;
             if(!window.requestAnimationFrame){ stats.framesPresented++; return; }
             paintedSinceRefresh++;
-            if(!refreshWatched){ refreshWatched=true; window.requestAnimationFrame(refreshed); }
+            if(!refreshAsked){ refreshAsked=true; window.requestAnimationFrame(refreshed); }
           }
           function refreshed(){
+            refreshAsked=false;
             if(paintedSinceRefresh>0){ stats.framesPresented++; paintedSinceRefresh=0; }
-            window.requestAnimationFrame(refreshed);
           }
           stats.keysAsked=0; stats.keyJumps=0;
           function status(t){ st.textContent=t; }
@@ -213,6 +214,9 @@ public enum BrowserReceiverPage {
           // 这条连接上的画面不作数了（连接没了、换了一条、手机说收场或者要换尺寸重来）：还按着的手指放开，
           // 之后到新画面上屏为止的触摸不发。
           function pictureGone(){ liveVideo=false; pictureHere=false; releaseAll(); }
+          // 这条连接上要换解码器了（手机补发了一条格式：码流中途换了编码）：屏上从这一刻起是旧解码器的最后一幅。
+          // 还按着的手指放开，到新解码器的头一幅上屏（drew）为止触摸不发。卡片不动——画面马上就来，不闪「正在恢复」。
+          function decoderGone(){ pictureHere=false; releaseAll(); }
 
           // ---- 选解码路径 ----
           var forced=(/[?&]decoder=(mse|webcodecs)(&|$)/.exec(location.search)||[])[1];
@@ -573,8 +577,8 @@ public enum BrowserReceiverPage {
               fmt=m; notice=''; noticeCode=''; render();
               if(m.decoder==='mse'){
                 // codec 没变就沿用现有缓冲（新的 init 段直接追加）；变了（换档次）才重建。
-                if(decoderKind==='mse'&&(!ms||m.codec!==mseCodec)) setupMSE(m.codec);
-              } else { closeDecoder(); }
+                if(decoderKind==='mse'&&(!ms||m.codec!==mseCodec)){ if(ms) decoderGone(); setupMSE(m.codec); }
+              } else { if(dec) decoderGone(); closeDecoder(); }
             }
             else if(m.type==='pong'){ clockOffset=m.s-(m.t0+performance.now()*1000)/2; }
             else if(m.type==='notice'){ notice=m.text||''; noticeCode=m.code||''; status(notice); render(); }
@@ -880,6 +884,8 @@ public enum BrowserReceiverPage {
             polledLast=n;
             return polledBase+polledLast;
           }
+          // 老口径的「显示了几帧」：WebCodecs 上是画了的（画一次加一），MSE 上是视频元素报的合成帧数。自报里的
+          // framesShown 还是它（老的手机端只认这一个）；要「上屏了几帧」用下面的 presented()。
           function shown(){ return decoderKind==='mse'?mseFrames():stats.framesShown; }
           // MSE 这条路上「画了的」是视频元素解出来的帧数（解了没赶上显示的也在里面），「上屏了的」就是上面那个
           // mseFrames()。读不到解码帧数的浏览器分不出来，两个数一样。和 mseFrames() 一样只增不减。
@@ -899,11 +905,13 @@ public enum BrowserReceiverPage {
           }
           function drawn(){ return decoderKind==='mse'?mseDecoded():stats.framesDrawn; }
           function presented(){ return decoderKind==='mse'?mseFrames():stats.framesPresented; }
-          var lastShown=0, lastTick=performance.now();
+          // 状态行里的每秒帧数数的是上屏了的，不是画了的：涌出来的一串画在同一个刷新周期里，屏上只换一次；页面
+          // 在后台时帧照画，一帧都没上屏。
+          var lastPresented=0, lastTick=performance.now();
           setInterval(function(){
             render();
-            var now=performance.now(), n=shown(), fps=Math.round((n-lastShown)*1000/(now-lastTick));
-            lastShown=n; lastTick=now;
+            var now=performance.now(), n=presented(), fps=Math.round((n-lastPresented)*1000/(now-lastTick));
+            lastPresented=n; lastTick=now;
             if(!ws||ws.readyState!==1||notice||!haveVideo) return;
             var w=decoderKind==='mse'?mv.videoWidth:cv.width, h=decoderKind==='mse'?mv.videoHeight:cv.height;
             status('CastLink '+w+'x'+h+' '+fps+'fps '+(decoderKind==='mse'?'MSE':'WebCodecs')

@@ -114,6 +114,44 @@ final class ReceiverListTests: XCTestCase {
         XCTAssertEqual(list.current(of: anonymous), anonymous, "没有身份的只能按原来那一行找")
     }
 
+    /// 可能是它的不止一行：宣告着它的编号的每一行都在里面（照表里的先后），后面跟着它原来的地址上没有编号的
+    /// 那一行。握上手发现不是它的那一行要能跳过去认下一行——只答头一行的话，头一行是旧宣告时后面真的那一行
+    /// 永远轮不到。
+    func testCandidatesListEveryRowThatMightBeTheReceiver() {
+        var list = ReceiverList()
+        let original = peer("车机", id: "192.168.43.50:10930", sink: easyConn, identity: "HU-1")
+        XCTAssertEqual(list.candidates(for: original), [])
+
+        let stale = peer("车机", id: "192.168.43.20:10930", sink: easyConn, identity: "HU-1")
+        let fresh = peer("车机", id: "192.168.43.91:10930", sink: easyConn, identity: "HU-1")
+        list.apply(.appeared(fresh), from: easyConn)
+        list.apply(.appeared(stale), from: easyConn)
+        XCTAssertEqual(list.candidates(for: original), [stale, fresh], "两条宣告都在，照表里的先后")
+        XCTAssertEqual(list.whereabouts(of: original), .here(stale), "只答头一行")
+
+        // 它原来的地址上一行没有编号的：说不出不是它，排在宣告着它的编号的后面。
+        let unnamed = DiscoveredPeer(
+            id: original.id, name: "192.168.43.50", sinkID: easyConn, origin: .probed)
+        list.apply(.appeared(unnamed), from: easyConn)
+        XCTAssertEqual(list.candidates(for: original), [stale, fresh, unnamed])
+
+        // 原来的地址上是编号不同的另一台：不在里面。别的协议的、别的编号的也不在。
+        let other = peer("别人的车", id: original.id, sink: easyConn, identity: "HU-2")
+        list.apply(.updated(other), from: easyConn)
+        list.apply(
+            .appeared(peer("车机", id: "192.168.43.30:10930", sink: carLife, identity: "HU-1")), from: carLife)
+        XCTAssertEqual(list.candidates(for: original), [stale, fresh])
+
+        // 宣告着它的编号的那一行就在原来的地址上：只算一次。
+        list.apply(.updated(original), from: easyConn)
+        XCTAssertEqual(list.candidates(for: original), [stale, original, fresh])
+
+        // 要找的那一台自己没有编号：只有原来那一行，上面的不管有没有编号都认。
+        let anonymous = peer("无名", id: original.id, sink: easyConn)
+        XCTAssertEqual(list.candidates(for: anonymous), [original])
+        XCTAssertEqual(list.candidates(for: peer("无名", id: "10.0.0.9:10930", sink: easyConn)), [])
+    }
+
     /// 要找的那一台有编号、此刻不在表里，它原来的地址上是编号不同的另一台：那不是它。早先按原来那一行把另一台
     /// 找了回来——等它重新出现的、断线重连的就投到了别人的车上（车机的热点常常是同一个网关地址）。
     func testAnotherReceiverAtTheOldAddressIsNotTheSameReceiver() {

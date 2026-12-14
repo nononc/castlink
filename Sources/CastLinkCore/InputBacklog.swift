@@ -16,9 +16,20 @@ import Foundation
 /// - **抬起、取消前面最多一条移动一根手指**：边界来的时候，那几条「补位置」的不排在它前面——是抬起、取消的
 ///   这根手指自己的，不要了（抬起自己带着最后的位置）；别的手指的，挪到边界后面（它们还按着，位置晚一步到
 ///   不改意思）。
+///
+/// **「离开过原地」照画面的像素量**（`picture` 给了的时候）：离按下的地方横竖各自量，超过 `homeSlackPixels`
+/// 才算。和内容源自己那一头一个口径——车载界面那条通道的手指账（`TouchContactTable.homeSlack`）量的也是这
+/// 8 个像素。两头不一个口径的话，同一个手势排过队和没排过队意思不一样：原来这里照归一化坐标的 1% 量，画面
+/// 宽 1280 以上时拖出去 12 个像素不到 1%，被这里并没了（成了点一下）；画面小的时候抖 8 个像素反倒算离开过。
 struct InputBacklog {
-    /// 离按下的地方（归一化坐标，横竖各自量）不超过这么多算没离开过：手指按着不动，触控屏报的坐标也会抖。
+    /// 不知道画面多大时：离按下的地方（归一化坐标，横竖各自量）不超过这么多算没离开过。手指按着不动，
+    /// 触控屏报的坐标也会抖。
     static let homeSlack = 0.01
+    /// 知道画面多大时：不超过这么多个像素算没离开过（和 `TouchContactTable.homeSlack` 是同一个数）。
+    static let homeSlackPixels = 8
+
+    /// 内容源此刻照多大的画面出（它拿这个尺寸把归一化坐标换成像素）。不知道为 nil：照 `homeSlack` 量。
+    var picture: (width: Int, height: Int)?
 
     private struct Queued {
         var event: InputEvent
@@ -60,12 +71,12 @@ struct InputBacklog {
             queue[latest].event = event
             return
         }
-        let held = Self.distance(of: queue[kept].event, from: press.origin)
-        if Self.distance(touch.point, press.origin) >= held {
+        let held = distance(of: queue[kept].event, from: press.origin)
+        if distance(touch.point, press.origin) >= held {
             // 最新的这一下也是最远的：一条就够。
             queue[kept].event = event
             if latest != kept { queue.remove(at: latest) }
-        } else if held <= Self.homeSlack {
+        } else if held <= slack {
             queue[kept].event = event
         } else if latest != kept {
             queue[latest].event = event
@@ -110,17 +121,27 @@ struct InputBacklog {
     /// 这一条移动改不掉了（送走了、被边界封住了）：它带着的那根手指离开了原地的话，记下。
     private mutating func show(_ item: Queued) {
         guard let move = item.move, let press = presses[move.finger], press.serial == move.press,
-            Self.distance(of: item.event, from: press.origin) > Self.homeSlack
+            distance(of: item.event, from: press.origin) > slack
         else { return }
         presses[move.finger]?.shown = true
     }
 
-    private static func distance(of event: InputEvent, from origin: NormalizedPoint) -> Double {
+    /// 离按下的地方不超过这么多算没离开过，单位同 `distance(_:_:)`。
+    private var slack: Double { picture == nil ? Self.homeSlack : Double(Self.homeSlackPixels) }
+
+    private func distance(of event: InputEvent, from origin: NormalizedPoint) -> Double {
         guard case .touch(let touch) = event else { return 0 }
         return distance(touch.point, origin)
     }
 
-    private static func distance(_ point: NormalizedPoint, _ origin: NormalizedPoint) -> Double {
-        max(abs(point.x - origin.x), abs(point.y - origin.y))
+    /// 两点离多远（横竖各自量，取大的）。知道画面多大：多少个像素——两点各自换成像素（取最近的整数，内容源
+    /// 那一头也是这样换的）再相减。不知道：归一化坐标的差。
+    private func distance(_ point: NormalizedPoint, _ origin: NormalizedPoint) -> Double {
+        guard let picture else { return max(abs(point.x - origin.x), abs(point.y - origin.y)) }
+        func pixels(_ a: Double, _ b: Double, _ extent: Int) -> Double {
+            abs((a * Double(extent)).rounded() - (b * Double(extent)).rounded())
+        }
+        return max(
+            pixels(point.x, origin.x, picture.width), pixels(point.y, origin.y, picture.height))
     }
 }

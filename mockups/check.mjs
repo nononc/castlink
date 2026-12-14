@@ -276,6 +276,19 @@ try {
     // 删的是上次用的那一台、App 正自己接着替它再试：那一轮到此为止（= theUserTookOver(why: "deleted")）
     const retrying = P('retry-waiting'); retrying.store.lastReceiver = { ...CAR_MEMORY }; retrying.snap.lastReceiver = { ...CAR_MEMORY };
     out.deleteWhileRetrying = [!!retrying.snap.autoRetry, !!retrying.retryRound, retrying.deleteCar('easyconn.reverse|HU-0001'), retrying.snap.autoRetry, !!retrying.retryRound];
+    // 删的是上次用的那一台（另一台），App 正等着的、正自己接着再试的是这一台：这一台的那一段不动、到点照旧
+    // （= CastController.deleteCar 只收替删掉的那一台办的）；删的就是正等着的那一台才不等
+    const OTHER_CAR = { sinkID: 'easyconn.reverse', identity: 'HU-0009', name: '另一台' }, OTHER_CAR_KEY = 'easyconn.reverse|HU-0009';
+    const lastUsedIsTheOther = (q) => { q.store.lastReceiver = { ...OTHER_CAR }; q.snap.lastReceiver = { ...OTHER_CAR }; q.store.cars = [...(q.store.cars ?? []), { ...OTHER_CAR }]; return q; };
+    const waitOf = (q) => [q.snap.awaitedReceiver?.state ?? null, q.snap.awaitedReceiver?.peer.identity ?? null];
+    const awaitingThis = lastUsedIsTheOther(P('fail-wifi-gone')); awaitingThis.castWhenListed(awaitingThis.snap.failedPeer);
+    out.deleteOtherWhileWaiting = [waitOf(awaitingThis), awaitingThis.deleteCar(OTHER_CAR_KEY), waitOf(awaitingThis), awaitingThis.snap.lastReceiver];
+    awaitingThis.advance(61000); out.deleteOtherWhileWaiting.push(waitOf(awaitingThis)[0]);
+    const awaitingItself = lastUsedIsTheOther(P('fail-wifi-gone')); awaitingItself.castWhenListed(awaitingItself.snap.failedPeer);
+    out.deleteTheAwaitedCar = [waitOf(awaitingItself), awaitingItself.deleteCar('easyconn.reverse|HU-0001'), awaitingItself.snap.awaitedReceiver, awaitingItself.snap.lastReceiver?.identity ?? null];
+    const retryingThis = lastUsedIsTheOther(P('retry-waiting'));
+    out.deleteOtherWhileRetrying = [!!retryingThis.snap.autoRetry, retryingThis.deleteCar(OTHER_CAR_KEY), retryingThis.snap.autoRetry?.peer.identity ?? null, retryingThis.snap.autoRetry?.step.kind ?? null, !!retryingThis.retryRound];
+    retryingThis.advance(6000); out.deleteOtherWhileRetrying.push(retryingThis.retryRound?.done ?? null);
     // 正带着热点去连这一台（等的当中）：不给删，那一次接着办（= deleteCar 里暂定的那一台算在它名下）
     const joining = P('net-away'); joining.world.carNowhere = true; joining.act('join-cast', { id: 'easyconn.reverse|HU-0001' }, zh); joining.advance(5000);
     out.deleteWhileJoining = [joining.deleteCar('easyconn.reverse|HU-0001'), joining.ui.joining, joining.store.lastReceiver?.name ?? null, !!joining.store.wifis?.['easyconn.reverse|HU-0001']];
@@ -381,6 +394,9 @@ try {
     '删除此车机：正投着这一台时不删、什么都不动；停了之后删得掉——车机热点、屏幕 DPI、记着的像素、自动连接的开关、「上次用的是它」一起没了，它还在网络上就照没用过的车机列着',
     JSON.stringify([semantic.deleteWhileCasting, semantic.deleted]));
   check(eq(semantic.deleteWhileRetrying, [true, true, true, null, false]), '删除此车机：App 正自己接着替它再试的那一轮一并停下', JSON.stringify(semantic.deleteWhileRetrying));
+  check(eq(semantic.deleteOtherWhileWaiting, [['waiting', 'HU-0001'], true, ['waiting', 'HU-0001'], null, 'timedOut']), '删除此车机：删的是上次用的另一台，正等着的那一台照旧等、照旧到点', JSON.stringify(semantic.deleteOtherWhileWaiting));
+  check(eq(semantic.deleteTheAwaitedCar, [['waiting', 'HU-0001'], true, null, 'HU-0009']), '删除此车机：删的就是正等着的那一台，不等了；上次用的另一台不动', JSON.stringify(semantic.deleteTheAwaitedCar));
+  check(eq(semantic.deleteOtherWhileRetrying, [true, true, 'HU-0001', 'waiting', true, 1]), '删除此车机：删的是上次用的另一台，App 替这一台自己再试的那一轮不停、到点照试', JSON.stringify(semantic.deleteOtherWhileRetrying));
   check(eq(semantic.deleteWhileJoining, [false, 'easyconn.reverse|HU-0001', '我的车', true]), '删除此车机：正带着热点去连这一台时不给删，那一次接着办、存着的都在', JSON.stringify(semantic.deleteWhileJoining));
   check(semantic.fpsCap === 30, '帧率上限收紧协商帧率', String(semantic.fpsCap));
   check(eq(semantic.fpsFloor, [30, 30]), '帧率上限存不下比 30 低的：读出来是 30', JSON.stringify(semantic.fpsFloor));

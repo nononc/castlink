@@ -288,6 +288,16 @@ final class ScriptedSource: ProjectionSource, @unchecked Sendable {
         lock.withLock { injectionBlocked = true }
     }
 
+    /// 回注接口又收得动了：卡着的那几次这就返回，之后的照常。
+    func releaseInjection() {
+        let stuck = lock.withLock { () -> [UnsafeContinuation<Void, Never>] in
+            injectionBlocked = false
+            defer { stuckInjections.removeAll() }
+            return stuckInjections
+        }
+        stuck.forEach { $0.resume() }
+    }
+
     /// 正卡在回注接口里的调用数。
     var stuckInjectionCount: Int { lock.withLock { stuckInjections.count } }
 

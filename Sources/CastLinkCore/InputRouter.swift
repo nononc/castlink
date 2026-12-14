@@ -49,6 +49,8 @@ final class InputRouter: @unchecked Sendable {
     private var arbiter = TouchArbiter<Side>()
     /// 这一次投屏的回注队列；没有在往内容源送东西的投屏时为 nil。
     private var injector: InputInjector?
+    /// 内容源此刻照多大的画面出（`pictureIs`）；还没启动为 nil。
+    private var picture: (width: Int, height: Int)?
     private var notes: (any DiagnosticNotes)?
     /// 这一次投屏里预览送进去的按下数。
     private var previewPresses = 0
@@ -60,9 +62,19 @@ final class InputRouter: @unchecked Sendable {
     func castBegan(_ injector: InputInjector, notes: (any DiagnosticNotes)?) {
         lock.withLock {
             self.injector = injector
+            injector.pictureIs(picture)
             self.notes = notes
             previewPresses = 0
             blockedPresses = [:]
+        }
+    }
+
+    /// 内容源此刻照多大的画面出（启动时、接收端换了格式它跟着换成之后各说一次；还没启动为 nil）。回注队列
+    /// 拿它量排着的移动「离没离开过原地」（`InputBacklog.picture`）——队列在它之后才有的，建好时补说一遍。
+    func pictureIs(_ size: (width: Int, height: Int)?) {
+        lock.withLock {
+            picture = size
+            injector?.pictureIs(size)
         }
     }
 

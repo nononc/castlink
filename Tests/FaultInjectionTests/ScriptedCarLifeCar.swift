@@ -14,6 +14,9 @@ final class ScriptedCarLifeCar: ScriptedReceiver, @unchecked Sendable {
         /// 0 被敲门，1 三条通道连上，2 认证完成，3 视频协商完成，4 在收帧。
         var stage = 0
         var frames = ReceivedFrames()
+        /// 视频通道上已经看完的字节数（看完 = 是画面的已经记进 `frames`）。和手机那头这条连接的 `bytesSent`
+        /// 一样大时，手机写出去的这边都看完了。
+        var videoBytesHandled = 0
         var ended = false
     }
 
@@ -82,6 +85,7 @@ final class ScriptedCarLifeCar: ScriptedReceiver, @unchecked Sendable {
     var sessions: [Session] { lock.withLock { records } }
     var sessionCount: Int { lock.withLock { records.count } }
     var latestFrames: ReceivedFrames? { lock.withLock { records.last?.frames } }
+    var latestVideoBytesHandled: Int { lock.withLock { records.last?.videoBytesHandled ?? 0 } }
     /// 发现口上接进来、已经看完的连接有几条（算不算敲门都数；车机一条一条按先后看）。
     var connectionsLookedAt: Int { lock.withLock { looked } }
 
@@ -119,6 +123,9 @@ final class ScriptedCarLifeCar: ScriptedReceiver, @unchecked Sendable {
         private var buffer = Data()
         private var iterator: AsyncStream<Data>.AsyncIterator
         private let channel: Int
+        private var pulled = 0
+        /// 每切出一条消息叫一次（心跳也叫）：消息，和到它为止这条通道上一共切走了多少字节。
+        var onTaken: ((CarLifeMessage, Int) -> Void)?
 
         init(_ transport: any Transport, channel: Int) {
             iterator = transport.incoming.makeAsyncIterator()
@@ -130,8 +137,10 @@ final class ScriptedCarLifeCar: ScriptedReceiver, @unchecked Sendable {
                 guard let message = try? CarLifeFraming.take(from: &buffer, channel: channel) else {
                     guard let chunk = await iterator.next() else { return nil }
                     buffer.append(chunk)
+                    pulled += chunk.count
                     continue
                 }
+                onTaken?(message, pulled - buffer.count)
                 // 心跳（131074）不是哪一步的回包：手机超过 1 秒没东西可发就会发一条。真车机按消息号分发，这里跳过。
                 if message.id == 131_074 { continue }
                 return message
@@ -170,6 +179,12 @@ final class ScriptedCarLifeCar: ScriptedReceiver, @unchecked Sendable {
         update(index) { $0.stage = 1 }
         let commandReader = Reader(command, channel: 1)
         let videoReader = Reader(video, channel: 2)
+        videoReader.onTaken = { [weak self] message, taken in
+            self?.update(index) {
+                if message.id == 131_073 { $0.frames.accept(message.payload) }
+                $0.videoBytesHandled = taken
+            }
+        }
 
         func sendCommand(_ id: Int, _ payload: Data = Data()) async {
             guard let wire = try? CarLifeFraming.encode(CarLifeMessage(channel: 1, id: id, payload: payload))
@@ -220,9 +235,7 @@ final class ScriptedCarLifeCar: ScriptedReceiver, @unchecked Sendable {
         // 开始投屏，之后一直收帧。
         await sendCommand(98313)
         update(index) { $0.stage = 4 }
-        while let message = await videoReader.next() {
-            guard message.id == 131_073 else { continue }
-            update(index) { $0.frames.accept(message.payload) }
-        }
+        // 画面在 `onTaken` 里记（和「看完了多少字节」一起记，两个数对得上）。
+        while await videoReader.next() != nil {}
     }
 }

@@ -23,6 +23,7 @@ Tests/CastLinkPresentationTests/DiagnosticsClearingTests.swift: let before = try
 Tests/CastLinkPresentationTests/DiagnosticsClearingTests.swift: try FileManager.default.contentsOfDirectory(atPath: directory.path), ["app.jsonl"],
 Tests/CastLinkPresentationTests/DiagnosticsClearingTests.swift: try FileManager.default.contentsOfDirectory(atPath: directory.path), ["app.jsonl"], "还没满：没挪")
 Tests/CastLinkPresentationTests/DiagnosticsClearingTests.swift: try FileManager.default.contentsOfDirectory(atPath: directory.path).sorted(),
+Tests/CastLinkPresentationTests/DiagnosticsNotClearedTests.swift: ((try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []).sorted()
 Tests/CastLinkPresentationTests/DiagnosticsTests.swift: XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path).count, 51)
 Tests/CastLinkPresentationTests/DiagnosticsTests.swift: let bytes = try FileManager.default.contentsOfDirectory(atPath: directory.path)
 Tests/CastLinkPresentationTests/DiagnosticsTests.swift: let bytes = try FileManager.default.contentsOfDirectory(atPath: directory.path)

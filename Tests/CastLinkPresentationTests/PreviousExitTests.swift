@@ -316,11 +316,12 @@ private final class OrderedStore: DiagnosticsStore, @unchecked Sendable {
         lock.withLock { said.append("flush") }
     }
 
-    func removeAll() {
+    func removeAll() -> Bool {
         lock.withLock {
             said.append("removeAll")
             stored = []
         }
+        return true
     }
 }
 

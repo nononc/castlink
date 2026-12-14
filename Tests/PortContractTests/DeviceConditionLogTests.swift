@@ -56,6 +56,60 @@ final class DeviceConditionLogTests: XCTestCase {
             ])
     }
 
+    // MARK: 再说一遍现状（记录清空之后、每一遍开投时）
+
+    /// 记过 nominal / 70% / 没接电，记录清了，再说一遍同样的：两样照样各记一笔。「变了才记」的那一头不知道
+    /// 记录已经删了，照它的规矩这里一笔都不会有。
+    func testRestatingNotesBothEvenThoughNothingChanged() {
+        log.observed(condition(.nominal, 70, .unplugged))
+        log.restate(condition(.nominal, 70, .unplugged))
+        XCTAssertEqual(
+            story,
+            [
+                "device.thermal state=nominal", "device.battery level=70 state=unplugged",
+                "device.thermal state=nominal", "device.battery level=70 state=unplugged",
+            ])
+    }
+
+    /// 再说一遍之后，规矩还是「变了才记」：同样的不记，温控变了只记温控。
+    func testAfterRestatingOnlyChangesAreNoted() {
+        log.observed(condition(.nominal, 70, .unplugged))
+        log.restate(condition(.nominal, 70, .unplugged))
+        log.observed(condition(.nominal, 70, .unplugged))
+        XCTAssertEqual(story.count, 4, "和刚说的一样：不记")
+        log.observed(condition(.fair, 70, .unplugged))
+        XCTAssertEqual(story.count, 5)
+        XCTAssertEqual(story.last, "device.thermal state=fair")
+    }
+
+    /// 再说一遍时读到的和上一笔不一样：记的是这一次读到的，两样各一笔，不多记。
+    func testRestatingNotesWhatIsReadNow() {
+        log.observed(condition(.nominal, 70, .unplugged))
+        log.restate(condition(.fair, 65, .charging))
+        XCTAssertEqual(
+            Array(story.suffix(2)), ["device.thermal state=fair", "device.battery level=65 state=charging"])
+        XCTAssertEqual(story.count, 4)
+        log.observed(condition(.fair, 65, .charging))
+        XCTAssertEqual(story.count, 4)
+    }
+
+    /// 头一次就是「再说一遍」（还没读过就开投了）：照样两样各一笔。
+    func testRestatingBeforeAnythingWasObservedNotesBoth() {
+        log.restate(condition(.serious, 20, .unplugged))
+        XCTAssertEqual(story, ["device.thermal state=serious", "device.battery level=20 state=unplugged"])
+    }
+
+    /// 读不到的写明读不到，不拿上一次读到的、也不拿「正常」顶上。
+    func testRestatingSaysUnknownForWhatCannotBeRead() {
+        log.observed(condition(.nominal, 70, .unplugged))
+        log.restate(condition(.unknown, nil, .unknown))
+        XCTAssertEqual(
+            Array(story.suffix(2)),
+            ["device.thermal state=unknown", "device.battery level=unknown state=unknown"])
+        log.restate(condition(.unknown, nil, .unknown))
+        XCTAssertEqual(story.count, 6, "读不到也是每次都说")
+    }
+
     func testGoingBackToAnEarlierReadingIsNotedAgain() {
         log.observed(condition(.nominal))
         log.observed(condition(.fair))

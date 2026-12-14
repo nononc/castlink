@@ -1816,6 +1816,8 @@ final class KeyframeCache: @unchecked Sendable {
     private var width = 0
     private var height = 0
     private var storedAt: Int64 = 0
+    /// 这一幅是发给哪一台车机的：那条会话握手里它报的编号（没报为 nil）。
+    private var shownTo: String?
     private var sets: EasyConnMirrorVideo.ParameterSets?
 
     /// 源交来的画面里见过的参数集（最近的）。有的源只在开头单独交一次参数集，之后的关键帧不带：
@@ -1827,20 +1829,29 @@ final class KeyframeCache: @unchecked Sendable {
     }
 
     /// - Parameter now: 记下的时刻（会话的钟）。垫帧时拿它算这一幅是多久以前的。
-    func store(_ frame: Data, width: Int, height: Int, at now: Int64 = 0) {
+    /// - Parameter receiver: 这一幅发给的那台车机在握手里报的编号（`EasyConnReverseSession.receiverIdentity`）；
+    ///   没报为 nil。
+    func store(_ frame: Data, width: Int, height: Int, at now: Int64 = 0, shownTo receiver: String? = nil) {
         lock.withLock {
             self.frame = frame
             self.width = width
             self.height = height
             storedAt = now
+            shownTo = receiver
         }
     }
 
-    /// 返回与给定尺寸匹配的缓存关键帧和它是什么时刻记下的；尺寸不符返回 nil（不能用，旧 SPS 会被车机首帧
-    /// 校验拒）。
-    func matching(width: Int, height: Int) -> (frame: Data, storedAt: Int64)? {
+    /// 返回可以垫给这台车机的缓存关键帧和它是什么时刻记下的。两样都对得上才给：
+    /// - 尺寸：不符的不能用，旧 SPS 会被车机首帧校验拒；
+    /// - 车机：`receiver` 是这条会话握手里车机报的编号，得和这一幅当初发给的那一台是同一个（两头都没报也算）。
+    ///   重连握上手的可能是另一台车机（原来的地址上换了一台，车机的热点常常是同一个网关地址）——垫是在握手里
+    ///   做的，上层要等握完手拿到会话才核对编号，垫了的话那一台已经收到一幅别人的画面。一头报了一头没报的
+    ///   说不清是不是同一台，也不垫：少垫一次只是它黑着多等一下新的关键帧。
+    func matching(width: Int, height: Int, for receiver: String? = nil) -> (frame: Data, storedAt: Int64)? {
         lock.withLock {
-            guard let frame, self.width == width, self.height == height else { return nil }
+            guard let frame, self.width == width, self.height == height, shownTo == receiver else {
+                return nil
+            }
             return (frame, storedAt)
         }
     }
@@ -1850,6 +1861,7 @@ final class KeyframeCache: @unchecked Sendable {
         lock.withLock {
             frame = nil
             (width, height, storedAt) = (0, 0, 0)
+            shownTo = nil
             sets = nil
         }
     }
@@ -2983,8 +2995,11 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
         _ = try await promise.value()
         // R-C 重连补帧：若缓存里有与本次协商尺寸一致的上一关键帧，立刻重发——车机先解出上一帧画面，
         // 不黑屏干等源补的新 IDR。MediaChannel.prime 随后进入等关键帧态，丢掉引用缺失参考帧的增量。
+        // 只垫给那一幅当初发给的那台车机（照握手里报的编号认，见 `KeyframeCache.matching`）：这时上层还没拿到
+        // 这条会话、没核对过它是谁。
         let (format, epoch) = negotiatedWithEpoch
-        if let primed = keyframeCache?.matching(width: format.width, height: format.height),
+        if let primed = keyframeCache?.matching(
+            width: format.width, height: format.height, for: receiverIdentity),
             await self.media.prime(primed.frame, formatEpoch: epoch)
         {
             notePrimed(primed, why: "reconnect")
@@ -3902,7 +3917,9 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
         // 和重连一样：缓存里有尺寸对得上的上一个关键帧就先补给车机，它不用黑着等新的。源的新关键帧要是
         // 已经抢先排进视频通道了，或者取出来之后车机又改了尺寸，就不补（见 `MediaChannel.prime`）。
         let (format, epoch) = negotiatedWithEpoch
-        if let primed = keyframeCache?.matching(width: format.width, height: format.height) {
+        if let primed = keyframeCache?.matching(
+            width: format.width, height: format.height, for: receiverIdentity)
+        {
             Interleaving.at(.returnPriming)
             if await media.prime(primed.frame, formatEpoch: epoch, onlyWhileWaiting: true) {
                 notePrimed(primed, why: "return")
@@ -4474,7 +4491,8 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
             // R-C：缓存关键帧（连同它被放行时的协商尺寸）供重连立即重发。
             if video.keyframe {
                 keyframeCache?.store(
-                    frame, width: admitted.width, height: admitted.height, at: clock?.now().nanos ?? 0)
+                    frame, width: admitted.width, height: admitted.height, at: clock?.now().nanos ?? 0,
+                    shownTo: receiverIdentity)
                 if prepared.problem == nil { negotiationLock.withLock { unusableKeyframeNoted = nil } }
             }
             // 入队即交给 MediaChannel 按信用主动推（可领先车机一帧），清队时它回调要关键帧。
@@ -4956,7 +4974,7 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
         }
         let firstTime = state.firstTime
         if firstTime {
-            notePulls()
+            // 取画面的那一笔总账（`notePulls`）不在这里记：要等视频口关了、在途的那一下发送落了地（见下面）。
             noteHeard()
             noteSlices()
             noteUnhandledRepeats()
@@ -4976,6 +4994,10 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
         videoPressure.send(false)
         videoPressure.finish()
         await media.close()
+        // 视频口关了：写任务已经退出，卡在发送里的那一幅也落了地（写成了，或者被打断、算没写成）。这时记取画面的
+        // 总账，`written` / `writeFailed` 才和这条会话最后的实时数、编排器记的 `session.sent` 是同一套数。收尾
+        // 一开头就记的话，那一幅两头都没算上。
+        if firstTime { notePulls() }
         // 建好了的会话，是自己判了失败、或链路正报着断的时候收尾的：网多半不通，这时关连接，结束通知到不了
         // 车机。四条都交出去留着，等下一次邀请连得上了再关（见 `HeldConnections`）；这期间也不往上面写——
         // 断着的时候去写，系统会把那条连接废掉，车机就更没有机会得知了。别的时候（用户停了、趁网还在先

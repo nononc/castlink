@@ -66,9 +66,11 @@ final class StagedSession: SinkSession, @unchecked Sendable {
     /// 接收端要一个关键帧（车机重连上了、解码器要从头来）。
     func requestKeyframe() { input.yield(.keyframeRequest) }
 
-    func touchDown(slot: Int) {
-        input.yield(
-            .touch(TouchEvent(phase: .began, point: NormalizedPoint(x: 0.5, y: 0.5), pointerID: slot)))
+    func touchDown(slot: Int) { touch(.began, slot: slot) }
+
+    /// 车机那头的一根手指按下、拖、抬起（竖着都在中间）。
+    func touch(_ phase: TouchEvent.Phase, slot: Int, x: Double = 0.5) {
+        input.yield(.touch(TouchEvent(phase: phase, point: NormalizedPoint(x: x, y: 0.5), pointerID: slot)))
     }
 
     /// 之后的发帧都卡住，直到所在任务被取消。

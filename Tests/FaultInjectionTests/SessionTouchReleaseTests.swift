@@ -6,7 +6,7 @@ import XCTest
 
 /// 一条由用例摆布的会话：可以替车机发输入事件，可以让下一次发帧报错。
 final class PuppetSession: SinkSession, @unchecked Sendable {
-    let negotiated = NegotiatedFormat(width: 1280, height: 720, fps: 30, videoCodec: .h264, hasAudio: false)
+    let negotiated: NegotiatedFormat
     let inputEvents: AsyncStream<InputEvent>
     private let input: AsyncStream<InputEvent>.Continuation
     private let lock = NSLock()
@@ -14,7 +14,9 @@ final class PuppetSession: SinkSession, @unchecked Sendable {
     private var sent = 0
     private var teardowns = 0
 
-    init() {
+    init(width: Int = 1280, height: Int = 720) {
+        negotiated = NegotiatedFormat(
+            width: width, height: height, fps: 30, videoCodec: .h264, hasAudio: false)
         var made: AsyncStream<InputEvent>.Continuation!
         inputEvents = AsyncStream { made = $0 }
         input = made
@@ -51,12 +53,20 @@ final class PuppetSession: SinkSession, @unchecked Sendable {
 
 final class PuppetSink: ProjectionSink, @unchecked Sendable {
     let id = SinkID("puppet")
-    let capabilities = SinkCapabilities(
-        codecs: [.h264], maxWidth: 1280, maxHeight: 720, maxFPS: 30, wantsAudio: false, sendsInput: true)
+    let capabilities: SinkCapabilities
+    /// 它的会话谈成的画面是多少像素。
+    private let size: (width: Int, height: Int)
     private let lock = NSLock()
     private var made: [PuppetSession] = []
     private var gate: OneShotSignal?
     private var waiting = 0
+
+    init(width: Int = 1280, height: Int = 720) {
+        size = (width, height)
+        capabilities = SinkCapabilities(
+            codecs: [.h264], maxWidth: width, maxHeight: height, maxFPS: 30, wantsAudio: false,
+            sendsInput: true)
+    }
 
     var sessions: [PuppetSession] { lock.withLock { made } }
     /// 正停在 `connect` 里等放行的有几个。
@@ -88,7 +98,7 @@ final class PuppetSink: ProjectionSink, @unchecked Sendable {
             lock.withLock { waiting -= 1 }
             try Task.checkCancellation()
         }
-        let session = PuppetSession()
+        let session = PuppetSession(width: size.width, height: size.height)
         lock.withLock { made.append(session) }
         return session
     }

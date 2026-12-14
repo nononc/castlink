@@ -6,6 +6,10 @@ import XCTest
 
 @testable import CastLinkAppCore
 
+/// 照种子随便排的用例从哪个种子起：平时是 0（固定的那一组，败了能原样重放）；`CASTLINK_FUZZ_SEED=数字` 换一组
+/// （`Tools/ci/fuzz-seeds.sh`；想多试些排法就换着多跑几遍）。
+private let seedBase = UInt64(ProcessInfo.processInfo.environment["CASTLINK_FUZZ_SEED"] ?? "") ?? 0
+
 /// 这里的几台车。我的车和别人的车在同一个地址上，编号不同。
 private enum Cars {
     static let address = "192.168.43.1:10930"
@@ -212,6 +216,17 @@ final class AnotherCarAtTheSameAddressTests: XCTestCase {
             XCTAssertTrue(outcome.reached, "\(what)；拨过的退避：\(outcome.passed)", file: file, line: line)
         }
 
+        /// 同上，等不到不算失败：答等没等到。`withinSeconds` 是真的秒数——等不到的时候白等这么久。
+        func reconnectingQuietly(
+            upTo limit: Int, withinSeconds seconds: Double,
+            _ condition: @escaping @Sendable () async -> Bool
+        ) async -> Bool {
+            await world.clock.passing(
+                Self.backoffs, since: reconnectBegan.count, upTo: limit, withinSeconds: seconds,
+                until: condition
+            ).reached
+        }
+
         /// 重连那一圈再转这么多秒（照钟上的读数：一只一只退避拨过去，拨够为止）。
         func reconnecting(forSeconds seconds: Int, file: StaticString = #filePath, line: UInt = #line) async {
             let clock = world.clock
@@ -402,6 +417,31 @@ final class AnotherCarAtTheSameAddressTests: XCTestCase {
         await rig.reconnecting(until: "连回了我的车") { isStreaming(await controller.snapshot) }
         XCTAssertEqual(sink.connectsBegun, 4)
         XCTAssertEqual(sink.videoFrames(inSession: 2).count, 0)
+        await controller.stopCasting()
+        await controller.stopDiscovery()
+    }
+
+    /// 投着我的车，会话断了，它那条宣告还留在清单里（旧的），那个地址上答话的已经是另一台；随后它在另一个
+    /// 地址上宣告出来——清单里有两行宣告着它的编号，旧的排在前面。握到过别人的那一行不再认，去连另一行。
+    func testReconnectingTriesTheOtherRowAnnouncingMyCarAfterTheFirstAnsweredAsAnother() async throws {
+        let rig = Rig()
+        rig.sink.sayIdentity(Cars.mine.identity)
+        try await rig.castToMyCarUntilPicture()
+        let (controller, sink) = (rig.controller, rig.sink)
+
+        sink.sayIdentity(Cars.theirs.identity)
+        try await rig.theSessionDrops()
+        await rig.reconnecting(until: "旧的那一行握到了别人，拆了") {
+            sink.connectsBegun == 2 && sink.teardowns == 2
+        }
+        sink.sayIdentity("HU-MINE", at: Cars.mineMoved.id)
+        sink.report(.appeared(Cars.mineMoved))
+        try await rig.waitUntilListed([Cars.mine, Cars.mineMoved], "两行都宣告着我的车的编号，旧的排在前面")
+        await rig.reconnecting(until: "连回了我的车") { isStreaming(await controller.snapshot) }
+        XCTAssertEqual(sink.connectTargets.last, Cars.mineMoved)
+        XCTAssertEqual(sink.connectsBegun, 3, "握到过别人的那一行没有再去连")
+        XCTAssertEqual(sink.videoFrames(inSession: 2).count, 0, "一帧画面都不给别人的车")
+        XCTAssertEqual(rig.starts, [Cars.address], "还是那一次投屏")
         await controller.stopCasting()
         await controller.stopDiscovery()
     }
@@ -846,8 +886,9 @@ final class AnotherCarAtTheSameAddressTests: XCTestCase {
         XCTAssertEqual(sink.connectsBegun, 2, "那一行还在试：先不动")
 
         sink.releaseConnects()
+        // 快照里先有这一次投屏、编排器随后才去连：等到它真的去连了再看连过哪几行。
         try await waitUntil("那一行拆了，投的是我的车") {
-            await controller.snapshot.session?.peer == Cars.mineMoved
+            await controller.snapshot.session?.peer == Cars.mineMoved && sink.connectsBegun == 3
         }
         XCTAssertEqual(sink.connectTargets, [Cars.mine, Cars.unnamed, Cars.mineMoved])
         XCTAssertEqual(sink.videoFrames(inSession: 2).count, 0)
@@ -926,10 +967,41 @@ final class AnotherCarAtTheSameAddressTests: XCTestCase {
 
         sink.sayIdentity(Cars.mine.identity)
         sink.report(.appeared(Cars.mine))
+        // 快照里先有这一次投屏、编排器随后才去连：等到它真的去连了那一行再看。
         try await waitUntil("我的车在原来的地址上宣告出来了：投它") {
-            await controller.snapshot.session?.peer == Cars.mine
+            await controller.snapshot.session?.peer == Cars.mine && sink.connectTargets.last == Cars.mine
         }
-        XCTAssertEqual(sink.connectTargets.last, Cars.mine)
+        XCTAssertEqual(sink.connectsBegun, 3)
+        await controller.stopCasting()
+        await controller.stopDiscovery()
+    }
+
+    /// 清单里同时有两行宣告着我的车的编号：它原来的地址上那一行是旧的宣告（答话的是另一台），它自己在另一个
+    /// 地址上宣告出来的那一行排在后面。握到过别人的那一行不认了，认另一行——不因为旧的那一行排在前面就一直
+    /// 等到点。
+    func testTheRealCarIsCastWhenAStaleRowAnnouncingItsNumberComesFirst() async throws {
+        let rig = Rig(listsCars: true)
+        try await rig.waitForMyCarAfterCastingToItOnce(saying: Cars.mine.identity)
+
+        rig.sink.sayIdentity(Cars.theirs.identity)
+        rig.sink.report(.appeared(Cars.mine))
+        let (controller, sink) = (rig.controller, rig.sink)
+        try await waitUntil("旧的那一行握上了手、不是它、拆了，接着等") {
+            let snapshot = await controller.snapshot
+            return sink.connects == 2 && sink.teardowns == 2 && snapshot.session == nil
+                && snapshot.awaitedReceiver?.state == .waiting
+        }
+
+        sink.sayIdentity("HU-MINE", at: Cars.mineMoved.id)
+        sink.report(.appeared(Cars.mineMoved))
+        try await rig.waitUntilListed([Cars.mine, Cars.mineMoved], "两行都宣告着我的车的编号，旧的排在前面")
+        try await waitUntil("投的是后出现的那一行") {
+            await controller.snapshot.session?.peer == Cars.mineMoved
+                && sink.connectTargets.last == Cars.mineMoved
+        }
+        XCTAssertEqual(sink.connectsBegun, 3, "旧的那一行只被握过一次手")
+        let found = await controller.snapshot
+        XCTAssertNil(found.awaitedReceiver, "等到了")
         await controller.stopCasting()
         await controller.stopDiscovery()
     }
@@ -949,7 +1021,9 @@ final class AnotherCarAtTheSameAddressTests: XCTestCase {
         }
         sink.sayIdentity(Cars.mine.identity)
         sink.report(.appeared(Cars.mine))
-        try await waitUntil("它自己宣告出来了：投它") { await controller.snapshot.session?.peer == Cars.mine }
+        try await waitUntil("它自己宣告出来了：投它") {
+            await controller.snapshot.session?.peer == Cars.mine && sink.connectsBegun == 3
+        }
         XCTAssertEqual(sink.connectTargets, [Cars.mine, Cars.unnamed, Cars.mine])
         let found = await controller.snapshot
         XCTAssertNil(found.awaitedReceiver)
@@ -1238,6 +1312,173 @@ final class AnotherCarAtTheSameAddressTests: XCTestCase {
         await controller.stopDiscovery()
     }
 
+    /// 试连到的那一行握上手认成了我的车；它换了地址宣告出来，重连连到了新地址；之后再断一次——去连的是它上一次
+    /// 连上的那个地址，不退回最开始那一个。新地址上的宣告撤了（实车连上两三秒就撤）也一样。出过：第二次断线
+    /// 去连的是最开始的地址，新地址还宣告着也不认。
+    func testASecondDropReconnectsWhereTheCarWasLastReached() async throws {
+        for stillAnnounced in [true, false] {
+            let rig = Rig(listsCars: true, sink: HeldSink(announcing: Cars.unnamed))
+            let (controller, sink, world) = (rig.controller, rig.sink, rig.world)
+            sink.sayIdentity(Cars.mine.identity)
+            await controller.startDiscovery()
+            try await rig.waitUntilListed([Cars.unnamed], "那一行在清单里")
+            await controller.cast(to: try unwrap(await controller.snapshot.receivers.rows.first))
+            try await waitUntil("内容源起来了") { world.captures.latestSource?.isStarted == true }
+            try await world.emitFrame(0)
+            try await waitUntil("正在出画面，认成了我的车") {
+                let snapshot = await controller.snapshot
+                return isStreaming(snapshot) && snapshot.session?.peer.identity == Cars.mine.identity
+            }
+
+            sink.report(.disappeared(id: Cars.address))
+            sink.report(.appeared(Cars.mineMoved))
+            try await rig.waitUntilListed([Cars.mineMoved], "它换了地址宣告出来")
+            try await rig.theSessionDrops()
+            await rig.reconnecting(until: "头一次断线：连回了新地址") {
+                let snapshot = await controller.snapshot
+                return sink.connectsBegun == 2 && isStreaming(snapshot)
+            }
+            if !stillAnnounced {
+                sink.report(.disappeared(id: Cars.mineMoved.id))
+                try await rig.waitUntilListed([], "新地址上的宣告撤了")
+            }
+
+            try await rig.theSessionDrops()
+            await rig.reconnecting(until: "第二次断线：又连回来了") {
+                let snapshot = await controller.snapshot
+                return sink.connectsBegun == 3 && isStreaming(snapshot)
+            }
+            XCTAssertEqual(
+                sink.connectTargets.map(\.id), [Cars.address, Cars.mineMoved.id, Cars.mineMoved.id],
+                "新地址上的宣告\(stillAnnounced ? "还在" : "撤了")：第二次去连的是上一次连上的地址")
+            let after = await controller.snapshot
+            XCTAssertEqual(after.session?.peer.identity, Cars.mine.identity)
+            XCTAssertEqual(after.session?.peer.id, Cars.mineMoved.id)
+            await controller.stopCasting()
+            await controller.stopDiscovery()
+        }
+    }
+
+    /// 试连到的那一行握上手认成了我的车；它换了地址宣告出来；断线之后去连新地址，头一回没连上——下一回还是去
+    /// 新地址，不退回最开始那个地址（它早不在那儿了；车机的热点常常是同一个网关地址，那儿可能是别人的车）。
+    /// 出过：去连新地址的那一下，这一次投屏记着的地址跟着改成了新地址，没连上；下一回编排器拿来问的还是最开始
+    /// 那一行（没有编号），控制器认它的编号要「记着的地址就是来问的地址」，对不上，于是照没有编号的原地址去连。
+    func testAFailedReconnectAtTheNewAddressIsTriedThereAgainNotAtTheOldOne() async throws {
+        let rig = Rig(listsCars: true, sink: HeldSink(announcing: Cars.unnamed))
+        let (controller, sink, world) = (rig.controller, rig.sink, rig.world)
+        sink.sayIdentity(Cars.mine.identity)
+        await controller.startDiscovery()
+        try await rig.waitUntilListed([Cars.unnamed], "那一行在清单里")
+        await controller.cast(to: try unwrap(await controller.snapshot.receivers.rows.first))
+        try await waitUntil("内容源起来了") { world.captures.latestSource?.isStarted == true }
+        try await world.emitFrame(0)
+        try await waitUntil("正在出画面，认成了我的车") {
+            let snapshot = await controller.snapshot
+            return isStreaming(snapshot) && snapshot.session?.peer.identity == Cars.mine.identity
+        }
+
+        sink.report(.disappeared(id: Cars.address))
+        sink.report(.appeared(Cars.mineMoved))
+        try await rig.waitUntilListed([Cars.mineMoved], "它换了地址宣告出来")
+        sink.failNextConnect(TransportError.refused)
+        try await rig.theSessionDrops()
+        await rig.reconnecting(until: "新地址头一回没连上，之后连回来了") {
+            let snapshot = await controller.snapshot
+            return sink.connectsBegun >= 3 && isStreaming(snapshot)
+        }
+        XCTAssertEqual(
+            sink.connectTargets.map(\.id), [Cars.address, Cars.mineMoved.id, Cars.mineMoved.id],
+            "没连上的那一回之后还是去新地址")
+        let after = await controller.snapshot
+        XCTAssertEqual(after.session?.peer.identity, Cars.mine.identity)
+        XCTAssertEqual(after.session?.peer.id, Cars.mineMoved.id)
+        await controller.stopCasting()
+        await controller.stopDiscovery()
+    }
+
+    /// 同上，老地址上这时已经是别人的车（宣告着别的编号）：去连新地址没连上的那一回之后，不去连别人的车——
+    /// 一次都不连。出过：丢了编号照老地址去找，那儿宣告着的那一台「说不出不是它」，就去连了；握上手才拆，
+    /// 别人的车白被邀请一次，这一次投屏记着的车机还跟着改成了那一台。
+    func testAfterAFailedReconnectAtTheNewAddressAnotherCarAtTheOldOneIsNotInvited() async throws {
+        let rig = Rig(listsCars: true, sink: HeldSink(announcing: Cars.unnamed))
+        let (controller, sink, world) = (rig.controller, rig.sink, rig.world)
+        sink.sayIdentity(Cars.mine.identity)
+        await controller.startDiscovery()
+        try await rig.waitUntilListed([Cars.unnamed], "那一行在清单里")
+        await controller.cast(to: try unwrap(await controller.snapshot.receivers.rows.first))
+        try await waitUntil("内容源起来了") { world.captures.latestSource?.isStarted == true }
+        try await world.emitFrame(0)
+        try await waitUntil("正在出画面，认成了我的车") {
+            let snapshot = await controller.snapshot
+            return isStreaming(snapshot) && snapshot.session?.peer.identity == Cars.mine.identity
+        }
+
+        sink.report(.disappeared(id: Cars.address))
+        sink.report(.appeared(Cars.mineMoved))
+        sink.report(.appeared(Cars.theirs))
+        sink.sayIdentity(try unwrap(Cars.theirs.identity), at: Cars.address)
+        try await waitUntil("我的车换了地址宣告出来，老地址上是别人的车") {
+            await controller.snapshot.receivers.rows.map(\.peer.id).sorted()
+                == [Cars.address, Cars.mineMoved.id].sorted()
+        }
+        sink.failNextConnect(TransportError.refused)
+        try await rig.theSessionDrops()
+        await rig.reconnecting(until: "新地址头一回没连上，之后连回来了") {
+            let snapshot = await controller.snapshot
+            return sink.connectsBegun >= 3 && isStreaming(snapshot)
+        }
+        XCTAssertEqual(
+            sink.connectTargets.map(\.id), [Cars.address, Cars.mineMoved.id, Cars.mineMoved.id],
+            "别人的车一次都没去连")
+        let after = await controller.snapshot
+        XCTAssertEqual(after.session?.peer.identity, Cars.mine.identity, "这一次投屏还是我的车的")
+        XCTAssertEqual(after.session?.peer.id, Cars.mineMoved.id)
+        await controller.stopCasting()
+        await controller.stopDiscovery()
+    }
+
+    /// 同上，开投时那一行是带着编号的：中间它那个地址上的宣告换成了一行没有编号的，重连连回去了（握手里报的
+    /// 还是它）——从这一回起编排器拿来问的是那一行没有编号的。之后它换了地址宣告出来，去连新地址头一回没连上：
+    /// 下一回还是去新地址。
+    func testAFailedReconnectIsTriedAtTheNewAddressAgainAfterAnUnnamedRowWasUsedOnce() async throws {
+        let rig = Rig(listsCars: true)
+        let (controller, sink, world) = (rig.controller, rig.sink, rig.world)
+        sink.sayIdentity(Cars.mine.identity)
+        await controller.startDiscovery()
+        try await rig.waitUntilListed([Cars.mine], "我的车在清单里")
+        await controller.cast(to: try unwrap(await controller.snapshot.receivers.rows.first))
+        try await waitUntil("内容源起来了") { world.captures.latestSource?.isStarted == true }
+        try await world.emitFrame(0)
+        try await waitUntil("正在出画面") { isStreaming(await controller.snapshot) }
+
+        sink.report(.disappeared(id: Cars.address))
+        sink.report(.appeared(Cars.unnamed))
+        try await rig.waitUntilListed([Cars.unnamed], "那个地址上换成了一行没有编号的")
+        try await rig.theSessionDrops()
+        await rig.reconnecting(until: "头一次断线：照原地址连回去了") {
+            let snapshot = await controller.snapshot
+            return sink.connectsBegun == 2 && isStreaming(snapshot)
+        }
+
+        sink.report(.disappeared(id: Cars.address))
+        sink.report(.appeared(Cars.mineMoved))
+        try await rig.waitUntilListed([Cars.mineMoved], "它换了地址宣告出来")
+        sink.failNextConnect(TransportError.refused)
+        try await rig.theSessionDrops()
+        await rig.reconnecting(until: "新地址头一回没连上，之后连回来了") {
+            let snapshot = await controller.snapshot
+            return sink.connectsBegun >= 4 && isStreaming(snapshot)
+        }
+        XCTAssertEqual(
+            sink.connectTargets.map(\.id),
+            [Cars.address, Cars.address, Cars.mineMoved.id, Cars.mineMoved.id], "没连上的那一回之后还是去新地址")
+        let after = await controller.snapshot
+        XCTAssertEqual(after.session?.peer.identity, Cars.mine.identity)
+        XCTAssertEqual(after.session?.peer.id, Cars.mineMoved.id)
+        await controller.stopCasting()
+        await controller.stopDiscovery()
+    }
+
     /// 握上手正是它的那一次，后来（还没出过画面）断了，重连握到的是别的编号、重连的额度用完：这是这一次投屏
     /// 自己没成，照平常出失败——不是「替它试的那一行不是它」，不回头接着等。
     func testACastThatWasItButWasLaterLostToAnotherCarFailsLikeAnyOtherCast() async throws {
@@ -1431,5 +1672,262 @@ final class AnotherCarAtTheSameAddressTests: XCTestCase {
         XCTAssertEqual(waiting.awaitedReceiver?.peer, Cars.mine)
         await rig.controller.stopWaitingForReceiver()
         await rig.controller.stopDiscovery()
+    }
+
+    // MARK: 界面交来的那一行是早先看到的（填热点表单的那十几秒）
+
+    /// 界面手里那一行是我的车在原来地址上的样子。交来开投的那一下（「保存并投屏」），我的车已经换了地址、原来的
+    /// 地址上是别人的车：连的是我的车现在的地址，原来的地址一次都不连。
+    func testARowSeenEarlierIsCastWhereTheCarIsNow() async throws {
+        let rig = Rig()
+        await rig.controller.startDiscovery()
+        try await rig.waitUntilListed([Cars.mine], "我的车出现在清单里")
+        let seenEarlier = try unwrap(await rig.controller.snapshot.receivers.rows.first)
+        rig.sink.report(.appeared(Cars.theirs))
+        rig.sink.report(.appeared(Cars.mineMoved))
+        let (controller, sink) = (rig.controller, rig.sink)
+        try await rig.waitUntilListed([Cars.theirs, Cars.mineMoved], "我的车换了地址，原来的地址上是别人的车")
+
+        await controller.cast(to: seenEarlier)
+        try await waitUntil("去连了") { sink.connectsBegun == 1 }
+        XCTAssertEqual(sink.connectTargets, [Cars.mineMoved], "连的是我的车现在的地址；原来的地址上是别人的车")
+        XCTAssertEqual(rig.starts, [Cars.mineMoved.id])
+        try await waitUntil("投的是我的车") { await controller.snapshot.session?.peer == Cars.mineMoved }
+        XCTAssertEqual(sink.connectTargets, [Cars.mineMoved], "原来的地址一次都不连")
+        await controller.stopCasting()
+        await controller.stopDiscovery()
+    }
+
+    /// 同上，我的车这时不在清单里（下线了）、原来的地址上是别人的车：不连那个地址，照「不在」等着我的车；它在
+    /// 别的地址上露面了才投。
+    func testARowSeenEarlierWhoseAddressAnotherCarTookWaitsForTheCar() async throws {
+        let rig = Rig()
+        await rig.controller.startDiscovery()
+        try await rig.waitUntilListed([Cars.mine], "我的车出现在清单里")
+        let seenEarlier = try unwrap(await rig.controller.snapshot.receivers.rows.first)
+        rig.sink.report(.appeared(Cars.theirs))
+        try await rig.waitUntilListed([Cars.theirs], "原来的地址上换成了别人的车")
+
+        await rig.controller.cast(to: seenEarlier)
+        await rig.settle()
+        XCTAssertEqual(rig.sink.connectsBegun, 0, "别人的车：一次都不连")
+        XCTAssertEqual(rig.starts, [])
+        let waiting = await rig.controller.snapshot
+        XCTAssertNil(waiting.session)
+        XCTAssertEqual(waiting.awaitedReceiver?.state, .waiting, "照不在等着我的车")
+        XCTAssertEqual(waiting.awaitedReceiver?.peer, Cars.mine)
+
+        rig.sink.report(.appeared(Cars.mineMoved))
+        let (controller, sink) = (rig.controller, rig.sink)
+        try await waitUntil("我的车换了地址出现：投它") { sink.connectTargets == [Cars.mineMoved] }
+        await controller.stopCasting()
+        await controller.stopDiscovery()
+    }
+
+    /// 那一行还在清单里原样摆着的（平常点一行就是这样）、它刚从清单里没了而地址上没有别人的：照旧连它那个地址。
+    func testARowStillListedOrJustGoneIsCastAtItsAddressAsBefore() async throws {
+        let listed = Rig()
+        await listed.controller.startDiscovery()
+        try await listed.waitUntilListed([Cars.mine], "我的车出现在清单里")
+        await listed.controller.cast(to: try unwrap(await listed.controller.snapshot.receivers.rows.first))
+        let listedSink = listed.sink
+        try await waitUntil("连的是它那一行") { listedSink.connectTargets == [Cars.mine] }
+        let casting = await listed.controller.snapshot
+        XCTAssertNil(casting.awaitedReceiver)
+        await listed.controller.stopCasting()
+        await listed.controller.stopDiscovery()
+
+        let gone = Rig()
+        await gone.controller.startDiscovery()
+        try await gone.waitUntilListed([Cars.mine], "我的车出现在清单里")
+        let seenEarlier = try unwrap(await gone.controller.snapshot.receivers.rows.first)
+        gone.sink.report(.disappeared(id: Cars.address))
+        try await gone.waitUntilListed([], "它的宣告没了，地址上没有别人")
+        await gone.controller.cast(to: seenEarlier)
+        let goneSink = gone.sink
+        try await waitUntil("照旧连它原来的地址") { goneSink.connectTargets == [Cars.mine] }
+        let trying = await gone.controller.snapshot
+        XCTAssertNil(trying.awaitedReceiver, "不改成等它")
+        await gone.controller.stopCasting()
+        await gone.controller.stopDiscovery()
+    }
+
+    /// 那一行没有编号（试连到的），交来的时候那个地址上的车机宣告出了编号：说不出不是它，照旧连那个地址。
+    func testARowWithoutANumberSeenEarlierIsStillCastAtItsAddress() async throws {
+        let rig = Rig(sink: HeldSink(announcing: Cars.unnamed))
+        await rig.controller.startDiscovery()
+        try await rig.waitUntilListed([Cars.unnamed], "一行没有编号的出现在清单里")
+        let seenEarlier = try unwrap(await rig.controller.snapshot.receivers.rows.first)
+        rig.sink.report(.appeared(Cars.theirs))
+        try await rig.waitUntilListed([Cars.theirs], "那个地址上的车机宣告出了编号")
+
+        await rig.controller.cast(to: seenEarlier)
+        let sink = rig.sink
+        try await waitUntil("连的是那个地址") { sink.connectTargets.map(\.id) == [Cars.address] }
+        let casting = await rig.controller.snapshot
+        XCTAssertNil(casting.awaitedReceiver)
+        await rig.controller.stopCasting()
+        await rig.controller.stopDiscovery()
+    }
+
+    // MARK: 重连那一圈照种子随便排
+
+    /// 清单里一台车机摆成什么样。
+    private enum Listing: CaseIterable {
+        /// 宣告着它自己的编号。
+        case announced
+        /// 那个地址上有一行，没有编号（没人宣告、试连到的）。
+        case unnamed
+        /// 清单里没有它。
+        case absent
+    }
+
+    /// 固定种子的随机数（SplitMix64）：同一个种子每一遍给同一串。
+    private struct Dice {
+        var state: UInt64
+        mutating func roll(_ sides: Int) -> Int {
+            state &+= 0x9E37_79B9_7F4A_7C15
+            var z = state
+            z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+            z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+            return Int((z ^ (z >> 31)) % UInt64(sides))
+        }
+    }
+
+    private static let places = [Cars.address, Cars.mineMoved.id]
+    private static let theirIdentity = "HU-THEIRS"
+
+    private static func row(at place: String, _ listing: Listing, mine: Bool) -> DiscoveredPeer? {
+        switch listing {
+        case .absent: return nil
+        case .unnamed:
+            return DiscoveredPeer(
+                id: place, name: String(place.prefix { $0 != ":" }), sinkID: HeldSink.sinkID, origin: .probed)
+        case .announced:
+            return DiscoveredPeer(
+                id: place, name: mine ? "我的车" : "别人的车", sinkID: HeldSink.sinkID,
+                identity: mine ? Cars.mine.identity : theirIdentity)
+        }
+    }
+
+    /// 投着我的车，一轮一轮地折腾：它在两个地址之间挪、它的宣告在「带编号 / 没编号的一行 / 没有」之间换、它不在的
+    /// 那个地址上来了别人的车（宣告着、不宣告、清单里没有）又走、去连的头一回连不上；每一轮断一次线，让重连那
+    /// 一圈转。不管怎么排：
+    /// - 宣告着别的编号的那一行一次都不去连；
+    /// - 握手里报别的编号的会话一帧画面都收不到；
+    /// - 这一次投屏一直在，一直记在我的车名下；
+    /// - 我的车宣告着编号的时候，转不了几轮就连回它那儿，出画面。
+    /// 出过（这一条照种子排出来的那一种，见上面三条）：去连新地址没连上的那一回之后丢了编号，照老地址去连
+    /// 别人的车。
+    ///
+    /// 没摆的一种：别人的车顶着**我的车留下的旧宣告**答话（同一个编号两条宣告，另有专门的用例）。那一种里
+    /// 「宣告着就连得回去」不成立——握到过别人的那个地址，上层的说法没变之前编排器不再去连，哪怕后来我的车真的
+    /// 回到了那个地址上（是有意的取舍：不一遍一遍去邀请别人的车）。
+    func testHoweverTheReconnectsGoTheCastNeverTurnsToAnotherCarAndComesBackWhenItCan() async throws {
+        for seed in 1...16 {
+            try await reconnectWalk(seed: seedBase &+ UInt64(seed), episodes: 10)
+        }
+    }
+
+    private func reconnectWalk(seed: UInt64, episodes: Int) async throws {
+        var dice = Dice(state: seed)
+        // 开投时那一行带不带编号两种都走。
+        let startsUnnamed = dice.roll(2) == 0
+        let rig = Rig(
+            listsCars: true, sink: HeldSink(announcing: startsUnnamed ? Cars.unnamed : Cars.mine),
+            reconnects: 1000)
+        let (controller, sink, world) = (rig.controller, rig.sink, rig.world)
+        sink.sayIdentity(nil)
+        sink.sayIdentity(try unwrap(Cars.mine.identity), at: Cars.address)
+        sink.nobodyIs(at: [Cars.mineMoved.id])
+        await controller.startDiscovery()
+        try await rig.waitUntilListed([startsUnnamed ? Cars.unnamed : Cars.mine], "种子 \(seed)：那一行在清单里")
+        await controller.cast(to: try unwrap(await controller.snapshot.receivers.rows.first))
+        try await waitUntil("种子 \(seed)：内容源起来了") { world.captures.latestSource?.isStarted == true }
+        try await world.emitFrame(0)
+        try await waitUntil("种子 \(seed)：正在出画面，是我的车") {
+            let snapshot = await controller.snapshot
+            return isStreaming(snapshot) && snapshot.session?.peer.identity == Cars.mine.identity
+        }
+
+        var story: [String] = []
+        var frame = 1
+        // 上一轮转完还没连回去：这一轮让我的车宣告着编号。连不回去的那一段不连着拖好几轮——断着满两分钟（钟上的）
+        // 控制器照「车机没回来」收场，那是另一回事。
+        var stillAway = false
+        for episode in 1...episodes {
+            // 这一轮世界是什么样：我的车在哪、清单里怎么摆；另一个地址上有没有别人的车、怎么摆。最后一轮我的车
+            // 宣告着编号（收尾时得连得回去）。
+            let mineAt = Self.places[dice.roll(2)]
+            let otherPlace = Self.places.first { $0 != mineAt } ?? mineAt
+            let drawn = [Listing.announced, .unnamed, .absent][dice.roll(3)]
+            let mineListed = episode == episodes || stillAway ? Listing.announced : drawn
+            let strangerIsThere = dice.roll(3) != 0
+            let strangerListed = Listing.allCases[dice.roll(3)]
+            let failsOnce = dice.roll(3) == 0
+            let what =
+                "种子 \(seed) 第 \(episode) 轮：我的车在 \(mineAt)（\(mineListed)），另一个地址上"
+                + (strangerIsThere ? "是别人的车（\(strangerListed)）" : "没有人")
+                + (failsOnce ? "，头一回连不上" : "")
+            story.append(what)
+
+            sink.sayIdentity(try unwrap(Cars.mine.identity), at: mineAt)
+            sink.sayIdentity(Self.theirIdentity, at: otherPlace)
+            sink.nobodyIs(at: strangerIsThere ? [] : [otherPlace])
+            let rows = [
+                Self.row(at: mineAt, mineListed, mine: true),
+                strangerIsThere ? Self.row(at: otherPlace, strangerListed, mine: false) : nil,
+            ].compactMap { $0 }
+            for place in Self.places { sink.report(.disappeared(id: place)) }
+            for row in rows { sink.report(.appeared(row)) }
+            let expected = rows.map { "\($0.id)|\($0.identity ?? "-")" }.sorted()
+            try await waitUntil("\(what)：清单摆好了") {
+                await controller.snapshot.receivers.rows.map { "\($0.peer.id)|\($0.peer.identity ?? "-")" }
+                    .sorted() == expected
+            }
+            if failsOnce { sink.failNextConnect(TransportError.refused) }
+            if isStreaming(await controller.snapshot) { try await rig.theSessionDrops() }
+
+            let backAtMyCar: @Sendable () async -> Bool = {
+                let snapshot = await controller.snapshot
+                return isStreaming(snapshot) && snapshot.session?.peer.id == mineAt
+                    && snapshot.session?.peer.identity == Cars.mine.identity
+            }
+            if mineListed == .announced {
+                let back = await rig.reconnectingQuietly(upTo: 16, withinSeconds: 30, backAtMyCar)
+                XCTAssertTrue(
+                    back,
+                    "\(what)：它宣告着编号，该连回它那儿。经过：\(story)；连过：\(sink.connectTargets.map(\.id))")
+            } else {
+                // 没宣告着编号的时候连不连得回去不一定（它挪了地方、没人说得出那一行是它）：转几轮就算，只核下面
+                // 那几条。
+                _ = await rig.reconnectingQuietly(upTo: 5, withinSeconds: 0.25, backAtMyCar)
+            }
+            await rig.settle()
+
+            let snapshot = await controller.snapshot
+            XCTAssertNotNil(snapshot.session, "\(what)：这一次投屏还在。经过：\(story)")
+            XCTAssertEqual(
+                snapshot.session?.peer.identity, Cars.mine.identity,
+                "\(what)：这一次投屏还记在我的车名下。经过：\(story)")
+            XCTAssertEqual(
+                sink.connectTargets.filter { $0.identity == Self.theirIdentity }.map(\.id), [],
+                "\(what)：宣告着别的编号的那一行一次都不去连。经过：\(story)")
+            guard snapshot.session != nil else { break }
+            stillAway = !isStreaming(snapshot)
+            if !stillAway {
+                try await world.emitFrame(frame)
+                frame += 1
+            }
+        }
+        await rig.settle()
+        for number in 1...max(1, sink.connects) {
+            guard let made = sink.made(session: number), made.identity == Self.theirIdentity else { continue }
+            XCTAssertEqual(
+                sink.videoFrames(inSession: number).count, 0,
+                "种子 \(seed)：握手里报别的编号的那条会话（第 \(number) 条）一帧都不该收到。经过：\(story)")
+        }
+        await controller.stopCasting()
+        await controller.stopDiscovery()
     }
 }

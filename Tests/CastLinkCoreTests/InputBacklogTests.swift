@@ -233,6 +233,75 @@ final class InputBacklogTests: XCTestCase {
         XCTAssertEqual(queued(events), ["began 0@0.50", "moved 0@0.50", "ended 0@0.50"])
     }
 
+    /// 知道画面多大的时候「离没离开过原地」照像素量：超过 8 个像素才算，画面多宽都是这个数。画面宽 2000：
+    /// 0.004 是 8 个像素（抖动，留最新的），0.0045 是 9 个（离开过，留最远的）；宽 400 时 2% 才 8 个像素。
+    /// 不知道画面多大时照归一化坐标的 1% 量。
+    func testWithAKnownPictureSizeLeavingIsMeasuredInPixels() {
+        /// 按下、拖出去 `far`、回到原地、抬起都排着：抬起前面留着的那一条移动在哪儿。
+        func keptMove(_ far: Double, picture: (width: Int, height: Int)?) -> Double? {
+            var backlog = InputBacklog()
+            backlog.picture = picture
+            let events = [
+                touch(.began, 0.5), touch(.moved, 0.5 + far), touch(.moved, 0.5), touch(.ended, 0.5),
+            ]
+            events.forEach { backlog.add($0) }
+            var moves: [Double] = []
+            while let event = backlog.next() {
+                if case .touch(let touch) = event, touch.phase == .moved { moves.append(touch.point.x) }
+            }
+            XCTAssertEqual(moves.count, 1, "抬起前面只留一条移动")
+            return moves.first
+        }
+        XCTAssertEqual(keptMove(0.004, picture: (2000, 1000)), 0.5, "8 个像素：抖动，留最新的")
+        XCTAssertEqual(keptMove(0.0045, picture: (2000, 1000)), 0.5 + 0.0045, "9 个像素：离开过，留最远的")
+        XCTAssertEqual(keptMove(0.02, picture: (400, 1000)), 0.5, "宽 400 时 2% 才 8 个像素：还是抖动")
+        XCTAssertEqual(keptMove(0.0225, picture: (400, 1000)), 0.5 + 0.0225, "9 个像素：离开过")
+        XCTAssertEqual(keptMove(0.009, picture: nil), 0.5, "不知道画面多大：照 1% 量")
+        XCTAssertEqual(keptMove(0.011, picture: nil), 0.5 + 0.011)
+    }
+
+    /// 正好 8 个像素的那一下已经送走了（改不掉了）：它不算离开过原地。之后拖出去 12 个像素又回来、抬起：
+    /// 离开过的那一条还得留着——照「内容源已经看到它离开过」办的话，剩下的移动只留最新的，内容源看到的是
+    /// 没离开过原地的一下（点一下）。
+    func testAMoveOfExactlyTheSlackThatWasAlreadySentDoesNotCountAsHavingLeft() {
+        var backlog = InputBacklog()
+        backlog.picture = (width: 2000, height: 1000)
+        backlog.add(touch(.began, 0.5))
+        backlog.add(touch(.moved, 0.504))  // 8 个像素
+        while backlog.next() != nil {}  // 都送走了
+        backlog.add(touch(.moved, 0.506))  // 12 个像素：离开了
+        backlog.add(touch(.moved, 0.5))  // 回到原地
+        backlog.add(touch(.ended, 0.5))
+        var moves: [Double] = []
+        while let event = backlog.next() {
+            if case .touch(let touch) = event, touch.phase == .moved { moves.append(touch.point.x) }
+        }
+        XCTAssertEqual(moves, [0.506], "离开过原地的那一条留着")
+    }
+
+    /// 这一次投屏的回注队列建好之后，内容源才说（或者改了）画面多大——平常就是这个先后，接收端中途换格式
+    /// 也是：队列跟着照新的尺寸量。只在建队列的那一下告诉它的话，之后说的它不知道，照归一化坐标的 1% 量。
+    func testThePictureSizeToldAfterTheCastBeganReachesTheQueue() async throws {
+        let source = SlowInputSource(blocked: true)
+        let injector = InputInjector(source)
+        let router = InputRouter()
+        router.castBegan(injector, notes: nil)
+        router.pictureIs((width: 2000, height: 1000))
+        injector.send(touch(.began, 0.25))
+        try await waitUntil("按下的那一下卡住了") { source.injectionsBegun == 1 }
+        injector.send(touch(.moved, 0.2545))  // 9 个像素（不到 1%）
+        injector.send(touch(.moved, 0.25))
+        injector.send(touch(.ended, 0.25))
+        source.release()
+        try await waitUntil("都到了") { source.events.count == 3 }
+        let moves = source.events.compactMap { event -> Double? in
+            guard case .touch(let touch) = event, touch.phase == .moved else { return nil }
+            return touch.point.x
+        }
+        XCTAssertEqual(moves, [0.2545], "照像素量：9 个像素算离开过，留的是拖出去的那一条")
+        injector.finish()
+    }
+
     /// 拖出去又回到原地、手指还按着：内容源收上来之后，先是离开过原地的那一条，再是最新的位置——不让它以为
     /// 手指还停在外面。
     func testAfterADragOutAndBackTheLatestPositionFollowsOnceTheSourceCatchesUp() async throws {

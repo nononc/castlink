@@ -6,8 +6,15 @@
 # - 先起看门：每 3 秒看一次，内存压力到「警告」（2）、交换区超过 1 GB、整个试验超过 5 分钟、
 #   或者用户回来了（键鼠空闲掉到 1 分钟以内）→ 关掉这一遍启动的那台模拟器。
 # - 收场只收自己起的：这一遍启动的那一台试完关掉；清单里本来就开着的那一台（别人开的）不关，只把这一遍启动的
-#   App 停掉。看门触发时也一样——早先是 `shutdown all`，别人开着的模拟器跟着没了。上一遍试验启动了它、没走到
-#   收场就被掐了的（ssh 断了），输出目录里留着 started-<设备号>：下一遍认得出是这个脚本留下的，试完照样关。
+#   App 停掉。看门触发时也一样——早先是 `shutdown all`，别人开着的模拟器跟着没了。
+#   「这一遍启动的」只认一种：清单里它**关着**（Shutdown），由这一遍去启动。它正在启动、正在关、正在建
+#   （Booting / Shutting Down / Creating）是别人正动着它：等它停稳（最多 SETTLE_WAIT 秒，默认 60），停成关着的
+#   照上面办，停成开着的算别人开的；等不到就不做（退出码 3），什么都不碰。早先除了「开着」之外的状态都算这
+#   一遍的：别人正启动的那一台也被换了字号、试完关掉。
+#   上一遍试验启动了它、没走到收场就被掐了的（ssh 断了），输出目录里留着 started-<设备号>，里面记着那一遍几时
+#   叫它启动的。下一遍看到它开着、清单里它上一次启动（lastBootedAt）就在那之后的 BOOT_WINDOW 秒（默认 900）里：
+#   这一回开机是这个脚本叫的，试完照样关。对不上的（那之后别人关了又开过、清单里说不出它几时启动的、老版本
+#   留下的空记号）不算，记号拿掉——早先记号在、它开着就算自己的。
 #   本来就开着的那一台也不替它换字号、深浅色（CONTENT_SIZE / APPEARANCE）：试完换不回它原来的样子，直接退出。
 #   看门触发之后不再往下装、往下启动 App。
 #
@@ -35,7 +42,7 @@
 # shot-<秒>.png（截图）。
 # 退出码：0 要做的每一步都成了，截每一张图的当口 App 的进程都在；1 看门触发，或者模拟器没启动完；
 #   2 用法不对、找不到设备、同名的有几台没指明、要给一台本来就开着的模拟器换字号或深浅色；
-#   3 没做（有人正在用 Mac、有别的构建在跑）；
+#   3 没做（有人正在用 Mac、有别的构建在跑、那台模拟器正被别人启动 / 关 / 建着等不到它停稳）；
 #   4 换字号或深浅色、装 App、启动 App、截图有一步没成，或者 App 启动之后进程没了（一启动就崩的就是这样）
 #   （哪一步、退出码多少在 trial.log 里「这一遍没成」那一行；换字号、装、启动没成和 App 没了的，后面的步骤不再做）。
 # 退出码 0 说不了的：App 在不在前台、有没有被系统弹窗（要本地网络、蓝牙权限的那种）盖着。simctl 没有问这两样的
@@ -77,14 +84,17 @@ fi
 # 十六进制的那一个（名字自己也可能带括号，如「iPhone SE (3rd generation)」）；状态是设备号后面括号里的那个词
 # （Shutdown、Booted……，里面的空格去掉）。
 tab=$(printf '\t')
-devices=$(xcrun simctl list devices available | awk '
-    /^-- .* --[ \t]*$/ { runtime = $0; sub(/^-- /, "", runtime); sub(/ --[ \t]*$/, "", runtime); next }
-    match($0, /\([0-9A-F]+-[0-9A-F]+-[0-9A-F]+-[0-9A-F]+-[0-9A-F]+\)/) {
-        id = substr($0, RSTART + 1, RLENGTH - 2)
-        name = substr($0, 1, RSTART - 1); sub(/^ +/, "", name); sub(/ +$/, "", name)
-        state = substr($0, RSTART + RLENGTH); gsub(/[() \t]/, "", state)
-        printf "%s\t%s\t%s\t%s\n", runtime, name, id, state
-    }')
+list_devices() {
+    xcrun simctl list devices available | awk '
+        /^-- .* --[ \t]*$/ { runtime = $0; sub(/^-- /, "", runtime); sub(/ --[ \t]*$/, "", runtime); next }
+        match($0, /\([0-9A-F]+-[0-9A-F]+-[0-9A-F]+-[0-9A-F]+-[0-9A-F]+\)/) {
+            id = substr($0, RSTART + 1, RLENGTH - 2)
+            name = substr($0, 1, RSTART - 1); sub(/^ +/, "", name); sub(/ +$/, "", name)
+            state = substr($0, RSTART + RLENGTH); gsub(/[() \t]/, "", state)
+            printf "%s\t%s\t%s\t%s\n", runtime, name, id, state
+        }'
+}
+devices=$(list_devices)
 # 名字或者设备号对得上的；指明了系统版本的只留那个版本下的（「16.4」「iOS 16.4」都认）。
 matches=$(printf '%s\n' "$devices" | awk -F "$tab" -v want="$device_name" -v os="${SIM_OS:-}" '
     ($2 == want || $3 == want) && (os == "" || $1 == os || $1 == "iOS " os)')
@@ -104,17 +114,64 @@ udid=$(printf '%s\n' "$matches" | cut -f 3)
 # PLIST_BUDDY：读 Info.plist 用的那个程序；只有用例把它换成假的（它在 Mac 上是个写死的路径）。
 bundle=$("${PLIST_BUDDY:-/usr/libexec/PlistBuddy}" -c "Print :CFBundleIdentifier" "$app/Info.plist") || exit 2
 
-# 这台模拟器归不归这一遍收：清单里它没开着，是这一遍启动的，归；开着、而且留着「这个脚本启动的」记号（上一遍
-# 没走到收场），也归；开着、没有记号，是别人开的，不归——试完不关它。
+# 这台模拟器归不归这一遍收（开头说过）。清单里它关着：这一遍去启动，归。开着、留着的记号对得上这一回开机
+# （`boot_is_ours`）：上一遍没走到收场，也归。开着、别的：是别人开的，不归——试完不关它。正在启动 / 关 / 建：
+# 先等它停稳。
 mark="$out/started-$udid"
+state_now=$(printf '%s\n' "$matches" | cut -f 4)
+settled=0
+while [ "$state_now" != "Shutdown" ] && [ "$state_now" != "Booted" ]; do
+    if [ "$settled" -ge "${SETTLE_WAIT:-60}" ]; then
+        say "「${device_name}」这会儿是 ${state_now:-说不出的状态}：别人正启动 / 关 / 建着它，等了 ${settled} 秒没停稳：不做"
+        exit 3
+    fi
+    sleep 2
+    settled=$((settled + 2))
+    state_now=$(list_devices | awk -F "$tab" -v id="$udid" '$3 == id { print $4; exit }')
+done
+
+# 记号里记着那一遍几时叫它启动的（`asked=` 自 1970 年起的秒数）。清单里它上一次启动的时刻（`simctl list -j` 的
+# lastBootedAt，世界时）落在那之后的 BOOT_WINDOW 秒里：这一回开机是那一遍叫的。说不出来的一律不算：没有记号、
+# 记号里没有那个数（老版本留下的空记号）、清单里没有那一项、不是世界时的写法。
+boot_is_ours() {
+    local asked
+    asked=$(sed -n 's/^asked=\([0-9][0-9]*\)$/\1/p' "$mark" 2> /dev/null | head -n 1)
+    [ -n "$asked" ] || return 1
+    xcrun simctl list devices -j 2> /dev/null | awk -v id="$udid" -v asked="$asked" -v window="${BOOT_WINDOW:-900}" '
+        # 「2026-12-13T00:37:51Z」是自 1970 年起的第几秒；别的写法是 -1。
+        function epoch(s,    y, m, d, a, days) {
+            if (s !~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z$/) return -1
+            y = substr(s, 1, 4) + 0; m = substr(s, 6, 2) + 0; d = substr(s, 9, 2) + 0
+            a = int((14 - m) / 12); y = y + 4800 - a; m = m + 12 * a - 3
+            days = d + int((153 * m + 2) / 5) + 365 * y + int(y / 4) - int(y / 100) + int(y / 400) - 32045 - 2440588
+            return days * 86400 + substr(s, 12, 2) * 3600 + substr(s, 15, 2) * 60 + substr(s, 18, 2)
+        }
+        # 一台一段（到它的右花括号为止）：只看带着这个设备号的那一段。
+        BEGIN { RS = "}"; verdict = 1 }
+        index($0, "\"" id "\"") && match($0, /"lastBootedAt"[ \t]*:[ \t]*"[^"]*"/) {
+            said = substr($0, RSTART, RLENGTH); sub(/^"lastBootedAt"[ \t]*:[ \t]*"/, "", said); sub(/"$/, "", said)
+            at = epoch(said)
+            if (at >= asked - 5 && at <= asked + window) verdict = 0
+        }
+        END { exit verdict }'
+}
+
 ours=1
+# 这一遍去不去启动它：清单里它关着才去。开着的（哪怕归这一遍收）不再启动，记号也不改写——改了就对不上那一回
+# 开机了。
+boots=1
 already=""
-if [ "$(printf '%s\n' "$matches" | cut -f 4)" = "Booted" ]; then
-    if [ -f "$mark" ]; then
+if [ "$state_now" = "Booted" ]; then
+    boots=0
+    if boot_is_ours; then
         already="；这台模拟器是上一遍试验启动的、没收场：这一遍试完关掉"
     else
         ours=0
         already="；这台模拟器本来就开着：试完不关它，只把 App 停掉"
+        if [ -f "$mark" ]; then
+            rm -f "$mark"
+            already="${already}（留着的记号对不上它这一回开机，拿掉了）"
+        fi
     fi
 fi
 app_pid=""
@@ -225,8 +282,9 @@ app_must_be_running() {
 }
 
 begin=$(date +%s)
-# 是这一遍启动的：先留记号再启动。走不到收场的话（ssh 断了），下一遍看到它开着、认得出是这个脚本留下的。
-[ "$ours" -eq 1 ] && : > "$mark"
+# 是这一遍启动的：先留记号（记下这一刻）再启动。走不到收场的话（ssh 断了），下一遍看到它开着、上一次启动就在
+# 这一刻之后不久，认得出是这个脚本留下的（`boot_is_ours`）。
+[ "$boots" -eq 1 ] && echo "asked=$(date +%s)" > "$mark"
 xcrun simctl bootstatus "$udid" -b > "$out/boot.txt" 2>&1
 boot_code=$?
 if [ -f "$out/tripped" ] || [ $boot_code -ne 0 ]; then

@@ -334,6 +334,27 @@ final class MediaChannelTests: XCTestCase {
         XCTAssertNil(cache.matching(width: 1904, height: 756), "高不符")
     }
 
+    /// 缓存的那一幅只垫给它当初发给的那台车机（照握手里报的编号认）：编号不同的、一头报了一头没报的都不给；
+    /// 两头都没报照给。忘掉之后连同「发给谁的」一起忘。
+    func testKeyframeCacheIsOnlyForTheReceiverItWasShownTo() {
+        let cache = KeyframeCache()
+        let frame = Data([1, 2, 3])
+        cache.store(frame, width: 1904, height: 672, shownTo: "HU-MINE")
+        XCTAssertEqual(cache.matching(width: 1904, height: 672, for: "HU-MINE")?.frame, frame)
+        XCTAssertNil(cache.matching(width: 1904, height: 672, for: "HU-THEIRS"), "另一台车机")
+        XCTAssertNil(cache.matching(width: 1904, height: 672, for: nil), "这一条会话没报编号：说不清是不是它")
+        XCTAssertNil(cache.matching(width: 2016, height: 752, for: "HU-MINE"), "同一台、尺寸不符照旧不给")
+
+        cache.store(frame, width: 1904, height: 672, shownTo: nil)
+        XCTAssertEqual(cache.matching(width: 1904, height: 672, for: nil)?.frame, frame, "两头都没报：照给")
+        XCTAssertNil(cache.matching(width: 1904, height: 672, for: "HU-THEIRS"), "当初没报、这一条报了")
+
+        cache.store(frame, width: 1904, height: 672, shownTo: "HU-MINE")
+        cache.forget()
+        cache.store(frame, width: 1904, height: 672)
+        XCTAssertNil(cache.matching(width: 1904, height: 672, for: "HU-MINE"), "忘掉之后不记着上一台")
+    }
+
     /// 一次投屏开始时全部忘掉：上一次投屏留下的画面和参数集都不带进新的一次。
     func testKeyframeCacheForgetsEverythingWhenANewCastBegins() {
         let cache = KeyframeCache()

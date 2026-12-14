@@ -16,8 +16,13 @@ import VideoFraming
 public final class CarLifeSinkSession: SinkSession, @unchecked Sendable {
     /// 运行期计数，给诊断与用例看。
     public struct Stats: Equatable, Sendable {
-        /// 交给视频通道的画面帧数。
+        /// 决定发的画面帧数：交给视频通道去排队的那一下数的，不等它写出去。
         public var framesSent = 0
+        /// 其中写成了的：那一下发送返回了（这一头的网络收下了；车机显示没显示不知道）。
+        public var framesWritten = 0
+        /// 其中已经知道没写成的：写失败的那一帧、它后面排着的、通道坏了之后才交过去的。
+        /// `framesSent - framesWritten - framesNotWritten` 是还排着、正写着的；收场记账时它们也算没写成。
+        public var framesNotWritten = 0
         public var heartbeatsSent = 0
         /// 定期刷新向内容源要关键帧的次数。
         public var keyframeRefreshes = 0
@@ -138,9 +143,18 @@ public final class CarLifeSinkSession: SinkSession, @unchecked Sendable {
 
     /// 一条通道连进来之后：登记、读到它结束。它一结束（或它上面出了协议错误），整条会话就算断了。
     private func serve(channel: Int, transport: any Transport) async {
-        let writer = CarLifeChannelWriter(transport: transport) { [weak self] in
-            self?.fail(TransportError.closed)
-        }
+        let writer = CarLifeChannelWriter(
+            transport: transport, onFailure: { [weak self] in self?.fail(TransportError.closed) },
+            onPicture: { [weak self] written in
+                guard let self else { return }
+                self.lock.withLock {
+                    if written {
+                        self.counters.framesWritten += 1
+                    } else {
+                        self.counters.framesNotWritten += 1
+                    }
+                }
+            })
         let accepted = lock.withLock { () -> Bool in
             // 会话已经在收尾了才接进来的连接：不登记，当场关掉。
             guard !tornDown else { return false }
@@ -202,7 +216,7 @@ public final class CarLifeSinkSession: SinkSession, @unchecked Sendable {
                     default: break
                     }
                 }
-                await writer.enqueue(wire)
+                await writer.enqueue(wire, picture: message.id == 131_073)
             case .event(let event):
                 handle(event)
                 if event == .streamingStarted { streamingStarted = true }
@@ -413,13 +427,18 @@ public final class CarLifeSinkSession: SinkSession, @unchecked Sendable {
     }
 
     /// 收场时记一笔这条会话的账：全是计数。发现那几项只在走 UDP 发现时有。
+    /// `frames` 是决定发的画面帧数，`framesWritten` / `framesNotWritten` 是其中写成的和没写成的（见 `Stats`）。
     private func noteSummary(discovery: CarLifeDiscoveryRun.Stats?) {
         guard let notes else { return }
         let stats = self.stats
         var note = DiagnosticNote(
             "carlife.summary",
             [
-                "frames": "\(stats.framesSent)", "heartbeats": "\(stats.heartbeatsSent)",
+                "frames": "\(stats.framesSent)", "framesWritten": "\(stats.framesWritten)",
+                // 记这一笔时连接已经关了：到这一刻还没记成「写成了」的都算没写成——排着的、通道坏了之后交
+                // 去的，还有正卡在发送里的那一帧（它多半到不了车机；不等它落地，收场不为记账多等）。
+                "framesNotWritten": "\(stats.framesSent - stats.framesWritten)",
+                "heartbeats": "\(stats.heartbeatsSent)",
                 "handled": "\(stats.messagesHandled)", "keyframeRefreshes": "\(stats.keyframeRefreshes)",
                 "backlogSkips": "\(stats.backlogSkips)", "droppedNotH264": "\(stats.droppedNotH264)",
                 "droppedMalformed": "\(stats.droppedMalformed)",

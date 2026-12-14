@@ -182,6 +182,102 @@ final class EasyConnReverseEdgeTests: XCTestCase {
         await session2.teardown()
     }
 
+    /// 重连握上手的是另一台车机（原来的地址上换了一台，要的画面一样大）：缓存的那一幅是给原来那一台看过的，
+    /// 不垫给它。垫是在握手里做的，上层要等握完手拿到会话才核对它报的编号——垫了的话，那一台已经收到一幅
+    /// 别人的画面。原来那一台回来照垫。
+    func testAReconnectAnsweredByAnotherCarIsNotPrimedWithTheCachedKeyframe() async throws {
+        let (fabric, clock, notes) = (InMemoryFabric(), VirtualClock(), RecordingNotes())
+        let env = RuntimeEnv(clock: clock, random: DeterministicRandom(), fabric: fabric, notes: notes)
+        let car = VirtualEasyConnCar(
+            width: 2016, height: 756, pullCount: 1, enforceFirstFrameCheck: true, reconnectable: true,
+            reportedHUID: "HU-MINE")
+        car.start(env: env)
+        // 没有画面时压 1 毫秒（真实时间）就回空帧。
+        let sink = EasyConnReverseSink(pullHoldNanos: 1_000_000)
+        var peers: [DiscoveredPeer] = []
+        for await p in sink.discover(env: env) { peers.append(p) }
+        let peer = try XCTUnwrap(peers.first)
+        let cooldown = try XCTUnwrap(EasyConnReverseSink.defaultInviteCooldown)
+        @Sendable func primed() -> Int { notes.notes(about: "easyconn.video.primed").count }
+
+        sink.castBegins()
+        let first = try await sink.connect(to: peer, env: env)
+        let mine = try XCTUnwrap(first.receiverIdentity, "前提：握手里报了编号")
+        let picture = SyntheticH264.keyframe(displayWidth: 2016, displayHeight: 752)
+        try await first.send(.video(VideoFrame(codec: .h264, annexB: picture, ptsNanos: 0, keyframe: true)))
+        try await waitUntil { await car.recorder.videoCount() == 1 }
+        await first.teardown()
+        clock.advance(by: cooldown)
+
+        // 同一个地址上换成了另一台：要的画面一样大，握手里报的编号不同。
+        car.reportsHUID("HU-THEIRS")
+        let stranger = try await sink.connect(to: peer, env: env)
+        XCTAssertNotEqual(stranger.receiverIdentity, mine, "前提：这一条会话报的是另一个编号")
+        XCTAssertEqual(stranger.negotiated.width, first.negotiated.width, "前提：画面一样大（不一样大本来就不垫）")
+        // 垫了的话车机这就收到第 2 幅；没垫的话它来要几次、答的都是空帧。两样里先到的那一样到了就看。
+        try await waitUntil("车机收到了画面，或者来要了几次都是空帧") {
+            let pictures = await car.recorder.videoCount()
+            return pictures >= 2 || (stranger.pullStats?.emptyPulls ?? 0) >= 3
+        }
+        let shownToTheStranger = await car.recorder.videoCount()
+        XCTAssertEqual(shownToTheStranger, 1, "另一台车机一幅画面都没收到（那 1 幅是头一条会话的）")
+        XCTAssertEqual(primed(), 0, "没垫")
+        await stranger.teardown()
+        clock.advance(by: cooldown)
+
+        // 原来那一台回来了：照垫。
+        car.reportsHUID("HU-MINE")
+        let back = try await sink.connect(to: peer, env: env)
+        XCTAssertEqual(back.receiverIdentity, mine)
+        try await waitUntil("垫了缓存的那一幅") { await car.recorder.videoCount() == 2 }
+        XCTAssertEqual(primed(), 1)
+        await back.teardown()
+    }
+
+    /// 握手里不报编号的车机：说不出是不是同一台，重连照旧垫（原来就是这样）。头一条会话没报、重连的那一条
+    /// 报了编号的不垫——那一幅给谁看过说不清。
+    func testACarThatNeverSaysItsNumberIsStillPrimedOnReconnect() async throws {
+        let (fabric, clock, notes) = (InMemoryFabric(), VirtualClock(), RecordingNotes())
+        let env = RuntimeEnv(clock: clock, random: DeterministicRandom(), fabric: fabric, notes: notes)
+        let car = VirtualEasyConnCar(
+            width: 2016, height: 756, pullCount: 1, enforceFirstFrameCheck: true, reconnectable: true,
+            reportedHUID: nil)
+        car.start(env: env)
+        let sink = EasyConnReverseSink(pullHoldNanos: 1_000_000)
+        var peers: [DiscoveredPeer] = []
+        for await p in sink.discover(env: env) { peers.append(p) }
+        let peer = try XCTUnwrap(peers.first)
+        let cooldown = try XCTUnwrap(EasyConnReverseSink.defaultInviteCooldown)
+        @Sendable func primed() -> Int { notes.notes(about: "easyconn.video.primed").count }
+
+        sink.castBegins()
+        let first = try await sink.connect(to: peer, env: env)
+        XCTAssertNil(first.receiverIdentity, "前提：握手里没报编号")
+        let picture = SyntheticH264.keyframe(displayWidth: 2016, displayHeight: 752)
+        try await first.send(.video(VideoFrame(codec: .h264, annexB: picture, ptsNanos: 0, keyframe: true)))
+        try await waitUntil { await car.recorder.videoCount() == 1 }
+        await first.teardown()
+        clock.advance(by: cooldown)
+
+        let again = try await sink.connect(to: peer, env: env)
+        try await waitUntil("照旧垫了") { await car.recorder.videoCount() == 2 }
+        XCTAssertEqual(primed(), 1)
+        await again.teardown()
+        clock.advance(by: cooldown)
+
+        car.reportsHUID("HU-SOMEONE")
+        let named = try await sink.connect(to: peer, env: env)
+        XCTAssertNotNil(named.receiverIdentity)
+        try await waitUntil("车机收到了画面，或者来要了几次都是空帧") {
+            let pictures = await car.recorder.videoCount()
+            return pictures >= 3 || (named.pullStats?.emptyPulls ?? 0) >= 3
+        }
+        let pictures = await car.recorder.videoCount()
+        XCTAssertEqual(pictures, 2, "这一条报了编号、缓存的那一幅是给没报编号的看的：不垫")
+        XCTAssertEqual(primed(), 1)
+        await named.teardown()
+    }
+
     /// 垫帧只管同一次投屏里的重连：新的一次投屏开始（`castBegins`），上一次留下的那幅画面不再发给车机。
     ///
     /// 若缓存跨投屏不清空，下一次开投尚未出画时会先把上一次投屏留下的旧画面推给车机并停住。

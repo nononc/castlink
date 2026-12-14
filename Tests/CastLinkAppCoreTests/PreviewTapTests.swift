@@ -130,7 +130,8 @@ final class PreviewTapTests: XCTestCase {
     }
 
     /// 没人取：最多排 `backlog` 帧（30），排满之后新来的不进，而且到下一个关键帧之前的都不进；交帧的那一头
-    /// 从不等。之后来取：先拿到排着的那 30 帧（它们是连着的），再从下一个排得进的关键帧接上。
+    /// 从不等。之后来取：先拿到排着的那 30 帧（它们是连着的；是被丢之前的，带着「不新鲜」，见
+    /// `PreviewStalePictureTests`），再从下一个排得进的关键帧接上。
     func testAViewerThatFallsBehindSkipsToTheNextKeyframeAndTheSourceNeverWaits() async throws {
         let notes = RecordingNotes()
         let tap = PreviewTap(notes: notes)
@@ -150,7 +151,7 @@ final class PreviewTapTests: XCTestCase {
                 got.append(try XCTUnwrap(event))
             }
             let expected =
-                [PreviewEvent.frame(Self.fullKeyframe(1))] + (2...room).map { .frame(Self.delta(UInt8($0))) }
+                [PreviewEvent.stale(Self.fullKeyframe(1))] + (2...room).map { .stale(Self.delta(UInt8($0))) }
             XCTAssertEqual(got, expected, "排着的 30 帧是连着的")
             // 排满那一会儿来的（31…200）都没进；201 是关键帧，可那时还排满着，也没进——接着等下一个。
             feed.offer(Self.delta(203))
@@ -194,7 +195,7 @@ final class PreviewTapTests: XCTestCase {
 
         time.set(seconds: 25)
         let first = await iterator.next()
-        XCTAssertEqual(first, .frame(Self.fullKeyframe(1)))
+        XCTAssertEqual(first, .stale(Self.fullKeyframe(1)))
         XCTAssertEqual(
             tap.earliestStallThatCouldResume, Instant(nanos: 20_000_000_000),
             "取走一帧有了空位：现在接得住；停住的时刻是头一回被丢的那一刻，不是后来再丢、开始取的时刻")
@@ -422,8 +423,8 @@ final class PreviewTapTests: XCTestCase {
         XCTAssertEqual(got, [.cleared, .frame(Self.fullKeyframe(3))], "1 号排着时被清掉了；2 号没给")
     }
 
-    /// 内容源重新起一条码流（为换画面尺寸重新开始的那一趟）：不清屏；上一条码流排着的照常给完，新码流从它的
-    /// 关键帧起，参数集也要它自己的。
+    /// 内容源重新起一条码流（为换画面尺寸重新开始的那一趟）：不清屏；上一条码流排着的照常给完（带着
+    /// 「不新鲜」），新码流从它的关键帧起，参数集也要它自己的。
     func testANewStreamStartsFromItsOwnKeyframeWithoutClearingThePicture() async throws {
         let tap = PreviewTap()
         var feed = tap.beginStream()
@@ -445,7 +446,7 @@ final class PreviewTapTests: XCTestCase {
         XCTAssertEqual(
             got,
             [
-                .frame(Self.completed(Self.bareKeyframe(1))), .frame(Self.delta(2)),
+                .stale(Self.completed(Self.bareKeyframe(1))), .stale(Self.delta(2)),
                 .frame(Self.completed(Self.bareKeyframe(5))), .frame(Self.delta(6)),
             ], "没有清屏；旧码流排着的两帧给完，新码流从 5 号关键帧起")
     }
@@ -512,7 +513,7 @@ final class PreviewTapTests: XCTestCase {
             got.append(try XCTUnwrap(event))
         }
         XCTAssertEqual(
-            got, [.frame(Self.fullKeyframe(1)), .frame(Self.fullKeyframe(5)), .frame(Self.delta(7))],
+            got, [.stale(Self.fullKeyframe(1)), .frame(Self.fullKeyframe(5)), .frame(Self.delta(7))],
             "旧码流排着的照常给完；之后只有新码流的，从它起得了解码的关键帧起")
         _ = late
     }
@@ -636,7 +637,7 @@ final class PreviewTapTests: XCTestCase {
         XCTAssertFalse(tap.hasViewerWaitingForARequestedKeyframe)
         XCTAssertNil(tap.earliestStallThatCouldResume, "它排着的还满着")
         let earlyFirst = await early.next()
-        XCTAssertEqual(earlyFirst, .frame(Self.fullKeyframe(1)))
+        XCTAssertEqual(earlyFirst, .stale(Self.fullKeyframe(1)))
 
         // 又来一位半路的，没等到关键帧码流就换了 / 屏就清了：不用替它要了。
         var third = tap.subscribe().makeAsyncIterator()
@@ -676,7 +677,7 @@ final class PreviewTapTests: XCTestCase {
             let event = await slow.next()
             got.append(try XCTUnwrap(event))
         }
-        XCTAssertEqual(got.last, .frame(Self.delta(UInt8(room))), "不取的那位只排着头 30 帧")
+        XCTAssertEqual(got.last, .stale(Self.delta(UInt8(room))), "不取的那位只排着头 30 帧")
         XCTAssertEqual(quick.events.count, room + 5, "一直取着的那位一帧不少")
         quick.cancel()
     }

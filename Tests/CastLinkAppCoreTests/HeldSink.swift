@@ -181,6 +181,12 @@ final class HeldSink: ProjectionSink, @unchecked Sendable {
         lock.withLock { identityAt[address] = identity }
     }
 
+    private var nobodyAt: Set<String> = []
+    /// 这几个地址上没有人：连过去的都连不上（`TransportError.refused`）。别的地址照旧。
+    func nobodyIs(at addresses: Set<String>) {
+        lock.withLock { nobodyAt = addresses }
+    }
+
     /// 现在这条会话的对端没了（会话自己判了掉线：`closed()` 返回）。
     func dropSession() { lock.withLock { lifelines.last }?.finish() }
 
@@ -194,7 +200,8 @@ final class HeldSink: ProjectionSink, @unchecked Sendable {
         try Task.checkCancellation()
         let (format, failure, session) = lock.withLock { () -> (NegotiatedFormat, (any Error)?, Int) in
             defer { self.failure = nil }
-            let failure = self.failure ?? standingFailure
+            let failure =
+                self.failure ?? standingFailure ?? (nobodyAt.contains(peer.id) ? TransportError.refused : nil)
             if failure == nil {
                 done += 1
                 frames.append([])

@@ -290,6 +290,17 @@ private actor ControlReplies {
 }
 
 /// 车机向手机要的屏区尺寸。可以在两条会话之间改（车机换了一档布局）。
+/// 握手里报的车机编号。用例中途换它，摆的是「原来的地址上换了一台车机」。
+private final class ReportedHUID: @unchecked Sendable {
+    private let lock = NSLock()
+    private var huid: String?
+
+    init(_ huid: String?) { self.huid = huid }
+
+    var current: String? { lock.withLock { huid } }
+    func set(_ huid: String?) { lock.withLock { self.huid = huid } }
+}
+
 private final class RequestedSize: @unchecked Sendable {
     private let lock = NSLock()
     private var size: (width: Int, height: Int)
@@ -992,7 +1003,7 @@ public final class VirtualEasyConnCar: @unchecked Sendable {
     private let microphonePackets: Int?
     private let microphonePacketBytes: Int?
     private let saysItHasAMicrophone: Bool?
-    private let reportedHUID: String?
+    private let reportedHUID: ReportedHUID
     private let license: License
     private let foreground = Foreground()
     private let frameHold = FrameHold()
@@ -1194,7 +1205,7 @@ public final class VirtualEasyConnCar: @unchecked Sendable {
         recorder: FrameRecorder = FrameRecorder()
     ) {
         self.saysItHasAMicrophone = saysItHasAMicrophone
-        self.reportedHUID = reportedHUID
+        self.reportedHUID = ReportedHUID(reportedHUID)
         self.playout = AudioPlayoutBox(queueLimit: audioQueueLimit)
         self.mirrorDelays = mirrorDelays
         self.mirrorRebuildDelay = mirrorRebuildDelay
@@ -1288,6 +1299,12 @@ public final class VirtualEasyConnCar: @unchecked Sendable {
 
     /// 之后的会话按这个屏区尺寸向手机要画面（车机换了一档布局，比如从半屏换到另一种宽度）。
     /// 正在进行的会话不受影响。
+    /// 从下一条会话起，握手里（`0x10010`）报这个车机编号；nil 是不带这个键。摆的是同一个地址上换了一台车机
+    /// （车机的热点常常是同一个网关地址）：手机这一头看到的就是地址照旧、要的画面一样大、报的编号不同。
+    public func reportsHUID(_ huid: String?) {
+        reportedHUID.set(huid)
+    }
+
     public func setRequestedSize(width: Int, height: Int) {
         requested.set(width: width, height: height)
     }
@@ -1678,7 +1695,7 @@ public final class VirtualEasyConnCar: @unchecked Sendable {
             "screenType": 1, "dpi": 160, "socketTimeoutPeriodWifi": 15,
             "supportHID": true,
         ]
-        if let reportedHUID { carInfo["HUID"] = reportedHUID }
+        if let huid = reportedHUID.current { carInfo["HUID"] = huid }
         if let saysItHasAMicrophone { carInfo["supportMic"] = saysItHasAMicrophone }
         try? await biz1.send(EasyConnFraming.business(0x10010, Self.json(carInfo)))
         // 期待 0x10011。手机在里面要没要「画面的口断了只重建画面」，车机认的话记下来。

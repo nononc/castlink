@@ -64,7 +64,13 @@ final class CarLifeDiagnosticNotesTests: XCTestCase {
         let summaries = world.notes.notes(about: "carlife.summary")
         XCTAssertEqual(summaries.count, 1, "收场只记一笔")
         let summary = try XCTUnwrap(summaries.first)
-        XCTAssertGreaterThanOrEqual(summary["frames"].flatMap(Int.init) ?? -1, 20)
+        let frames = summary["frames"].flatMap(Int.init) ?? -1
+        XCTAssertGreaterThanOrEqual(frames, 20)
+        // 没出过事的一条：决定发的都写成了（停的那一刻正在途中的那一幅除外，它算没写成）。
+        let written = summary["framesWritten"].flatMap(Int.init) ?? -1
+        let notWritten = summary["framesNotWritten"].flatMap(Int.init) ?? -1
+        XCTAssertEqual(written + notWritten, frames, "\(summary)")
+        XCTAssertLessThanOrEqual(notWritten, 1, "\(summary)")
         XCTAssertGreaterThan(summary["handled"].flatMap(Int.init) ?? -1, 0)
 
         // 记下的每一项都只是小写的词或者数：没有地址、没有车机发来的文字、没有那串随机数。
@@ -82,6 +88,44 @@ final class CarLifeDiagnosticNotesTests: XCTestCase {
             }
         }
         await world.assertNothingLeftBehind("正常开停一次")
+    }
+
+    /// 车机不读视频那条通道了，一幅卡在发送里，这时停：账里「发了几幅」是决定发的那一下数的，卡着的那一幅也在
+    /// 里面；写成了几幅、没写成几幅要另外有数，写成的不能比车机收到的多。
+    func testTheSummaryTellsPicturesWrittenFromPicturesItOnlyDecidedToSend() async throws {
+        var faults = LinkFaults()
+        faults.sendStallLimit = .seconds(30)
+        let world = FaultWorld()
+        world.faults.inject(faults)
+        let car = ScriptedCarLifeCar(fabric: world.wire)
+        try car.start()
+        let sink = makeSink()
+        let running = try await FaultScenarios.startStreaming(
+            world: world, receiver: car, sink: sink,
+            peer: DiscoveredPeer(id: "carlife-car:7999", name: "scripted", sinkID: sink.id))
+        try await waitUntil("车机收到 20 帧") { (car.latestFrames?.count ?? 0) >= 20 }
+        let video = try XCTUnwrap(
+            world.faults.links(.accepted("phone:\(CarLifeSink.channelPorts[1])", ordinal: 0)).first)
+        video.stallSends()
+        let census = world.faults
+        try await waitUntil("一幅卡在发送里") { census.census.parkedSends >= 1 }
+        // 卡住之前写出去的，车机都读到了才数：之后它那头的数不会再变。
+        let sentBeforeTheStall = video.summary.bytesSent
+        try await waitUntil("车机把卡住之前的都读完") { car.latestVideoBytesHandled >= sentBeforeTheStall }
+        let received = car.latestFrames?.count ?? 0
+        try await FaultScenarios.stop(running)
+        await car.shutdown()
+
+        let summary = try XCTUnwrap(world.notes.notes(about: "carlife.summary").first)
+        let decided = try XCTUnwrap(summary["frames"].flatMap(Int.init))
+        XCTAssertGreaterThan(decided, received, "决定发的比车机收到的多：卡着的那一幅没到")
+        let written = try XCTUnwrap(
+            summary["framesWritten"].flatMap(Int.init), "决定发 \(decided) 幅、车机收到 \(received) 幅：\(summary)")
+        let notWritten = try XCTUnwrap(summary["framesNotWritten"].flatMap(Int.init), "\(summary)")
+        XCTAssertEqual(written, received, "写成的就是车机收到的")
+        XCTAssertGreaterThanOrEqual(notWritten, 1, "卡着的那一幅算没写成")
+        XCTAssertEqual(written + notWritten, decided, "决定发的每一幅，不是写成了就是没写成")
+        await world.assertNothingLeftBehind("视频通道卡住之后停")
     }
 
     /// 七个口里有一个开不起来：记下是哪个口、什么错；没有「都开起来了」那一笔。

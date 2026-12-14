@@ -1293,8 +1293,13 @@ public final class CastViewModel: ObservableObject {
     }
 
     /// 存不上时返回 false。
+    ///
+    /// 存是要等的（钥匙串）。等的工夫里表单收起了、又为另一台打开了（`wifiEditorOpening` 变了）：这一次存的还是
+    /// 它自己那一台的；「存好接着投 / 接着重试」这时记的是后一张表单的，不替它办——那一张自己存好时才办。
+    /// 表单那一页拿同一个数认这一次的结果还是不是给它的（`WiFiEditorSheet`）。
     public func saveCarWiFi(_ save: WiFiSection.Save) async -> Bool {
         guard let carWiFi, let receiver = carWiFiReceiver else { return false }
+        let opening = wifiEditorOpening
         do {
             try await carWiFi.save(networkName: save.networkName, password: save.password, for: receiver)
         } catch {
@@ -1305,6 +1310,7 @@ public final class CastViewModel: ObservableObject {
         let networkName = save.networkName
         actions.send { await controller.carWiFiSaved(for: receiver, networkName: networkName) }
         await reloadCarWiFi()
+        guard opening == wifiEditorOpening else { return true }
         if retriesAfterWiFiSave {
             retriesAfterWiFiSave = false
             wifiSavedAfter = snapshot.lastEnding

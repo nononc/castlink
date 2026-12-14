@@ -7,7 +7,8 @@ import UIKit
 #endif
 
 /// 看着系统的温控档位和电量：开始时读一次，系统说变了再读，读到的交给 `DeviceConditionLog` 去记
-/// （`device.thermal`、`device.battery`，规矩见那里）。
+/// （`device.thermal`、`device.battery`，规矩见那里）。记录清空之后、每一遍开投时另外现读一次再记一遍
+/// （`restate()`，组合根挂的）。
 ///
 /// 系统给 App 的只有温控四档和粗粒度的电量（真机上只见过 35、40 这样 5 一格的数）。
 /// Mac 上没有电量这一项，记成读不到。
@@ -45,6 +46,12 @@ public final class DeviceConditionWatcher {
 
     private func read() {
         log.observed(Self.current())
+    }
+
+    /// 现读一次，温控和电量两样各记一笔，不管变没变（`DeviceConditionLog.restate`）。记录清空之后、每一遍
+    /// 开投时叫。还没 `start()` 过也可以叫（电量监听没开的话读到的是读不到，照写 `unknown`）。
+    public func restate() {
+        log.restate(Self.current())
     }
 
     /// 此刻读到的状况。

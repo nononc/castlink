@@ -485,6 +485,30 @@ final class CarPlaySourceFaultScenarioTests: XCTestCase {
         try await rig.finish("按着手指时手机走了")
     }
 
+    /// 手指按着的时候手机走了、又打进来，那根手指这才接着拖、抬起：这半截不进新通话——不当成一次新的按下
+    /// （出过：新通话里手机先看到凭空按在半路上的一指，随后它抬起，成了在那里点了一下）。之后重新按下的照常。
+    func testAFingerHeldWhenThePhoneLeavesIsNotReplayedAsAPressInTheNextCall() async throws {
+        let rig = Rig()
+        try await rig.ready()
+        let first = try await rig.call()
+        try await first.sendFrame()
+        rig.session.touchDown(slot: 0)
+        try await waitUntil("按下到达手机") { first.touchReports.count == 1 }
+        await first.hangUp()
+
+        let second = try await rig.call()
+        try await second.sendFrame()
+        rig.session.touch(.moved, slot: 0, x: 0.6)
+        rig.session.touch(.moved, slot: 0, x: 0.7)
+        rig.session.touch(.ended, slot: 0, x: 0.7)
+        rig.session.touchDown(slot: 1)
+        try await waitUntil("新通话里重新按下的到达手机") { second.touchReports.last?[7] == 1 }
+        XCTAssertEqual(
+            second.touchReports.map { [$0[1], $0[7]] }, [[0, 1]],
+            "上一次通话里按下的那一根：它的拖动、抬手都不发；到手机的只有新按下的那一份")
+        try await rig.finish("按着手指时手机走了又来")
+    }
+
     /// 手机一次没打通就放弃、重拨了；先前那条控制连接上它发过的验证消息被网络压了一会儿，等到了接收端，
     /// 新的一通已经在出画面。迟到的那条连接验证得过，但它是手机不要了的：不能把正在通的这一通顶掉——
     /// 画面照出，不报换通话，那条连接被关掉。
@@ -849,7 +873,11 @@ final class CarPlaySourceFaultScenarioTests: XCTestCase {
         try await assertPicture(rig, atLeast: before + 10, "事件通道被关掉之后画面照出")
         try await rig.phone.reopenEventChannel(call)
         rig.session.touchDown(slot: 1)
-        try await waitUntil("再连上之后触控还是到手机") { call.touchReports.count == 2 }
+        // 手机在刚关掉的那条事件连接上见过 0 号按着，这一通还在：新的一条上先听到一声「都抬起了」，再是 1 号按下。
+        try await waitUntil("再连上之后触控还是到手机") { call.touchReports.last?[7] == 1 }
+        XCTAssertEqual(
+            call.touchReports.map { [$0[1], $0[7]] }, [[1, 0], [0, 0], [0, 1]],
+            "0 号是上一条事件连接上按下的：先说都抬起了，它不再算按着")
         try await rig.finish("事件通道上来了垃圾")
         rig.source.observeReceiver(nil)
     }

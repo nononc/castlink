@@ -87,7 +87,7 @@ public struct CastCopy: Sendable, Equatable {
     public var cannotFindCar: String { pick("找不到车机", "Can’t find a car") }
     public var homeCasting: String { pick("投屏中", "Casting") }
     public var connectionStatus: String { pick("连接状态", "Connection Status") }
-    public var viaLocalNetwork: String { pick("通过 Wi‑Fi 直连", "Wi-Fi direct") }
+    public var viaLocalNetwork: String { pick("通过 Wi‑Fi 直连", "Wi‑Fi direct") }
     public var viaBluetooth: String { pick("通过蓝牙连接", "Via Bluetooth") }
     public func connectionElapsed(_ seconds: Int) -> String {
         pick("已等待 \(seconds) 秒", "Waiting \(seconds) s")
