@@ -95,13 +95,14 @@ struct InputBacklog {
     }
 
     private mutating func addBoundary(_ event: InputEvent) {
-        var lifting: Int?
-        if case .touch(let touch) = event, touch.phase != .began { lifting = touch.pointerID }
+        // 同一个槽又按下（漏报了上一次的抬起）也结束上一轮。旧位置不能补到新按下后面。
+        var boundaryFinger: Int?
+        if case .touch(let touch) = event { boundaryFinger = touch.pointerID }
         var later: [Queued] = []
         for index in queue.indices[open...].reversed() where queue[index].followsUp {
             var item = queue.remove(at: index)
             item.followsUp = false
-            if item.move?.finger != lifting { later.insert(item, at: 0) }
+            if item.move?.finger != boundaryFinger { later.insert(item, at: 0) }
         }
         // 这一段里留下的移动从此改不掉：带着哪根手指离开过原地的，算内容源要知道了。
         for item in queue[open...] { show(item) }

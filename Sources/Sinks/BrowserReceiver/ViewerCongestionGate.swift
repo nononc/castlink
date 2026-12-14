@@ -48,29 +48,23 @@ struct ViewerCongestionGate: Sendable {
             lastProgressMicros = nowMicros
             return .overflow
         }
-        if completedSends != lastCompleted {
-            lastCompleted = completedSends
-            lastProgressMicros = nowMicros
-        }
-        let consumedSomething = completedSends > completedAtOnset
-        if pendingBytes == 0 || (consumedSomething && pendingBytes <= Self.lowWater) {
-            congested = false
-            return .resume
-        }
-        if nowMicros - lastProgressMicros > Self.stalledTimeoutMicros { return .abort }
-        return .drop
+        if resumeIfDrained(pendingBytes: pendingBytes, completedSends: completedSends) { return .resume }
+        return stalledWhileIdle(
+            pendingBytes: pendingBytes, completedSends: completedSends, nowMicros: nowMicros)
+            ? .abort : .drop
     }
 
-    /// 没有帧来的时候看的一眼（观众每说一句话时，`BrowserReceiverSession.handle`——在办这句话**之前**看，
-    /// 这句话的回话还没放进队列）：它是不是卡死了——拥塞着，手里有等它收的东西，从最后一次写成一条算起过了
-    /// `stalledTimeoutMicros`。答「是」的由会话断开它。
-    ///
-    /// 手里没有等它收的东西（`pendingBytes` 是 0：排着的、在途的都没有）谈不上卡死，从这一刻重新算——清过队之后
-    /// 缓过来了的观众，「拥塞」这个记号要等下一帧媒体到了才放下（`onMedia`），画面静着的时候它一直立着；这当中
-    /// 它隔十几秒才说一句（后台的标签页定时器被浏览器拖慢），不能因为「十秒没写成一条」被断开：没有东西可写。
-    ///
-    /// 只管这一样。缓没缓过来、接着丢不丢，等下一帧媒体到了再判（`onMedia`）：没有帧来就没有东西要给它，也没有
-    /// 要改的。画面静着、又没有声音的时候 `onMedia` 一直不来，卡死的观众原来要等画面再动才收得走。
+    /// 来了媒体、或者页面自己说话时都能发现它缓过来了。一轮拥塞只交接一次；清队后仍有在途的，
+    /// 不能光凭字节数少就算恢复。
+    mutating func resumeIfDrained(pendingBytes: Int, completedSends: Int) -> Bool {
+        guard congested,
+            pendingBytes == 0 || (completedSends > completedAtOnset && pendingBytes <= Self.lowWater)
+        else { return false }
+        congested = false
+        return true
+    }
+
+    /// 只看它是不是卡死了，不改变拥塞状态。手里没有等它收的东西、或者又写成了一条，从这一刻重新算。
     mutating func stalledWhileIdle(pendingBytes: Int, completedSends: Int, nowMicros: Double) -> Bool {
         guard congested else { return false }
         if pendingBytes == 0 || completedSends != lastCompleted {

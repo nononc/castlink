@@ -3329,6 +3329,20 @@ const cases = [
   ['webcodecs-refresh-idle-when-stream-stops', (ctx) => refreshIdleWhenStreamStops(ctx)],
   ['webcodecs-slow-main-thread', (ctx) => slowMainThread(ctx)],
   ['webcodecs-draws-when-refresh-never-comes', (ctx) => drawsWhenRefreshNeverComes(ctx)],
+  // 只丢头一次绘制预约，下一次起照常刷新。若一直等那一次，最后一帧仍能靠闹钟画出，但走不完正常播放检查。
+  ['webcodecs-one-lost-refresh', (ctx) => playOnce(ctx, {
+    name: 'webcodecs-one-lost-refresh', query: '', expectDecoder: 'webcodecs',
+    extraScript: `;(function () {
+      var real = window.requestAnimationFrame.bind(window);
+      window.requestAnimationFrame = function (callback) {
+        if (callback.name !== 'showOnRefresh') return real(callback);
+        window.requestAnimationFrame = real;
+        window.__lostDraw = true;
+        return 0;
+      };
+    })();`,
+    precondition: (page) => page.waitFor('window.__lostDraw === true', { timeout: 10000, what: '丢掉首个绘制预约' }),
+  })],
   ['demo-1080p60-webcodecs', (ctx) => demoStream(ctx, { name: 'demo-1080p60-webcodecs', query: '', expectDecoder: 'webcodecs', size: '1920x1080', fps: 60, seconds: demoSeconds ?? 10 })],
   ['demo-1080p60-mse', (ctx) => demoStream(ctx, { name: 'demo-1080p60-mse', query: '?decoder=mse', expectDecoder: 'mse', size: '1920x1080', fps: 60, seconds: demoSeconds ?? 10 })],
   ['demo-720p30-mse', (ctx) => demoStream(ctx, { name: 'demo-720p30-mse', query: '?decoder=mse', expectDecoder: 'mse', size: '1280x720', fps: 30, seconds: demoSeconds ?? 8, steadyLossKnown: true })],

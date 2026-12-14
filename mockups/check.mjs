@@ -4665,12 +4665,12 @@ try {
   check(addingHome.sheet === false && eq(addingHome.rows, [['车机', '正在连接车机热点（1 / 30 秒）', '取消', 'DIV']]) && addingHome.searching === false && (await addCarRow()) === null
     && !(await page.eval(`document.querySelector('#ios-main .content').innerText`)).includes('Car-AP-0001'),
     '「添加车机」点了「开始投屏」：表单收起，首页那一行先叫「车机」、正在连那个热点、给「取消」；填的热点名称不上首页；收起「添加车机」，不另画「正在搜索车机」', JSON.stringify(addingHome));
-  // 手机连上了那个热点、正在那张网上找车机：那一行照平常正在连的说
+  // 手机连上了那个热点、正在那张网上找车机：和原生主卡、详情说同一步
   await page.eval(`(() => { live.advance(1500); live.emit(); return 1; })()`);
   await painted();
   table = await carTable();
-  check(table.length === 1 && table[0].name === '车机' && table[0].sub === '正在连接' && eq(table[0].buttons, ['取消']) && eq(table[0].links, ['wifi*']),
-    '「添加车机」手机连上了那个热点、正在找车机：那一行写「正在连接」，Wi‑Fi 图标点亮', JSON.stringify(table));
+  check(table.length === 1 && table[0].name === '车机' && table[0].sub === '正在搜索车机' && eq(table[0].buttons, ['取消']) && eq(table[0].links, ['wifi*']),
+    '「添加车机」手机连上了那个热点、正在找车机：那一行写「正在搜索车机」，Wi‑Fi 图标点亮', JSON.stringify(table));
   // 在那张网上找到车机：那一行换成车机自己的名字、投起来；手填的那一组记到它名下，它进了用过的车机；上回填的不再留着
   await page.eval(`(() => { live.advance(2000); live.advance(1700); live.advance(6000); live.emit(); return 1; })()`);
   await painted();

@@ -306,14 +306,27 @@ public enum BrowserReceiverPage {
           // 约了刷新、它迟迟不来的（有这个函数可就是不回叫：嵌在别的界面里的网页视图、被系统当成看不见的窗口）：
           // 同时挂一只四分之一秒的闹钟，哪一头先到哪一头画——原来出一帧就画，不靠刷新；不能因为改成等刷新，这种
           // 浏览器上就一幅都画不出来、画面静下来之后最后一幅一直放着。
-          var newest=null, newestOf=null, showAsked=false, showTimer=0;
+          var newest=null, newestOf=null, showAsked=null, showHandle=0, showTimer=0;
           function dropNewest(){
             if(newest){ try{ newest.close(); }catch(e){} }
             newest=null; newestOf=null;
           }
+          // 闹钟代画时撤销这一次预约，下一帧可以再约。按回调本身认这一轮：编号可能是 0、也可能复用，
+          // 撤销时已经在路上的旧回调不能抢画新一轮。没有撤销接口的旧页面仍只保留一个预约。
+          function askToShow(){
+            function showOnRefresh(){
+              if(showAsked!==showOnRefresh) return;
+              showAsked=null; showNewest();
+            }
+            showAsked=showOnRefresh;
+            showHandle=window.requestAnimationFrame(showOnRefresh);
+          }
           function showNewest(){
-            showAsked=false;
             if(showTimer){ clearTimeout(showTimer); showTimer=0; }
+            if(showAsked&&window.cancelAnimationFrame){
+              showAsked=null;
+              window.cancelAnimationFrame(showHandle);
+            }
             var f=newest, of=newestOf;
             newest=null; newestOf=null;
             if(!f) return;
@@ -362,7 +375,12 @@ public enum BrowserReceiverPage {
                   if(newest){ dropNewest(); stats.framesSkipped++; }
                   newest=f; newestOf=mine;
                   if(document.hidden||!window.requestAnimationFrame){ showNewest(); return; }
-                  if(!showAsked){ showAsked=true; window.requestAnimationFrame(showNewest); showTimer=setTimeout(showNewest,250); }
+                  // 老 WebView 撤不掉超时的预约；它可能永远不回来。仍只留那一个，有新帧才按一屏的时间代画。
+                  if(showAsked&&!showTimer&&!window.cancelAnimationFrame){
+                    showTimer=setTimeout(showNewest,16); return;
+                  }
+                  if(!showAsked) askToShow();
+                  if(!showTimer){ showTimer=setTimeout(showNewest,250); }
                 },
                 error:function(e){ if(dec===mine){ fail('解码出错：'+(e&&e.message)); recover(); } }
               });

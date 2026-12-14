@@ -537,7 +537,7 @@ let package = Package(
             dependencies: [
                 "CastLinkPresentation", "CastLinkAppDemo", "CastLinkAppCore", "CastLinkCore", "CastLinkPorts",
                 "Simulation",
-                "EasyConnSink", "CarLifeSink",
+                "EasyConnSink", "CarLifeSink", "BrowserReceiver",
             ],
             resources: [.copy("Resources/diagnostics-sample.json")]
         ),

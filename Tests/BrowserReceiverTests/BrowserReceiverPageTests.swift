@@ -214,10 +214,11 @@ final class BrowserReceiverPageTests: XCTestCase {
         XCTAssertTrue(
             script.contains("if(document.hidden||!window.requestAnimationFrame){ showNewest(); return; }"),
             "页面在后台、老浏览器：当场画")
-        let asked =
-            "if(!showAsked){ showAsked=true; window.requestAnimationFrame(showNewest); "
-            + "showTimer=setTimeout(showNewest,250); }"
-        XCTAssertTrue(script.contains(asked), "一个刷新周期只约一次；同时挂一只四分之一秒的闹钟")
+        XCTAssertTrue(script.contains("if(!showAsked) askToShow();"), "有预约时不重复约")
+        XCTAssertTrue(script.contains("showHandle=window.requestAnimationFrame(showOnRefresh);"))
+        XCTAssertTrue(script.contains("window.cancelAnimationFrame(showHandle);"), "代画时撤掉旧预约")
+        XCTAssertTrue(script.contains("if(showAsked!==showOnRefresh) return;"), "迟到的回调不能抢画")
+        XCTAssertTrue(script.contains("if(!showTimer){ showTimer=setTimeout(showNewest,250); }"), "闹钟独立补挂")
         let show = try XCTUnwrap(script.range(of: "function showNewest(){"))
         let disarmed = try XCTUnwrap(
             script.range(

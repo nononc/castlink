@@ -103,7 +103,7 @@ final class BrowserLiveStatsTests: XCTestCase {
             rig.stats,
             SinkLiveStats(
                 videoFramesSent: 5, videoFramesDropped: 0, queueClears: 0, backlog: .bytes(0),
-                backlogClearsAt: .bytes(1 << 20), viewers: 1))
+                backlogClearsAt: .bytes(1 << 20), viewers: 1, viewerArrivals: 1))
         await rig.session.teardown()
     }
 
@@ -154,7 +154,7 @@ final class BrowserLiveStatsTests: XCTestCase {
             rig.stats,
             SinkLiveStats(
                 videoFramesSent: 0, videoFramesDropped: 8, queueClears: 1, backlog: .bytes(inFlight),
-                backlogClearsAt: .bytes(1 << 20), viewers: 1))
+                backlogClearsAt: .bytes(1 << 20), viewers: 1, viewerArrivals: 1))
 
         // 它缓过来了：卡着的那一幅写成了（这时才算发了）；之后先来的增量帧接不上（等关键帧，这一幅也算
         // 没给它），关键帧起接着数。
@@ -168,7 +168,7 @@ final class BrowserLiveStatsTests: XCTestCase {
             rig.stats,
             SinkLiveStats(
                 videoFramesSent: 3, videoFramesDropped: 9, queueClears: 1, backlog: .bytes(0),
-                backlogClearsAt: .bytes(1 << 20), viewers: 1))
+                backlogClearsAt: .bytes(1 << 20), viewers: 1, viewerArrivals: 1))
         await rig.session.teardown()
     }
 
@@ -226,7 +226,7 @@ final class BrowserLiveStatsTests: XCTestCase {
             rig.stats,
             SinkLiveStats(
                 videoFramesSent: 7, videoFramesDropped: 0, queueClears: 0, backlog: nil,
-                backlogClearsAt: .bytes(1 << 20), viewers: 0),
+                backlogClearsAt: .bytes(1 << 20), viewers: 0, viewerArrivals: 2),
             "都走了：累计留着，积压说不出")
         await rig.session.teardown()
     }

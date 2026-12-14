@@ -1260,6 +1260,8 @@ actor MediaChannel {
     /// 往这条视频连接上写的那个任务，和叫醒它的口子：每接一条视频连接起一个，**只有它调 `transport.send`**
     /// （见 `startWriter`）。入队、车机来拉、保活到点都只是叫它一声（`kick`），不等它写完。
     private var writer: Task<Void, Never>?
+    /// 旧连接已经放下，但已交给传输的那一次写还没报结果。换连接不等它，整场结算要等。
+    private var retiringWrites: [Int: Task<Void, Never>] = [:]
     private var wake: AsyncStream<Void>.Continuation?
     /// 现在这个写任务是第几个（每接一条连接、每放下一条、收尾各加一）：写任务每写完一下凭它认「我还是不是
     /// 当前的那个」，不是了就什么都不再碰。
@@ -1451,7 +1453,7 @@ actor MediaChannel {
     /// 当场关掉。接着那一头走到 `attach`，要是还认，这条通道就又握着那条连接，下一帧会写上去。
     ///
     /// **返回时写任务已经退出**：它正卡在一次发送里的话，等那一下放手（取消它之后传输最多再等一个宽限）。
-    /// 收尾接下来要处置这条连接（关掉，或者留着晚点关），那时不能还有一次写在途。
+    /// 旧连接上还在途的写也要等：写成、写失败都算这场投屏的，不能结完账才补数。
     func close() async {
         closed = true
         let finishing = writer
@@ -1464,6 +1466,7 @@ actor MediaChannel {
             onBackpressure?(false)
         }
         await finishing?.value
+        for old in retiringWrites.values { await old.value }
     }
 
     /// 这条视频口到此为止：交出去、接收端还没回头来要下一个的那几个单元不会再有回音了。最早的那个是画面
@@ -1535,7 +1538,7 @@ actor MediaChannel {
         let number = writerNumber
         // 另起的任务（照 Tools/ci/tasks-baseline.txt 开头那三条看过）：① 句柄留在 `writer` 里，换连接、放下
         // 连接、收尾时取消（`stopWriter`），通道自己没了也取消（`deinit`）；② 被取消时叫醒它的那条流结束、
-        // 正卡着的发送放手，它随即退出；③ 每写完一下先对 `number`：不是当前的那个了，什么都不再碰。
+        // 正卡着的发送放手，它随即退出；③ 每写完一下记完这场投屏的账再对 `number`，旧任务不碰新连接。
         writer = Task { [weak self] in
             for await _ in wakeups {
                 guard await self?.writeWhatIsDue(on: transport, as: number) == true else { break }
@@ -1544,10 +1547,11 @@ actor MediaChannel {
     }
 
     /// 写任务到此为止（换连接、放下连接、收尾）：不再叫它，取消它——正卡着的那次发送随之放手。它手上那一下
-    /// 回来时凭 `writerNumber` 知道自己不是当前的了，什么都不再碰。
+    /// 回来时凭 `writerNumber` 知道自己不是当前的了，结清那一笔就退出。
     private func stopWriter() {
         wake?.finish()
         wake = nil
+        if let writer, sendBeganAt != nil { retiringWrites[writerNumber] = writer }
         writer?.cancel()
         writer = nil
         writerNumber += 1
@@ -1587,7 +1591,10 @@ actor MediaChannel {
                 if sent { counters?.sentPicture() } else { counters?.pictureNotWritten() }
             }
             // 发这一下的工夫里换了连接、收了尾：这一下是旧连接上的，下面这几样账不归现在记。
-            guard number == writerNumber else { return false }
+            guard number == writerNumber else {
+                retiringWrites[number] = nil
+                return false
+            }
             sendBusyNanos += max(now() - began, 0)
             sendBeganAt = nil
             // 没写成：这条连接不可用了，在它上面不再写（等它被放下、车机连一条新的来）。

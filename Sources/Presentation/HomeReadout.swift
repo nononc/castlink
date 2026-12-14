@@ -8,8 +8,8 @@ import Foundation
 /// 现在不卡了；累计丢了多少在详情那几行里一直有（`liveStatsLines`）。
 ///
 /// 「发送帧率」是每位观众平均收到的：车机浏览器有几位同时看的时候，写给所有人的总数除以人数，和旁边的源帧率
-/// 比得上（两位各收 30 帧显示 30，不是 60）。说不出几位的接收端（车机只有一位）照总数。说得出源帧率的时候
-/// 不显示得比它高（补给晚来的观众的、卡过之后一起发出去的那一截不算）。
+/// 比得上（两位各收 30 帧显示 30，不是 60）。两次采样之间人数有变，等下一段再报。说不出几位的接收端
+/// （车机只有一位）照总数。说得出源帧率的时候不显示得比它高（补给晚来的观众的、卡过之后一起发出去的那一截不算）。
 public struct HomeReadout: Sendable, Equatable {
     public struct Metric: Equatable, Sendable {
         public let label: String
@@ -64,7 +64,10 @@ public struct HomeReadout: Sendable, Equatable {
         if comparable, let previous = stats?.transport, let current = next.transport, let at, let time,
             time > at
         {
-            if previous.framesSent >= 0, current.framesSent >= previous.framesSent {
+            // 在线人数一样也可能中途换了人。累计接入数也没变，整段才是同一批观众。
+            if stats?.viewers == next.viewers, previous.viewerArrivals == current.viewerArrivals,
+                previous.framesSent >= 0, current.framesSent >= previous.framesSent
+            {
                 let elapsed = time - at
                 let fps = Double(current.framesSent - previous.framesSent) / elapsed
                 if elapsed.isFinite { sendingRate = Int(exactly: fps.rounded()) }

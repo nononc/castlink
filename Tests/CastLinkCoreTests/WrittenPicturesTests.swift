@@ -47,6 +47,22 @@ private final class ScriptedWrites: Transport, @unchecked Sendable {
     func close() async {}
 }
 
+private extension MediaChannel {
+    /// 和 close 在同一 actor 上排队。放行旧写的任务要等 close 挂起（或错误地直接返回）才能开始。
+    func readingAtClose(_ counters: PullCounters, releasing old: ScriptedWrites, failing: Bool) async
+        -> PullCounters.Live
+    {
+        let release = Task {
+            _ = self.depth
+            old.finish(failing: failing)
+        }
+        await close()
+        let reading = counters.live(at: 0)
+        await release.value
+        return reading
+    }
+}
+
 /// 给人看的「已发送」数的是**写成了**的画面，不是从队里取出来要写的。
 ///
 /// 原来在取出来的那一刻就记「已发送」：写没写成不管。往一条已经坏了的连接上写的那一幅——写失败了——照样
@@ -137,6 +153,22 @@ final class WrittenPicturesTests: XCTestCase {
         try await eventually("旧连接上那一幅写成了") { counters.live(at: 0).picturesSent == 1 }
         XCTAssertEqual(counters.live(at: 0).notDelivered, 0)
         await channel.close()
+    }
+
+    func testClosingWaitsForTheDetachedWritersLastPictureBeforeSettling() async throws {
+        for failing in [false, true] {
+            let counters = PullCounters()
+            let channel = channel(counters)
+            let old = ScriptedWrites(stalls: true)
+            await channel.attach(old, link: 1, keyframeSink: {})
+            await channel.grantCredit()
+            await channel.enqueue(key, keyframe: true)
+            try await eventually("旧连接有一幅还在写") { old.sendsBegun == 1 }
+            await channel.detach(link: 1)
+            let final = await channel.readingAtClose(counters, releasing: old, failing: failing)
+            XCTAssertEqual(final.picturesSent, failing ? 0 : 1)
+            XCTAssertEqual(final.notDelivered, failing ? 1 : 0)
+        }
     }
 
     /// 空帧（车机来要、这边一直没有新画面时回的那一下）写成了也不算一幅画面。

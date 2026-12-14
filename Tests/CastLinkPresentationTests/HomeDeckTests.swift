@@ -374,6 +374,40 @@ final class HomeDeckTests: XCTestCase {
         await world.controller.stopCasting()
     }
 
+    func testLocatingAfterJoiningIsNotDescribedAsStillJoining() async throws {
+        let world = try await DemoWorld.freeze(at: .connecting)
+        var state = await world.controller.snapshot
+        state.selectedReceiverProtocol = sink
+        state.receivers = ReceiverList()
+        state.session?.peer = .init(id: "bluetooth", name: "临时", sinkID: sink, origin: .bluetooth)
+        state.session?.phase = .waitingForLink
+        state.session?.joinWait = nil
+        for source in [CarHotspotSource.fromBluetooth, .saved] {
+            var mine = car("A", "A")
+            mine.activity = .locating(hotspot: source)
+            state.cars = [mine]
+            for copy in [CastCopy.chineseSimplified, .english] {
+                let card = try XCTUnwrap(deck(state, copy: copy).featured)
+                XCTAssertEqual(card.visibleStages.first { $0.state == .current }?.step, .findCar)
+                XCTAssertEqual(card.subtitle, copy.cardSearching)
+                XCTAssertTrue(card.spokenLabel.contains(copy.cardSearching))
+                XCTAssertTrue(card.cancelsConnection)
+                // 照主卡点进详情的路径：这台车承载着投屏，CastDetailView 让详情跟随会话。
+                guard case .car(let key)? = card.details else { return XCTFail("主卡应该能打开车机详情") }
+                let presentation = CastPresentation(copy: copy)
+                let subject = try XCTUnwrap(presentation.carDetails(forKey: key, in: state))
+                XCTAssertTrue(subject.hostsTheCast)
+                let detail = presentation.castDetail(
+                    state, history: nil, receiver: subject.hostsTheCast ? nil : subject.row,
+                    receiverIsListed: subject.isListed)
+                XCTAssertEqual(detail.status, card.subtitle)
+                XCTAssertEqual(detail.explanation, copy.joinedHotspotSearchDetail)
+                XCTAssertEqual(detail.action, .stop)
+            }
+        }
+        await world.controller.stopCasting()
+    }
+
     func testAccessoryRepairAndBluetoothFailureCannotOpenAnUnrelatedReceiver() async throws {
         let state = try await empty()
         let page = ui.castHome(state, receiverProtocol: sink)

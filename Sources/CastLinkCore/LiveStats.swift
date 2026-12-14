@@ -29,11 +29,13 @@ public struct SinkLiveStats: Sendable, Equatable {
     public var backlogClearsAt: SinkBacklog?
     /// 此刻有几位在看（车机浏览器的接收页）；没有这回事的接收端为 nil。
     public var viewers: Int?
+    /// 累计接入过几位。和当前人数一起比较，能看出两次采样之间有人离开又有人加入。非浏览器为 0。
+    public var viewerArrivals: Int
 
     public init(
         videoFramesSent: Int = 0, videoFramesDropped: Int = 0, queueClears: Int = 0,
         backlog: SinkBacklog? = nil, backlogClearsAt: SinkBacklog? = nil,
-        viewers: Int? = nil
+        viewers: Int? = nil, viewerArrivals: Int = 0
     ) {
         self.videoFramesSent = videoFramesSent
         self.videoFramesDropped = videoFramesDropped
@@ -41,22 +43,26 @@ public struct SinkLiveStats: Sendable, Equatable {
         self.backlog = backlog
         self.backlogClearsAt = backlogClearsAt
         self.viewers = viewers
+        self.viewerArrivals = viewerArrivals
     }
 
-    /// 把前面几条会话的累计和这一条的合起来：三个累计数相加；积压和观众数是「此刻」的，只认这一条的。
+    /// 把前面几条会话的累计和这一条的合起来；积压和在线人数是「此刻」的，只认这一条的。
     func adding(current: SinkLiveStats) -> SinkLiveStats {
         SinkLiveStats(
             videoFramesSent: videoFramesSent + current.videoFramesSent,
             videoFramesDropped: videoFramesDropped + current.videoFramesDropped,
             queueClears: queueClears + current.queueClears, backlog: current.backlog,
-            backlogClearsAt: current.backlogClearsAt, viewers: current.viewers
+            backlogClearsAt: current.backlogClearsAt, viewers: current.viewers,
+            viewerArrivals: viewerArrivals + current.viewerArrivals
         )
     }
 
     /// 这条会话结束了，留下它的累计：积压和观众数随它没了。
     var settled: SinkLiveStats {
         SinkLiveStats(
-            videoFramesSent: videoFramesSent, videoFramesDropped: videoFramesDropped, queueClears: queueClears
+            videoFramesSent: videoFramesSent, videoFramesDropped: videoFramesDropped,
+            queueClears: queueClears,
+            viewerArrivals: viewerArrivals
         )
     }
 }

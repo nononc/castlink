@@ -350,6 +350,8 @@ public final class FileDiagnosticsStore: DiagnosticsStore, @unchecked Sendable {
         let maxBytes: Int
         let retention: Retention
         var size = 0
+        /// 清理时当前文件既删不掉也截不空。下一条只能另起，不能把旧记录的修改时间也往后推。
+        var needsFreshFile = false
     }
 
     private let queue = DispatchQueue(label: "castlink.diagnostics.file")
@@ -497,6 +499,8 @@ public final class FileDiagnosticsStore: DiagnosticsStore, @unchecked Sendable {
         // 对得上。
         events.size = Self.size(of: events.current)
         periodic.size = Self.size(of: periodic.current)
+        if urls.contains(events.current) { events.needsFreshFile = events.size > 0 }
+        if urls.contains(periodic.current) { periodic.needsFreshFile = periodic.size > 0 }
         settled.removeAllObjects()
         return clean
     }
@@ -536,22 +540,27 @@ public final class FileDiagnosticsStore: DiagnosticsStore, @unchecked Sendable {
     /// 写一行。返回这一下有没有把各份往前挪一格（写满上限了）。
     private static func write(_ line: Data, to stream: inout Stream, now: () -> Date) -> Bool {
         var moved = false
-        if stream.size > 0, stream.size + line.count > stream.maxBytes {
+        if !stream.needsFreshFile, stream.size > 0, stream.size + line.count > stream.maxBytes {
             rotate(&stream, now: now())
             moved = true
         }
-        if let handle = try? FileHandle(forWritingTo: stream.current) {
+        if !stream.needsFreshFile, let handle = try? FileHandle(forWritingTo: stream.current) {
             _ = try? handle.seekToEnd()
             try? handle.write(contentsOf: line)
             try? handle.close()
+            stream.size += line.count
         } else {
+            // 上一次没清掉的用新文件整份换掉。换不成就保留原来的时间和标记，下一次仍不准追加。
+            var options: Data.WritingOptions = stream.needsFreshFile ? .atomic : []
             #if os(iOS)
-            try? line.write(to: stream.current, options: .completeFileProtectionUntilFirstUserAuthentication)
-            #else
-            try? line.write(to: stream.current)
+            options.insert(.completeFileProtectionUntilFirstUserAuthentication)
             #endif
+            do {
+                try line.write(to: stream.current, options: options)
+                stream.needsFreshFile = false
+                stream.size = line.count
+            } catch { return moved }
         }
-        stream.size += line.count
         return moved
     }
 

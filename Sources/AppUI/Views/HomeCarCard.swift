@@ -110,6 +110,8 @@ struct ConnectionStages: View {
     let wait: JoinWait?
     let copy: CastCopy
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
     @State private var began = Date()
     private var colors: CastPalette { CastPalette(scheme: scheme) }
 
@@ -215,16 +217,7 @@ struct ConnectionStages: View {
                 )
                 .rotationEffect(.degrees(-90)).padding(-4)
             }
-            Group {
-                switch stage.step {
-                case .getHotspot: BluetoothMark().frame(width: 14, height: 24)
-                case .joinHotspot, .connect: Image(systemName: "wifi")
-                case .findCar: Image(systemName: "dot.radiowaves.left.and.right")
-                case .waitForPicture: Image(systemName: "airplayvideo")
-                }
-            }
-            .font(.system(size: 21, weight: .medium))
-            .foregroundStyle(done ? .white : tint(index))
+            symbol(stage).foregroundStyle(done ? .white : tint(index))
         }
         .frame(width: 48, height: 48)
         .overlay(alignment: .bottomTrailing) {
@@ -237,6 +230,72 @@ struct ConnectionStages: View {
                     .overlay(Circle().stroke(colors.card, lineWidth: 2))
             }
         }
+    }
+
+    /// 只有当前图标按帧重画。连接步骤、计时和完成标记都不随动效推进。
+    @ViewBuilder private func symbol(_ stage: HomeDeck.Stage) -> some View {
+        if stage.state == .current, scenePhase == .active, !reduceMotion,
+            stage.step == .joinHotspot || stage.step == .findCar || stage.step == .waitForPicture
+        {
+            TimelineView(.animation(minimumInterval: 1.0 / 30)) { tick in
+                ConnectionStageSymbol(
+                    step: stage.step,
+                    phase: HomeTitleLayout.ripplePhase(at: tick.date.timeIntervalSinceReferenceDate))
+            }
+        } else {
+            ConnectionStageSymbol(step: stage.step)
+        }
+    }
+}
+
+/// 一圈和标题旁的搜索波纹一样长。没有相位时用原来的静态符号。
+struct ConnectionStageSymbol: View {
+    let step: HomeDeck.Stage.Step
+    var phase: Double?
+
+    var body: some View {
+        Group {
+            switch step {
+            case .getHotspot:
+                BluetoothMark().frame(width: 14, height: 24)
+            case .joinHotspot, .connect:
+                if let phase {
+                    Image(systemName: "wifi").mask { signal(at: phase) }
+                } else {
+                    Image(systemName: "wifi")
+                }
+            case .findCar:
+                if let phase {
+                    SearchingMark.Ripples(phase: phase, side: 28)
+                } else {
+                    Image(systemName: "dot.radiowaves.left.and.right")
+                }
+            case .waitForPicture:
+                Image(systemName: "airplayvideo")
+                    .overlay {
+                        if let phase {
+                            Capsule()
+                                .frame(width: 15, height: 1.8)
+                                .offset(y: -7 + 7 * phase)
+                                .opacity(sin(.pi * phase))
+                        }
+                    }
+            }
+        }
+        .font(.system(size: 21, weight: .medium))
+        .frame(width: 28, height: 28)
+    }
+
+    /// 沿 Wi-Fi 原图的弧线从内到外依次提亮，底部的点常亮。
+    private func signal(at phase: Double) -> RadialGradient {
+        func band(_ delay: Double) -> Color {
+            let t = min(1, max(0, (phase - delay) / 0.68))
+            let brightness = sin(.pi * t)
+            return .white.opacity(0.35 + 0.65 * brightness * brightness)
+        }
+        return RadialGradient(
+            colors: [.white, band(0), band(0.16), band(0.32)],
+            center: .bottom, startRadius: 2, endRadius: 18)
     }
 }
 

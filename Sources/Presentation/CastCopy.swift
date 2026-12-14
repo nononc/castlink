@@ -1631,6 +1631,12 @@ public struct CastCopy: Sendable, Equatable {
             "手机正在连接车机热点，连接后将自动开始投屏。",
             "The phone is joining the car’s hotspot. Casting starts automatically once it’s connected.")
     }
+    public var joinedHotspotSearchDetail: String {
+        pick(
+            "手机已连接车机热点。找到车机后将自动开始投屏。",
+            "The phone is connected to the car’s hotspot. Casting starts automatically when the car is found."
+        )
+    }
     public var bluetoothPairingFailed: String {
         pick("蓝牙配对未完成", "Bluetooth pairing wasn’t completed")
     }

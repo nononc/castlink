@@ -252,7 +252,7 @@
   .title-searching svg { display: block; width: 28px; height: 28px; overflow: visible; }
   .nav-title .title-searching svg { width: 18px; height: 18px; }
   /* 一道波纹从生出来到淡没走多久（= HomeTitleLayout.ripplePeriod）：只写在这一处 */
-  .waves { --ripple: 1.8s; }
+  .waves, .deck-steps { --ripple: 1.8s; }
   .waves .hub { fill: var(--tint); stroke: none; }
   .waves .wave { fill: none; stroke: var(--tint); stroke-width: 1.4; stroke-linecap: round; vector-effect: non-scaling-stroke; transform-origin: 12px 12px; opacity: 0;
     animation: ripple-out var(--ripple) linear infinite, ripple-fade var(--ripple) linear infinite; }
@@ -760,6 +760,16 @@
   .deck-steps [aria-current] b::before { content: ""; position: absolute; inset: -6px; border-radius: 50%;
     background: conic-gradient(var(--cast-ink) 70%, color-mix(in srgb, var(--cast-ink) 14%, var(--cast-cell)) 70%);
     mask: radial-gradient(farthest-side, transparent 26px, #000 27px); }
+  .deck-steps li b svg.waves { --tint: currentColor; width: 28px; height: 28px; }
+  @keyframes hotspot-band { 0%, 68%, 100% { opacity: .35; } 34% { opacity: 1; } }
+  @keyframes frame-scan { from { transform: translateY(-7px); } to { transform: translateY(0); } }
+  @keyframes frame-fade { 0%, 100% { opacity: 0; } 50% { opacity: 1; } }
+  @media (prefers-reduced-motion: no-preference) {
+    .deck-steps .hotspot-bands path:not(:last-child) { animation: hotspot-band var(--ripple) ease-in-out infinite both; }
+    .deck-steps .hotspot-bands path:first-child { animation-delay: calc(var(--ripple) * .32); }
+    .deck-steps .hotspot-bands path:nth-child(2) { animation-delay: calc(var(--ripple) * .16); }
+    .deck-steps .frame-scan { animation: frame-scan var(--ripple) linear infinite, frame-fade var(--ripple) ease-out infinite alternate; }
+  }
   .deck-steps .done { color: var(--cast-info); }
   .deck-steps .done b { background: var(--cast-action); color: white; }
   .deck-steps i { display: grid; place-items: center; position: absolute; right: -4px; bottom: -2px; width: 20px; height: 20px; border-radius: 50%; background: var(--cast-dot); border: 2px solid var(--cast-cell); }
@@ -2167,6 +2177,7 @@ const COPY_V2 = {
         // searching：点的时候蓝牙里还没听到车机，先在蓝牙里找它，听到了才换成「连接」——车机不在跟前时一直是这一句
         steps: { resting: '稍候连接车机蓝牙，最多等 7 秒', searching: '正在通过蓝牙查找车机', reaching: '正在通过蓝牙连接车机', pairing: '请在车机和手机上确认配对', asking: '正在获取车机热点', waiting: '车机正在准备热点，最多等 30 秒', handing: '正在连接车机热点' },
         joiningDetail: '手机正在连接车机热点，连接后将自动开始投屏。',
+        joinedHotspotSearchDetail: '手机已连接车机热点。找到车机后将自动开始投屏。',
         // 等手机连上车机热点的那一段：那一行带「已等几秒 / 最多几秒」（每秒跳一下——这一段是系统在连，可能要十几秒，数不动像卡住了），
         // 说明和那一组下面那一句说最多等多久、连上了自己开投、不用动
         joiningCount: (n, m) => `正在连接车机热点（${n} / ${m} 秒）`, joiningDetailUpTo: (m) => `手机正在连接车机热点，最长需 ${m} 秒；连接后将自动开始投屏，请稍候无需操作。`,
@@ -2490,6 +2501,7 @@ const COPY_V2 = {
         heard: 'Found by Bluetooth',
         steps: { resting: 'Connecting over Bluetooth in up to 7 seconds', searching: 'Looking for the car over Bluetooth', reaching: 'Connecting to the car over Bluetooth', pairing: 'Confirm pairing on the car and the phone', asking: 'Getting the car’s hotspot details', waiting: 'The car is preparing its hotspot (up to 30 seconds)', handing: 'Joining the car’s hotspot' },
         joiningDetail: 'The phone is joining the car’s hotspot. Casting starts automatically once it’s connected.',
+        joinedHotspotSearchDetail: 'The phone is connected to the car’s hotspot. Casting starts automatically when the car is found.',
         joiningCount: (n, m) => `Joining the car’s hotspot (${n} of ${m} s)`, joiningDetailUpTo: (m) => `The phone is joining the car’s hotspot, which can take up to ${m} seconds. Casting starts automatically once it’s connected. Please wait; no action is needed.`,
         pairingFailed: 'Bluetooth pairing wasn’t completed', failed: 'Couldn’t get its hotspot over Bluetooth',
         gotNoHotspot: 'Couldn’t get its hotspot', turnOnBluetooth: 'Turn on the phone’s Bluetooth, then try again.', allowBluetooth: 'Allow CastLink to use Bluetooth, then try again.',
@@ -2753,6 +2765,9 @@ function phaseView(app, L, lang) {
       // = SessionSnapshot.joinWait：还在等手机连上那个热点时带数；连上了、在车机的网上找它的那几秒不带
       const joinWait = first && ss.peer.origin === 'bluetooth' && app.active?.joinSince != null ? Math.min(BLE_JOIN_LIMIT_MS / 1000, Math.floor((app.vt - app.active.joinSince) / 1000)) : null;
       if (joinWait != null && L.b?.ble) return { tone: 'busy', short: L.short.connecting, title: L.b.ble.joiningCount(joinWait, BLE_JOIN_LIMIT_MS / 1000), detail: L.b.ble.joiningDetailUpTo(BLE_JOIN_LIMIT_MS / 1000), joining: true, steps: steps(L, ['done', 'active', 'pending', 'pending']) };
+      if (first && ss.peer.origin === 'bluetooth' && app.active?.joinSince === null && L.b?.ble) {
+        return { tone: 'busy', short: L.short.connecting, title: L.card.searching, detail: L.b.ble.joinedHotspotSearchDetail, locating: true, steps: steps(L, ['done', 'active', 'pending', 'pending']) };
+      }
       if (first && ss.peer.origin === 'bluetooth' && L.b?.ble) return { tone: 'busy', short: L.short.connecting, title: L.b.ble.steps.handing, detail: L.b.ble.joiningDetail, steps: steps(L, ['done', 'active', 'pending', 'pending']) };
       return { tone: 'warn', short: L.short.waitingForLink, title: first ? L.st.waitingForFirstLink : L.st.waitingForLink, detail: first ? L.dt.waitingForFirstLink : L.dt.waitingForLink, steps: steps(L, ['done', 'active', 'pending', 'pending'], { 1: L.waitNet }) };
     }
@@ -4238,6 +4253,7 @@ class Proto {
             if (!going()) return;
             // 车机表：手机换到这台车的热点上，原来那张网上别的车机搜不到了；这一次投屏走的是连热点那条路
             if (flowListB(this)) { for (const c of Object.values(w.cars)) if (c !== car && c.online) this.setCarOnline(c.key, false); w.onNetOf = car.key; ui.joinedFor = data.id; }
+            ui.joinStep = 'locating';
             w.addresses = 'wifi'; this.refreshLocalAddresses(); this.setCarOnline(car.key, true); this.startDiscovery();
             this.later(900, () => {
               const row = this.snap.receivers.rows.find((r) => r.peer.sinkID === car.sink && r.peer.identity === car.identity);
@@ -5239,8 +5255,7 @@ function addingRowB(app, L) {
   // 没成：那一行留着说原因，按钮是灰的（暂定的那一台没有地址，重试不了；再来一遍从「添加车机」进），下面不另说话
   if (a.failed) return { ...base, state: 'failed', text: reasonText('carNotFound', L)[0].replace(/[。.]+$/, ''), action: 'add-failed', canAct: false };
   const going = { ...base, ...(list ? { found: true, links: ['wifi'], inUse: 'wifi' } : {}), state: 'busy', action: 'add-cancel', canAct: true };
-  // 手机连上了那个热点、正在那张网上找车机：照平常正在连的说
-  if (a.joined) return { ...going, text: L.st.connecting };
+  if (a.joined) return { ...going, text: L.card.searching };
   return { ...going, text: N2.joiningCount(waited, limit), joiningNote: N2.joiningDetailUpTo(limit) };
 }
 /// 车机表：蓝牙里听到的那一台，认出是哪一台用过的车机（= CastPresentation.carIsRecognisedOverBluetooth：那一项的 found 里
@@ -5334,7 +5349,7 @@ function rowStateB(app, L, lang, peer, r) {
     // 声音被车机切走了：说明说这件事的现状（= CastPresentation.castDetail；没有要回声音的按钮）。只在画面照常投着时说：
     // 正在重连、车机切到了别的界面时，说明留给那两件事
     const detail = state === 'live' && ss.audio === 'displaced' ? L.audioDisplacedHow : isFormat || text.includes(v.detail) ? null : v.detail;
-    return { ...base, state, text, short, action: 'stop', detail };
+    return { ...base, state, text, short, action: 'stop', detail, locating: v.locating };
   }
   // = CastPresentation.autoRetryRow：上一次没成、App 正自己接着办的那一段（snap.autoRetry）。不说「失败 + 重试」，说此刻在
   // 干什么：转圈、一句、按钮「停止投屏」（点了这一段到此为止）。详情顶上同一句，说明只说刚才为什么没成
@@ -5519,7 +5534,9 @@ function rememberedRowB(app, L, memory = app.snap.lastReceiver) {
   // 请系统去连的那几秒；没存过热点时前面还有经蓝牙向车机要的那几步（字用蓝牙那一组现成的）
   const limit = BLE_JOIN_LIMIT_MS / 1000, waited = Math.min(limit, Math.floor((app.vt - (app.ui.joinHandingAt ?? app.vt)) / 1000));
   // 车机表：正在用的那一路点亮——经蓝牙向车机要热点时是蓝牙，请系统去连它的热点时是 Wi‑Fi
-  const using = !list ? {} : step === 'handing' ? { links: [...(known ? ['bluetooth'] : []), 'wifi'], inUse: 'wifi' } : { links: ['bluetooth'], inUse: 'bluetooth' };
+  const using = !list ? {} : step === 'handing' || step === 'locating' ? { links: [...(known ? ['bluetooth'] : []), 'wifi'], inUse: 'wifi' } : { links: ['bluetooth'], inUse: 'bluetooth' };
+  if (step === 'locating') return { ...still, ...using, state: 'busy', text: L.card.searching,
+    detail: N2.joinedHotspotSearchDetail, action: 'join-cancel', canAct: true };
   if (step) return { ...still, ...using, state: 'busy', text: step === 'handing' ? N2.joiningCount(waited, limit) : N2.steps[step], action: 'join-cancel', canAct: true,
     joiningNote: step === 'handing' ? N2.joiningDetailUpTo(limit) : null };
   // 蓝牙要不到（没听到车机 / 配对没完成 / 车机没答）：说哪一步没成，主的是填，次的是再试一次。没听到车机的那一种下面说怎么让
@@ -5698,11 +5715,12 @@ function bleNotHeardB(app, L) {
   return sentencesB([B.notHeard, B.notHeardOnCar, B.orJoinManually]);
 }
 // 线形图标与定稿同一路径，图标占位与实际点击范围分开。
+const wifiBands = ['M2 8a15.1 15.1 0 0 1 20 0', 'M5.3 11.5a10.1 10.1 0 0 1 13.4 0', 'M8.7 15.1a5 5 0 0 1 6.6 0', 'M11.8 18.6h.4'];
 const deckGlyphs = {
   plus: 'M12 4v16M4 12h16',
   clock: 'M3.2 7V2.9M3.2 7h4.2M3.6 6.6A9.3 9.3 0 1 1 2.9 15M12 6.8v5.6l3.5 2.1',
   cast: 'M6.5 17H4.2A2.2 2.2 0 0 1 2 14.8V5.2A2.2 2.2 0 0 1 4.2 3h15.6A2.2 2.2 0 0 1 22 5.2v9.6a2.2 2.2 0 0 1-2.2 2.2h-2.3M7 21l5-6 5 6Z',
-  wifi: 'M2 8a15.1 15.1 0 0 1 20 0M5.3 11.5a10.1 10.1 0 0 1 13.4 0M8.7 15.1a5 5 0 0 1 6.6 0M11.8 18.6h.4',
+  wifi: wifiBands.join(''),
   bt: 'M6.3 6.4 17 17 11.6 22V2L17 7 6.3 17.6',
   radio: 'M4.4 4.6c-4.2 4.1-4.2 10.7 0 14.8M8 8.2a5.4 5.4 0 0 0 0 7.6M19.6 4.6c4.2 4.1 4.2 10.7 0 14.8M16 8.2a5.4 5.4 0 0 1 0 7.6',
   chevron: 'm9 5 7 7-7 7',
@@ -5784,22 +5802,31 @@ function signalB(x, L) {
   return `<button class="cast-signal" data-act="signal-replay" data-car-key="${esc(x.key)}" aria-label="${esc(L.b.deck.replay)}">${drawing}</button>`;
 }
 
+function connectionIcon(step, current) {
+  if (current && !reduceMotion.matches && prefs.mode !== 'overview') {
+    if (step === 'join') return svg(wifiBands.map(d => `<path d="${d}"/>`).join(''), { sw: 1.85, cls: 'deck-icon hotspot-bands' });
+    if (step === 'find') return WAVES;
+    if (step === 'wait') return svg(`<path d="${deckGlyphs.cast}"/><path class="frame-scan" d="M5.5 12h13"/>`, { sw: 1.85, cls: 'deck-icon' });
+  }
+  return deckIcon({get:'bt', join:'wifi', find:'radio', connect:'wifi', wait:'cast'}[step]);
+}
+
 function connectionStepsB(app, L, x) {
   if (x.state !== 'busy' || !x.fixed || x.retrying || x.action === 'stop-waiting') return '';
   const D = L.b.deck, ss = app.snap.session;
-  const viaBluetooth = x.action === 'ble-cancel' || x.inUse === 'bluetooth' || ss?.peer.origin === 'bluetooth';
-  const viaHotspot = viaBluetooth || x.action === 'add-cancel' || x.action === 'join-cancel'
+  // 与 HomeDeck.visibleStages 一致：热点连通后显示「连接热点、查找车机、等待画面」，波纹跟着查找这一步走。
+  const viaBluetooth = !x.locating && (x.action === 'ble-cancel' || x.inUse === 'bluetooth' || ss?.peer.origin === 'bluetooth');
+  const viaHotspot = viaBluetooth || app.active?.joinSince === null || x.action === 'add-cancel' || x.action === 'join-cancel'
     || (x.peer && app.ui.joinedFor === sizeKeyB(x.peer));
-  const labels = viaBluetooth ? [D.get, D.join, D.wait] : viaHotspot ? [D.join, D.find, D.wait] : [D.find, D.connect, D.wait];
-  const icons = viaBluetooth ? ['bt', 'wifi', 'cast'] : ['wifi', 'radio', 'cast'];
-  const joining = x.joiningNote || ss?.phase.kind === 'waitingForLink';
+  const steps = viaBluetooth ? ['get', 'join', 'wait'] : viaHotspot ? ['join', 'find', 'wait'] : ['find', 'connect', 'wait'];
+  const joining = x.joiningNote || (!x.locating && ss?.phase.kind === 'waitingForLink');
   const current = ss?.phase.kind === 'starting' ? 2 : joining ? Number(viaBluetooth)
     : x.action === 'ble-cancel' || x.inUse === 'bluetooth' ? 0 : 1;
   const began = (joining ? app.ui.joinHandingAt ?? app.ui.adding?.at : null) ?? app.ui.startTappedAt ?? app.active?.requestedAt;
   const wait = began == null ? x.text : D.elapsed(Math.max(0, Math.floor((app.vt - began) / 1000)));
   const route = joining ? D.limit(BLE_JOIN_LIMIT_MS / 1000) : current === 2 ? D.wait : viaBluetooth ? D.viaBLE : viaHotspot ? D.find : D.viaWiFi;
-  return `<ol class="deck-steps">${labels.map((label, i) =>
-    `<li${i === current ? ' aria-current="step"' : i < current ? ' class="done"' : ''}><b>${deckIcon(icons[i])}${i < current ? `<i>${ICON.check()}</i>` : ''}</b>${esc(label)}</li>`).join('')}</ol>` +
+  return `<ol class="deck-steps">${steps.map((step, i) =>
+    `<li${i === current ? ' aria-current="step"' : i < current ? ' class="done"' : ''}><b>${connectionIcon(step, i === current)}${i < current ? `<i>${ICON.check()}</i>` : ''}</b>${esc(D[step])}</li>`).join('')}</ol>` +
     `<div class="step-meta">${deckIcon('clock')}<span>${esc(wait)}</span><small>${esc(route)}</small></div>`;
 }
 
@@ -6477,7 +6504,7 @@ function detailsBodyB(app, L, lang) {
     // （= castDetail 的 asking、CastDetail.stopsBluetoothAsk）
     const working = away.memory && app.ui.joining === sizeKeyB(away.peer) ? rememberedRowB(app, L, away.memory) : null;
     const head = working?.state === 'busy'
-      ? `<div class="row detail-head has-tile">${stateMarkB(working)}<span class="rt"><span class="t">${esc(working.text)}</span></span></div><button class="row btn-row destructive" data-act="join-cancel">${esc(L.stop)}</button>`
+      ? `<div class="row detail-head has-tile">${stateMarkB(working)}<span class="rt"><span class="t">${esc(working.text)}</span>${working.detail ? `<span class="s">${esc(working.detail)}</span>` : ''}</span></div><button class="row btn-row destructive" data-act="join-cancel">${esc(L.stop)}</button>`
       : notFound
       ? `<div class="row detail-head has-tile">${stateMarkB({ state: 'failed' })}<span class="rt"><span class="t hist-failed">${esc(message)}</span><span class="s">${esc(suggestion)}</span></span></div>`
       : `<div class="row detail-head has-tile">${stateMarkB({ state: 'idle', tile: m.tile, icon: ICON[m.icon]() })}<span class="rt"><span class="t">${esc(L.b.notCasting)}</span></span></div>`;
@@ -6844,6 +6871,9 @@ function renderLive() {
   const sc = mainEl.querySelector('.content'), key = sc?.dataset.route, top = sc?.scrollTop ?? 0;
   const columnTop = sc?.querySelector('.home-list')?.scrollTop ?? 0;
   mainEl.innerHTML = renderMain(live, prefs.lang);
+  // 计时读数刷新会替换步骤的 DOM。图标跟着同一条时间轴走，不在每次重画时从头亮起。
+  const stepIcon = mainEl.querySelector('.deck-steps [aria-current] b > svg');
+  for (const animation of stepIcon?.getAnimations({subtree:true}) ?? []) animation.startTime = 0;
   const next = mainEl.querySelector('.content');
   if (next && next.dataset.route === key) {
     next.scrollTop = top;

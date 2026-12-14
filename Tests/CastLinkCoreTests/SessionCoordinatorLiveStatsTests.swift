@@ -217,13 +217,13 @@ final class SessionCoordinatorLiveStatsTests: XCTestCase {
         first.say(
             SinkLiveStats(
                 videoFramesSent: 90, videoFramesDropped: 4, queueClears: 1, backlog: .milliseconds(80),
-                viewers: 1))
+                viewers: 1, viewerArrivals: 1))
 
         // 收尾的那一会儿它又送了几幅、丢了一幅：并进来的是收尾之后读到的最后的数。
         first.sayAtTeardown(
             SinkLiveStats(
                 videoFramesSent: 100, videoFramesDropped: 5, queueClears: 2, backlog: .milliseconds(80),
-                viewers: 1))
+                viewers: 1, viewerArrivals: 1))
         let timersBefore = rig.clock.pendingCount
         first.reportClosed()
         try await waitUntil("第一条会话拆掉，进入退避") {
@@ -231,28 +231,34 @@ final class SessionCoordinatorLiveStatsTests: XCTestCase {
         }
         var stats = await rig.coordinator.sinkLiveStats
         XCTAssertEqual(
-            stats, SinkLiveStats(videoFramesSent: 100, videoFramesDropped: 5, queueClears: 2),
+            stats,
+            SinkLiveStats(videoFramesSent: 100, videoFramesDropped: 5, queueClears: 2, viewerArrivals: 1),
             "两条会话之间：只有前面的累计，积压和观众数说不上")
 
         rig.clock.advance(by: .milliseconds(200))
         try await rig.streamOneFrame(1, onSession: 2)
         stats = await rig.coordinator.sinkLiveStats
-        XCTAssertEqual(stats, SinkLiveStats(videoFramesSent: 100, videoFramesDropped: 5, queueClears: 2))
+        XCTAssertEqual(
+            stats,
+            SinkLiveStats(videoFramesSent: 100, videoFramesDropped: 5, queueClears: 2, viewerArrivals: 1))
         rig.sink.sessions[1].say(
             SinkLiveStats(
-                videoFramesSent: 7, videoFramesDropped: 1, queueClears: 0, backlog: .bytes(900), viewers: 2))
+                videoFramesSent: 7, videoFramesDropped: 1, queueClears: 0, backlog: .bytes(900), viewers: 2,
+                viewerArrivals: 2))
         stats = await rig.coordinator.sinkLiveStats
         XCTAssertEqual(
             stats,
             SinkLiveStats(
-                videoFramesSent: 107, videoFramesDropped: 6, queueClears: 2, backlog: .bytes(900), viewers: 2)
+                videoFramesSent: 107, videoFramesDropped: 6, queueClears: 2, backlog: .bytes(900), viewers: 2,
+                viewerArrivals: 3)
         )
 
         rig.source.finish()
         try await waitUntil("收工") { run.isFinished }
         stats = await rig.coordinator.sinkLiveStats
         XCTAssertEqual(
-            stats, SinkLiveStats(videoFramesSent: 107, videoFramesDropped: 6, queueClears: 2),
+            stats,
+            SinkLiveStats(videoFramesSent: 107, videoFramesDropped: 6, queueClears: 2, viewerArrivals: 3),
             "这一趟结束了：两条会话的累计都在")
     }
 

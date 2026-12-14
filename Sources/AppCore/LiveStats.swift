@@ -31,6 +31,8 @@ public struct LiveStats: Sendable, Equatable {
         /// 我们自己丢掉、没有送的画面幅数（排着的整队清掉、跳到下一个关键帧、观众跟不上）。
         public var framesDropped: Int
         public var queueClears: Int
+        /// 这一次投屏累计接入的浏览器数，换人后即使 `viewers` 不变也能认出来。
+        public var viewerArrivals: Int
         /// 此刻还没发出去的；接收端说不准为 nil。
         public var backlog: SinkBacklog?
         /// 积到这么多接收端就把排着的清掉（`SinkLiveStats.backlogClearsAt`，原样转过来）；没有这条线为 nil。
@@ -38,11 +40,12 @@ public struct LiveStats: Sendable, Equatable {
 
         public init(
             framesSent: Int, framesDropped: Int, queueClears: Int, backlog: SinkBacklog? = nil,
-            backlogClearsAt: SinkBacklog? = nil
+            backlogClearsAt: SinkBacklog? = nil, viewerArrivals: Int = 0
         ) {
             self.framesSent = framesSent
             self.framesDropped = framesDropped
             self.queueClears = queueClears
+            self.viewerArrivals = viewerArrivals
             self.backlog = backlog
             self.backlogClearsAt = backlogClearsAt
         }

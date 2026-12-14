@@ -203,6 +203,41 @@ final class DiagnosticsNotClearedTests: XCTestCase {
         }
     }
 
+    /// 这回留下的是还要接着写的文件。后写的一行不能把同一文件里的旧记录也变成「清理之后的」。
+    func testFailedCurrentFilesAreNotMixedWithNewRecordsBeforeRetry() async throws {
+        let directory = try temporaryDirectory()
+        let temporary = try temporaryDirectory()
+        let defaults = InMemoryKeyValueStore()
+        let cutoff = Self.leftAt
+        let store = FileDiagnosticsStore(directory: directory, name: "app", now: { cutoff })
+        let events = directory.appendingPathComponent("app.jsonl")
+        let periodic = directory.appendingPathComponent("app.periodic.jsonl")
+        store.append(record(.foreground, at: -50))
+        store.append(record(.throughput, at: -40))
+        store.flush()
+        try setModified(cutoff - 30, events, periodic)
+        store.fileOperations = refusingToRemove(["app.jsonl", "app.periodic.jsonl"])
+        let first = await AppDataSchema.prepareStorageOnLaunch(
+            store: defaults, carWiFi: nil, clearDiagnostics: clearing([store], exportsIn: temporary),
+            notes: nil, now: { cutoff })
+        XCTAssertEqual(first.failed, [.diagnostics])
+
+        store.fileOperations = .live
+        store.append(record(.launched, at: 10))
+        store.append(record(.throughput, at: 20))
+        store.append(record(.foreground, at: 30))
+        store.append(record(.throughput, at: 40))
+        store.flush()
+        try setModified(cutoff + 45, events, periodic)
+        let next = FileDiagnosticsStore(directory: directory, name: "app", now: { cutoff + 60 })
+        let retry = await AppDataSchema.prepareStorageOnLaunch(
+            store: defaults, carWiFi: nil, clearDiagnostics: clearing([next], exportsIn: temporary),
+            notes: nil, now: { cutoff + 60 })
+        XCTAssertEqual(retry.cleared, [.diagnostics])
+        XCTAssertTrue(AppDataSchema.pendingRetries(in: defaults).isEmpty)
+        XCTAssertEqual(next.records().map(\.time), [cutoff + 10, cutoff + 20, cutoff + 30, cutoff + 40])
+    }
+
     /// 启动时格式号不对的那一次全清，诊断里有一份删不掉：这一类记成没清成、进「待补清」，记下是哪一刻清的。
     /// 下一次启动补清：只删那一刻之前留下的那一份；那之后新记的记录、新导出的文件都还在；清干净了，「待补清」
     /// 和那一刻都拿掉；再下一次启动什么都不清。

@@ -406,7 +406,7 @@ extension CastPresentation {
             preview: previewShown ? preview : nil, operationPreview: preview,
             cardStatus: snapshot.session.flatMap { session in
                 guard case .streaming = session.phase else { return nil }
-                return sessionLine(session, viewers: viewers, frameRate: false).text
+                return sessionLine(session, in: snapshot, viewers: viewers, frameRate: false).text
             })
     }
 
@@ -561,9 +561,8 @@ extension CastPresentation {
                 history: history?.detail)
         }
         if let session = snapshot.session {
-            let switchingName = savedWiFi?[Self.wifiKey(for: session.peer)]?.networkName
-            let line = sessionLine(session, viewers: viewers, savedWiFi: savedWiFi)
-            let detail = status(of: session, viewers: viewers, switchingWiFiName: switchingName).detail
+            let line = sessionLine(session, in: snapshot, viewers: viewers, savedWiFi: savedWiFi)
+            let detail = line.detail
             // 说明是格式的话不再说一遍：格式在「详细信息」里
             let isFormat = Self.format(of: session.phase).map { formatText($0) == detail } ?? false
             let hint = Self.offersInCarWaitHint(snapshot, waited: waitedForInCar)
@@ -935,7 +934,7 @@ extension CastPresentation {
         savedWiFi: [String: CarWiFiSummary]? = nil
     ) -> CastHomeRow {
         if let session = snapshot.session, Self.isSameReceiver(session.peer, row.peer) {
-            let line = sessionLine(session, viewers: viewers, savedWiFi: savedWiFi)
+            let line = sessionLine(session, in: snapshot, viewers: viewers, savedWiFi: savedWiFi)
             return CastHomeRow(
                 id: row.peer.id, receiver: row, title: displayName(of: row.peer), subtitle: line.text,
                 state: line.state, action: .stop, canAct: true)
@@ -1010,7 +1009,7 @@ extension CastPresentation {
         let isListed = { (peer: DiscoveredPeer) in listed.contains { Self.isSameReceiver($0.peer, peer) } }
         if let session = snapshot.session {
             guard !isListed(session.peer) else { return nil }
-            let line = sessionLine(session, viewers: viewers, savedWiFi: savedWiFi)
+            let line = sessionLine(session, in: snapshot, viewers: viewers, savedWiFi: savedWiFi)
             return CastHomeRow(
                 id: session.peer.id, receiver: nil, title: displayName(of: session.peer), subtitle: line.text,
                 state: line.state, action: .stop, canAct: true)
@@ -1065,37 +1064,48 @@ extension CastPresentation {
             canAct: retry != nil || receiver != nil)
     }
 
-    /// 投着的那一行下面那一句，和它的状态。
+    /// 首页和详情共用的状态、标题和说明。
     /// - Parameter frameRate: 投着时写不写帧率（首页那张卡上不写）。
     private func sessionLine(
-        _ session: SessionSnapshot, viewers: Int?, frameRate: Bool = true,
+        _ session: SessionSnapshot, in snapshot: CastSnapshot, viewers: Int?, frameRate: Bool = true,
         savedWiFi: [String: CarWiFiSummary]? = nil
     ) -> (
-        text: String, state: CastHomeRow.State
+        text: String, state: CastHomeRow.State, detail: String
     ) {
+        // 手机已经连上热点，编排器仍在等查找结果。不能再把 waitingForLink 说成正在连热点。
+        if session.peer.origin == .bluetooth, session.joinWait == nil,
+            snapshot.cars.contains(where: {
+                if case .locating = $0.activity { return true }
+                return false
+            })
+        {
+            return (copy.cardSearching, .busy, copy.joinedHotspotSearchDetail)
+        }
         let switchingName = savedWiFi?[Self.wifiKey(for: session.peer)]?.networkName
         let status = status(of: session, viewers: viewers, switchingWiFiName: switchingName)
-        if session.sourceActivity.isRecallingPhone { return (status.title, .recovering) }
+        if session.sourceActivity.isRecallingPhone { return (status.title, .recovering, status.detail) }
         if session.sourceActivity.isSwitchingWiFi || session.sourceActivity.isReconnectingWiFi
             || Self.isRejoiningCarAfterWiFi(session)
         {
-            return (status.title, .busy)
+            return (status.title, .busy, status.detail)
         }
         switch session.phase {
         case .connecting, .starting:
-            return (status.title, .busy)
+            return (status.title, .busy, status.detail)
         // 蓝牙一键开投头一次等网络：手机正在连车机热点，是进度，不是断了在等。
         case .waitingForLink where session.peer.origin == .bluetooth && session.throughput.totalFrames == 0:
-            return (status.title, .busy)
+            return (status.title, .busy, status.detail)
         case .reconnecting, .waitingForLink:
-            return (status.title, .recovering)
+            return (status.title, .recovering, status.detail)
         case .streaming where session.presence == .away:
-            return (status.title, .away)
+            return (status.title, .away, status.detail)
         case .streaming(let format):
             // 这一句是单行、放不下就截尾。车机把声音切走了：只说这件事，不带尺寸——三段拼在一起放不下，被截掉的
             // 正是末尾这一段。尺寸在详情的连接诊断里。
             if session.audio == .displaced {
-                return ([status.title, copy.audioState(.displaced)].joined(separator: " · "), .live)
+                return (
+                    [status.title, copy.audioState(.displaced)].joined(separator: " · "), .live, status.detail
+                )
             }
             // 一行放得下：分辨率和帧率，编码格式在详情里
             var parts = [status.title]
@@ -1103,7 +1113,7 @@ extension CastPresentation {
                 let size = "\(format.width) × \(format.height)"
                 parts.append(frameRate ? "\(size) · \(copy.framesPerSecond(String(format.fps)))" : size)
             }
-            return (parts.joined(separator: " · "), .live)
+            return (parts.joined(separator: " · "), .live, status.detail)
         }
     }
 

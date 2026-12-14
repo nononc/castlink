@@ -400,17 +400,20 @@ public actor BrowserReceiverSession {
             if picture { outbox.notePictureHeldBack() }
             return false
         case .resume:
-            // 中间丢过帧，得从关键帧重新接上。为它去要的那一下不在这里（见 `deliver`）：手上这一帧就是关键帧的
-            // 不用要，离上一次为它要还不到点的先不要。
-            waitForAKeyframe()
-            congestedKeyframeOwed = true
-            catchingUp = true
-            if !congestedKeyframeIsDue(now: nowMicros()) { congestedKeyframesHeld += 1 }
+            resumeAfterCongestion()
             return true
         case .abort:
             abortViewer()
             return false
         }
+    }
+
+    /// 清队后得从关键帧重新接上。等办这一帧或这一句话时再要：手上就是关键帧、页面自己开口要了的，不重复要。
+    private func resumeAfterCongestion() {
+        waitForAKeyframe()
+        congestedKeyframeOwed = true
+        catchingUp = true
+        if !congestedKeyframeIsDue(now: nowMicros()) { congestedKeyframesHeld += 1 }
     }
 
     private func congestedKeyframeIsDue(now: Double) -> Bool {
@@ -421,7 +424,7 @@ public actor BrowserReceiverSession {
     /// 它缓过来之后欠着的那个关键帧，到点了就替它要。每来一帧媒体、它每说一句话都来看一眼：画面静着、没有
     /// 帧来的时候，页面每两秒一份的自报和对表照样把这一下带出去，不用另挂定时器。
     private func askCongestedKeyframeIfDue() {
-        guard congestedKeyframeOwed else { return }
+        guard congestedKeyframeOwed, !gate.congested else { return }
         guard awaitingKeyframe else {
             congestedKeyframeOwed = false
             return
@@ -698,16 +701,20 @@ public actor BrowserReceiverSession {
     }
 
     private func handle(_ message: BrowserMessage) {
-        // 它收不动、手里有等它收的东西、十秒里一条都没写成：断开。平常是下一帧媒体到的时候看（`admitMedia`）；
-        // 画面静着、没有帧来的时候靠它每说一句话带出这一眼。在办这句话之前看：这句话的回话还没放进队列，不会把
-        // 「刚放进去的回话还没写成」算成它卡着。
-        if !aborted,
-            gate.stalledWhileIdle(
-                pendingBytes: outbox.pendingBytes, completedSends: outbox.completedSends,
-                nowMicros: nowMicros())
-        {
-            abortViewer()
-            return
+        guard !aborted else { return }
+        // 画面静着、没有声音时，靠页面的对表和自报发现它缓过来了（或卡死了）。在回话入队前看，
+        // 既不把刚入队的回话算成它卡着，也不把一次对表算成一帧媒体。
+        if gate.congested {
+            let pending = outbox.pendingBytes
+            let completed = outbox.completedSends
+            if gate.stalledWhileIdle(pendingBytes: pending, completedSends: completed, nowMicros: nowMicros())
+            {
+                abortViewer()
+                return
+            }
+            if gate.resumeIfDrained(pendingBytes: pending, completedSends: completed) {
+                resumeAfterCongestion()
+            }
         }
         guard case .text(let data) = message else { return }  // 浏览器→手机只发文本控制
         guard let inbound = try? BrowserWire.decodeControl(data) else { return }
@@ -779,6 +786,7 @@ public actor BrowserReceiverSession {
             if let last = viewerKeyframeAnsweredMicros, now - last < Self.viewerKeyframeMinGapMicros { break }
             viewerKeyframeAnsweredMicros = now
             viewerKeyframesAsked += 1
+            congestedKeyframeOwed = false
             onKeyframeAsk?("viewer")
             inputContinuation.yield(.keyframeRequest)
         }

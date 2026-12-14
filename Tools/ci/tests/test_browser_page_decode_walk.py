@@ -43,7 +43,7 @@ function dice(seed) {
   };
 }
 
-function walk(seed, refreshWorks) {
+function walk(seed, refreshWorks, pauseForAMinute = false) {
   const roll = dice(seed);
   const problems = [];
   const seen = { catchUps: 0, catchUpsOnAKey: 0, drawn: 0, skipped: 0, recovers: 0, drawnByTimer: 0, hiddenDraws: 0, lateFrames: 0 };
@@ -53,8 +53,17 @@ function walk(seed, refreshWorks) {
   let now = 1000, refreshQueue = [], timers = [], timerIds = 0, inTimer = false;
   const frames = [];
   const document = { hidden: false };
-  let askedAt = 0;
-  const window = { requestAnimationFrame(callback) { askedAt = now; refreshQueue.push(callback); return refreshQueue.length; } };
+  let askedAt = 0, refreshID = 0;
+  const window = {
+    requestAnimationFrame(callback) {
+      askedAt = now;
+      const id = refreshID++;
+      refreshQueue.push({ id, callback });
+      return id;
+    },
+    cancelAnimationFrame(id) { refreshQueue = refreshQueue.filter((item) => item.id !== id); }
+  };
+  if (['legacy', 'legacy-lost'].includes(process.argv[5])) delete window.cancelAnimationFrame;
   const performance = { now() { return now; } };
   function setTimeout(callback, delay) { timerIds += 1; timers.push({ id: timerIds, at: now + delay, callback }); return timerIds; }
   function clearTimeout(id) { timers = timers.filter((timer) => timer.id !== id); }
@@ -72,7 +81,7 @@ function walk(seed, refreshWorks) {
   function refresh() {
     if (!refreshWorks || document.hidden) return;
     const due = refreshQueue; refreshQueue = [];
-    due.forEach((callback) => callback(now));
+    due.forEach((item) => item.callback(now));
   }
   let decoders = 0;
   const made = [];
@@ -171,6 +180,43 @@ function walk(seed, refreshWorks) {
     if (page.peek().newest) wrong('关解码器的时候，放着的那一幅没有当场关掉');
   }
 
+  if (['lost', 'late', 'legacy-lost'].includes(process.argv[5])) {
+    // 浏览器丢掉首个预约（编号 0），随后恢复。已撤销的回调即便迟到也不能动下一轮。
+    arrive(true); page.peek().dec.produce();
+    const lost = refreshQueue.shift();
+    advance(250);
+    const first = seen.drawn;
+    refreshWorks = true;
+    let premature = 0, peak = 0;
+    for (let i = 0; i < 60; i++) {
+      arrive(false); page.peek().dec.produce();
+      if (i === 0 && process.argv[5] === 'late') lost.callback(now);
+      if (seen.drawn !== first + i) premature++;
+      peak = Math.max(peak, refreshQueue.length);
+      advance(16); refresh();
+    }
+    const resumed = seen.drawn - first;
+    advance(500);
+    return { first, resumed, premature, peak, byTimer: seen.drawnByTimer, drawn: seen.drawn, problems };
+  }
+
+  if (pauseForAMinute) {
+    // 页面仍可见，刷新请求被保留但不执行；定时器应能继续画，不积累每次兜底的回调。
+    for (let i = 0; i < 240; i++) {
+      arrive(i === 0);
+      page.peek().dec.produce();
+      advance(250);
+    }
+    const pending = refreshQueue.length;
+    refreshWorks = true;
+    arrive(false);
+    page.peek().dec.produce();
+    refresh();
+    const afterResume = seen.drawn;
+    advance(500);
+    return { pending, afterResume, drawn: seen.drawn, byTimer: seen.drawnByTimer, problems };
+  }
+
   for (let step = 0; step < steps; step += 1) {
     const kind = roll(100);
     if (kind < 45) arrive(roll(40) === 0 || !page.peek().dec);
@@ -217,6 +263,10 @@ function walk(seed, refreshWorks) {
   return { problems, seen };
 }
 
+if (['paused', 'legacy', 'lost', 'late', 'legacy-lost'].includes(process.argv[5])) {
+  console.log(JSON.stringify(walk(0, false, true)));
+  process.exit(0);
+}
 const total = { catchUps: 0, catchUpsOnAKey: 0, drawn: 0, skipped: 0, recovers: 0, drawnByTimer: 0, hiddenDraws: 0, lateFrames: 0 };
 const problems = [];
 for (let seed = 0; seed < seeds; seed += 1) {
@@ -234,21 +284,51 @@ def decode_section():
     """页面脚本里 WebCodecs 画帧、追帧、解码的那一段：从声明「放着的那一幅」的一行，到 MSE 那一段之前。"""
     with open(PAGE, encoding="utf-8") as page:
         lines = page.read().splitlines()
-    start = next(i for i, line in enumerate(lines) if "var newest=null, newestOf=null, showAsked=false" in line)
+    start = next(i for i, line in enumerate(lines) if "var newest=null, newestOf=null," in line)
     end = next(i for i, line in enumerate(lines) if i > start and "// ---- MSE 路径" in line)
     return "\n".join(lines[start:end])
 
 
 class DecodeWalkTests(unittest.TestCase):
-    def run_walk(self, seeds, steps):
+    def run_walk(self, seeds, steps, mode="walk"):
         node = shutil.which("node")
         self.assertIsNotNone(node, "这台机器上没有 node")
         base = int(os.environ.get("CASTLINK_FUZZ_SEED", "0") or 0)
         done = subprocess.run(
-            [node, "-e", HARNESS, decode_section(), str(seeds), str(steps), str(base)],
+            [node, "-e", HARNESS, decode_section(), str(seeds), str(steps), str(base), mode],
             capture_output=True, text=True, timeout=300)
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         return json.loads(done.stdout)
+
+    def test_paused_refresh_does_not_accumulate_drawing_callbacks(self):
+        for mode in ("paused", "legacy"):
+            with self.subTest(mode=mode):
+                result = self.run_walk(0, 0, mode)
+                self.assertEqual(result["problems"], [])
+                self.assertEqual(result["byTimer"], 240)
+                self.assertLessEqual(result["pending"], 1, "一分钟不能欠下 240 次刷新回调")
+                self.assertEqual(result["afterResume"], 241)
+                self.assertEqual(result["drawn"], 241, "恢复后旧定时器不得重复画")
+
+    def test_lost_or_late_refresh_cannot_take_over_the_following_frames(self):
+        for mode in ("lost", "late"):
+            with self.subTest(mode=mode):
+                result = self.run_walk(0, 0, mode)
+                self.assertEqual(result["problems"], [])
+                self.assertEqual(result["first"], 1)
+                self.assertEqual(result["resumed"], 60, "恢复后每次刷新都要画，不应一直靠闹钟")
+                self.assertEqual(result["premature"], 0, "旧回调不能抢画新一轮")
+                self.assertLessEqual(result["peak"], 1)
+                self.assertEqual(result["byTimer"], 1)
+                self.assertEqual(result["drawn"], 61)
+
+    def test_losing_a_refresh_without_a_cancel_api_does_not_limit_playback_to_four_fps(self):
+        result = self.run_walk(0, 0, "legacy-lost")
+        self.assertEqual(result["problems"], [])
+        self.assertEqual(result["first"], 1)
+        self.assertEqual(result["resumed"], 60)
+        self.assertLessEqual(result["peak"], 1)
+        self.assertEqual(result["drawn"], 61)
 
     def test_however_it_goes_every_frame_is_closed_once_and_catching_up_follows_the_rule(self):
         result = self.run_walk(seeds=200, steps=400)

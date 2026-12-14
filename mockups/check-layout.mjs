@@ -112,6 +112,20 @@ async function run(width, height, touch) {
     await evaluate(`live.advance(${ms});live.emit();`);
     await settled();
   };
+  // 直接看图标上的动画，外圈、文字或标题在动都不算。切换步骤后原来的图标应停下来。
+  async function checkStepMotion(reduced) {
+    const motion = () => evaluate(`[...document.querySelectorAll('#ios .deck-steps li')].map(li => [
+      li.hasAttribute('aria-current'), li.querySelector('b > svg').getAnimations({subtree:true}).some(a => a.playState === 'running')
+    ])`);
+    for (const [index, ms] of [0, 2450, 900].entries()) {
+      if (ms) await advance(ms);
+      await measure(joining);
+      assert.deepEqual(await motion(), [0, 1, 2].map(i => [i === index, i === index && !reduced]),
+        `连接步骤 ${index + 1}，减弱动态效果：${reduced}`);
+    }
+    await advance(500);
+    assert.deepEqual(await motion(), [], '出画面后不再显示连接步骤');
+  }
   // 在视频内按下、拖动和抬起。坐标来自旋转后的实框，不包括 3 点外描边。
   async function dragPicture(sendsTouches) {
     const box = await evaluate(`(async () => {
@@ -161,8 +175,8 @@ async function run(width, height, touch) {
       assert(await evaluate(`!live.snap.session && live.ui.castStack.length === 0 &&
         document.querySelector('#ios button.cast-signal').getAnimations({subtree:true}).length === 5`));
       await open('carlist-joining', `&theme=${theme}`);
-      await measure(joining);
       assert(await evaluate(`!document.querySelector('#ios .vehicle .home-action, #ios .preview, #ios .connection-status')`));
+      await checkStepMotion(false);
       await open('preview-off', `&theme=${theme}`);
       await measure(fullOnly);
       await open('preview-live', `&theme=${theme}`);
@@ -297,6 +311,21 @@ async function run(width, height, touch) {
         const label = document.querySelector('#ios .home-hero .home-row').getAttribute('aria-label');
         return label.split(copyOf(prefs.lang).b.cars.foundOnWiFi).length === 2;
       })()`), `${lang} 双通道发现需明确读出 Wi-Fi，且只说一次`);
+      await open('ble-cast-joining', `&lang=${lang}`);
+      await advance(1500);
+      assert(await evaluate(`(() => {
+        const L = copyOf(prefs.lang), card = document.querySelector('#ios .home-hero');
+        const step = card.querySelector('.deck-steps [aria-current="step"]');
+        return card.querySelector('.home-row .s').innerText.trim() === L.card.searching
+          && step.innerText.trim() === L.b.deck.find
+          && step.querySelector('b > svg').getAnimations({subtree:true}).some(a => a.playState === 'running');
+      })()`), `${lang} 热点连通后主卡应切到查找，当前图标显示搜索波纹`);
+      await press('#ios .home-hero .home-row');
+      assert(await evaluate(`(() => {
+        const L = copyOf(prefs.lang), head = document.querySelector('#ios .detail-head');
+        return head.querySelector('.t').innerText.trim() === L.card.searching
+          && head.querySelector('.s').innerText.trim() === L.b.ble.joinedHotspotSearchDetail;
+      })()`), `${lang} 车机详情应与查找步骤一致`);
     }
     await open('preview-operate-portrait');
     await measure({
@@ -312,6 +341,8 @@ async function run(width, height, touch) {
     });
     await dragPicture(true);
     await page.send('Emulation.setEmulatedMedia', { features: [{name:'prefers-reduced-motion',value:'reduce'}] });
+    await open('carlist-joining');
+    await checkStepMotion(true);
     await open('ready', '&lang=en&orient=landscape');
     assert(await evaluate(`!!document.querySelector('#ios .cast-signal') && !document.querySelector('#ios button.cast-signal')`));
     assert.deepEqual(page.exceptions, []);

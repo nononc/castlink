@@ -757,8 +757,8 @@ public actor CastController {
         var bluetoothFailure: BluetoothCarConnection.Failure?
         /// 这一轮是蓝牙里听到它起的头：再要的那一回、要到之后的那一次投屏照样记成听到起的。
         var beganHeard = false
-        /// 最近没成的那一次是带着热点去连的、到收场都没在网络上认出车机：到点带着同一组再走一遍（连网、找、
-        /// 试连），不等它出现在清单里。只在内存里，不进记录。
+        /// 还没找到车机，或刚取来的热点还在等点名车机核对：同一轮再试继续用这一组。
+        /// 只在内存里，不进记录；换目标、取消、用尽重试次数就不再带。
         var joining: Joining?
         var stage: Stage
         /// 每换一步加一：迟到的闹钟对不上号不算。
@@ -786,6 +786,8 @@ public actor CastController {
             var carWasHeard: Bool
             /// 这一组是用户刚手填的（「添加车机」）：也要在找到车机时记到它名下。
             var typed = false
+            /// 已经找到点名的那一行，只差握手核对。没找到车就超时的不算，照原来的规则再选连接方式。
+            var awaitsConfirmation = false
         }
     }
 
@@ -813,9 +815,8 @@ public actor CastController {
     /// 对过；那一行照旧投（原来就是这样）。
     ///
     /// 不只是等着的那一台。**说得出这一次要投的是哪一台、它又对上过的，都这样认**（`start`）：用户点的那一行
-    /// 自己宣告着它的编号；自动连的、自动再试的那一行宣告着它的编号；经蓝牙替它去要、车机答「网已经通了」时
-    /// 清单里认作它的那一行（`castToCarAlreadyOnTheNetwork`）。握上手报的是别的编号就是另一台——连之前看不
-    /// 出来，握上手才知道——当场拆掉，它一帧画面都收不到，也不记到这台车名下。
+    /// 自己宣告着它的编号；自动连的、自动再试的那一行宣告着它的编号；经蓝牙替它去要、或者带着它的热点去连时
+    /// 清单里认作它的那一行。握上手报的是别的编号就是另一台：当场拆掉，它一帧画面都收不到，也不记到这台车名下。
     private struct StandIn: Sendable {
         /// 等着的那一台。
         let awaited: DiscoveredPeer
@@ -1555,9 +1556,12 @@ public actor CastController {
             // 在网络上找到了、换成有身份的那一台之后，照它自己认；还是暂定的那一台、或者试连到的没有身份的
             // 那一台时，照起头时知道的认。
             let peer = session.progress.peer
+            // 交接两头各有一份快照可能先于 LocateWait 的登记、或晚于它的撤销。热点已连通、接收端
+            // 仍是暂定的，就还在找；不让界面在两步之间退回没有步骤的「等网络」。
+            let finding = session.joinedWith != nil && peer.origin == .bluetooth && wait == nil
             return CarListBuilder.Casting(
                 carID: peer.identity == nil ? session.carID : nil, peer: peer, route: session.route,
-                joinWait: wait, locating: locating?.number == session.number)
+                joinWait: wait, locating: finding || locating?.number == session.number)
         }
         if let pending = pendingJoin, pending.peer == shown.peer {
             return CarListBuilder.Casting(
@@ -2268,7 +2272,9 @@ public actor CastController {
     /// 记录：`cast.end n= cause=withdrawn why=another_receiver`——这一次没有 `SessionEnding`，诊断记录里跟着快照
     /// 记的那一条也是「撤回」（`DiagnosticsRecorder`），「投屏记录」里是「开始前已取消」；`cast.await status=waiting
     /// after=another_receiver`，或者过了点的 `status=timed_out`。不发布快照（调用方随后会发布）。
-    private func theStandInWasAnotherReceiver(_ session: ActiveSession, _ stand: StandIn) {
+    private func theStandInWasAnotherReceiver(
+        _ session: ActiveSession, _ stand: StandIn, announcementChanged: Bool
+    ) {
         let now = environment.runtime.clock.now()
         environment.runtime.note(
             "cast.end",
@@ -2300,7 +2306,11 @@ public actor CastController {
             environment.runtime.note("cast.await", ["status": "timed_out"])
             return
         }
-        awaitedIsNotAt = stand.notAt.union([Self.rowKey(session.progress.peer)])
+        // 清单自己从甲变成乙的，甲再出现是新宣告，不能把起初那行甲也列为失信。
+        awaitedIsNotAt = stand.notAt
+        if !announcementChanged || session.progress.peer.identity == nil {
+            awaitedIsNotAt.insert(Self.rowKey(session.progress.peer))
+        }
         awaitTheReceiver(stand.awaited, since: stand.since, for: TimeSpan(nanos: left))
         environment.runtime.note("cast.await", ["status": "waiting", "after": "another_receiver"])
         // 试的那一会儿里它要是已经按编号在清单里露面了：这就投它。
@@ -2362,9 +2372,9 @@ public actor CastController {
     ///    手机本来就在车机的热点上时等不来「新的」，另有两样算数：内容源说手机的控制口连进来了
     ///    （`thePhoneHasJoinedTheCarWiFi`）；这一种协议的列表里新出现了一台、和手机此刻的某块网卡同网段
     ///    （`theCarMayAlreadyBeOnThePresentNetwork`）。
-    /// 3. 网络来了，重新开始找接收端，这一种协议里**头一台出现的**就是它（手机刚连上的是车机自己的热点）；
+    /// 3. 网络来了，重新开始找接收端。点了名的只认它或尚未报编号的候选；没点名才用同协议头一台；
     ///    `bluetoothLocateLimit` 之内没找到，以「连不上车机」结束。找到了：这一次投屏的接收端换成它，照常连、
-    ///    先起的内容源接上；这一组 Wi‑Fi 在找到它的这一下就记到它名下（`CastEnvironment.carWiFi`），不等出画面。
+    ///    先起的内容源接上；这一组 Wi‑Fi 在认出它时就记到它名下（要核对编号的等核对完），不等出画面。
     /// 4. 出了画面：「上次用的」、画面格式记在那台车机名下；没经过找车机那一步的，这一组 Wi‑Fi 到这里才记。
     ///    手机一直没连上那个网络、没找到车机的不记；暂定的那一台名下什么都不记。
     ///
@@ -2481,14 +2491,18 @@ public actor CastController {
         _ peer: DiscoveredPeer, _ wifi: CarWiFiCredentials, savingIt: Bool, carWasHeard: Bool,
         for carID: String?, automatic: Bool, becauseHeard: Bool, typed: Bool = false
     ) {
-        environment.runtime.note(
-            "ble.cast.stage",
-            [
-                "stage": "joining_wifi",
-                "joinLimitMs": "\(Self.bluetoothJoinLimit.nanos / 1_000_000)",
-                "locateLimitMs": "\(Self.bluetoothLocateLimit.nanos / 1_000_000)",
-            ])
-        start(peer, automatic: automatic, joining: wifi, becauseHeard: becauseHeard, standingFor: carID)
+        // 自动再试时点名的那一台可能已经在清单里：沿用这一组，不再叫手机换网、重新发现一次。
+        if peer.origin == .bluetooth {
+            environment.runtime.note(
+                "ble.cast.stage",
+                [
+                    "stage": "joining_wifi",
+                    "joinLimitMs": "\(Self.bluetoothJoinLimit.nanos / 1_000_000)",
+                    "locateLimitMs": "\(Self.bluetoothLocateLimit.nanos / 1_000_000)",
+                ])
+        }
+        start(
+            peer, automatic: automatic, wifiForThisCast: wifi, becauseHeard: becauseHeard, standingFor: carID)
         if !savingIt { active?.wifiToSave = nil }
         active?.hotspotCameOverBluetooth = savingIt && !typed
         active?.hotspotWasTyped = typed
@@ -3262,6 +3276,19 @@ public actor CastController {
         }
     }
 
+    /// 已连着网、或者刚换到车机热点，都不能用同协议先出现的另一台顶替点名的车。
+    /// 有编号的优先；没有编号的只能等握手核对。新车和没有独立编号的老记录照旧。
+    private func hotspotCandidates(via sink: SinkID, named key: String?) -> [DiscoveredPeer] {
+        let peers = state.receivers.rows.map(\.peer).filter { $0.sinkID == sink }
+        guard let key, key != ReceiverInterfaceSize.key(sinkID: sink.raw, identity: nil),
+            ReceiverInterfaceSize.isKept(key: key)
+        else { return peers }
+        let matching = peers.filter {
+            ReceiverInterfaceSize.key(sinkID: sink.raw, identity: $0.identity) == key
+        }
+        return matching + peers.filter { $0.identity == nil }
+    }
+
     /// 蓝牙里车机说「网已经通了」、没给热点：直接在手机此刻的网络上找它、开投。
     /// 没点名的那一回（界面自己叫连接器的）清单里这一种协议的头一台就是它；它名下存着真的热点照旧带，没存着的
     /// 不带凭据试投一次——**这一次试投没等来手机不再回头找蓝牙**（刚从蓝牙那一头来的，再去只会兜圈子），以「手机
@@ -3302,22 +3329,9 @@ public actor CastController {
         }
         let asked = bluetoothAskIsFor
         bluetoothAskIsFor = nil
-        let rows = state.receivers.rows.filter { $0.peer.sinkID == sink }
-        // 点了名、名下有编号的：只认它那一行，退也只退到没宣告编号的行。不知道是替谁的、点名的那一台自己没有
-        // 编号的（同一种协议共用一份的老记录）：照旧取头一行。
-        let namesACar =
-            asked.map {
-                $0 != ReceiverInterfaceSize.key(sinkID: sink.raw, identity: nil)
-                    && ReceiverInterfaceSize.isKept(key: $0)
-            } ?? false
-        let its = rows.first {
-            ReceiverInterfaceSize.key(for: $0.peer) == asked
-                || (namesACar
-                    && ReceiverInterfaceSize.key(sinkID: sink.raw, identity: $0.peer.identity) == asked)
-        }
-        let row = its ?? (namesACar ? rows.first { $0.peer.identity == nil } : rows.first)
-        guard let peer = row?.peer else {
-            return bluetoothCastNotTaken(rows.isEmpty ? "car_not_listed" : "asked_car_not_listed")
+        guard let peer = hotspotCandidates(via: sink, named: asked).first else {
+            let anyListed = state.receivers.rows.contains { $0.peer.sinkID == sink }
+            return bluetoothCastNotTaken(anyListed ? "asked_car_not_listed" : "car_not_listed")
         }
         guard let mine = claim(peer) else { return bluetoothCastNotTaken("other_protocol") }
         await quiesce(mine)
@@ -3330,7 +3344,7 @@ public actor CastController {
         // 点了名、那一台握手里的编号对上过：选中的这一行（没有编号的，或者宣告着它的编号——可能是它留下的旧
         // 宣告）上开始的这一次是替它试的，握上手报的不是它的编号就当场拆掉（`StandIn`）。
         var stand: StandIn?
-        if namesACar, let asked {
+        if let asked {
             stand = standIn(forTheCarNamed: asked, on: peer, keepsWaiting: !automatic)
         }
         // 试投不试投和别处一个口径（`hotspotPlan`）：没存着、而且手机的 Wi‑Fi 确实在它的网段上才试；别的照平常投
@@ -3392,9 +3406,9 @@ public actor CastController {
             // 车机在它自己说的那个网络上找到了：这一组 Wi‑Fi 这时就记到它名下，不等出画面。等到出画面才记的话，
             // 这一次要是在出画面之前没成，首页留下的那一行是真的那一台、名下没有 Wi‑Fi，会叫人「设置车机热点」——
             // 而热点明明是车机刚在蓝牙里给的（蓝牙起的投屏不许退回去叫人填 Wi‑Fi）。
-            // 试连到的那一台（没人宣告、没有身份）先不记：握手里它报了自己是谁再记到它名下
-            // （`theReceiverSaidWhoItIs`）；到出画面还没报的，照认不出是哪一台办。
-            if active?.number == number, ReceiverInterfaceSize.isKept(located),
+            // 试连到的那一台、要核对编号的那一台先不记：旧宣告背后可能是另一台。握手确认之后再绑定蓝牙记号、
+            // 存热点（`theReceiverSaidWhoItIs`）；到出画面还没报的，照原来的规矩办。
+            if active?.number == number, session.standsIn == nil, ReceiverInterfaceSize.isKept(located),
                 let wifi = active?.wifiToSave
             {
                 active?.wifiToSave = nil
@@ -3433,12 +3447,12 @@ public actor CastController {
             "ble.cast.unapplied", ["n": "\(number)", "what": what.joined(separator: ",")])
     }
 
-    /// 列表刚变过：正在找车机的话，这一种协议里有一台了就是它。
+    /// 列表刚变过：点名的车还没到时继续等，不能取另一台的地址。
     private func theCarMayHaveBeenLocated() {
         guard let waiting = locating, let session = active, session.number == waiting.number else { return }
-        guard let row = state.receivers.rows.first(where: { $0.peer.sinkID == session.progress.peer.sinkID })
+        guard let peer = hotspotCandidates(via: session.progress.peer.sinkID, named: session.carID).first
         else { return }
-        stopLocating(castNumber: waiting.number, with: row.peer)
+        stopLocating(castNumber: waiting.number, with: peer)
     }
 
     /// 蓝牙一键开投还在等手机连上车机的 Wi‑Fi（`castAwaitsNewNetwork()`），这一种协议的列表里**新出现**了一台
@@ -3457,12 +3471,11 @@ public actor CastController {
         else { return }
         // 新出现的每一台都问一遍，不只问排在最前面的那一台：别的网络里留下的一条发现排在前面的话（它和手机
         // 哪一块网卡都不同网段，不认），后面真在这个网上的那一台不能因此轮不到。认了一台就够了。
-        let fresh = state.receivers.rows.filter {
-            $0.peer.sinkID == session.progress.peer.sinkID && !joining.listedAtStart.contains($0.peer.id)
-        }
+        let candidates = hotspotCandidates(via: session.progress.peer.sinkID, named: session.carID)
         guard
-            fresh.contains(where: {
-                connectivity.castFoundItsReceiverOnThePresentNetwork(TransportEndpoint($0.peer.id))
+            candidates.contains(where: {
+                !joining.listedAtStart.contains($0.id)
+                    && connectivity.castFoundItsReceiverOnThePresentNetwork(TransportEndpoint($0.id))
             })
         else { return }
         joinWaitIsOver()
@@ -3586,15 +3599,20 @@ public actor CastController {
     /// 用过的车机、屏幕 DPI。车机宣告有时到不了（实车上经蓝牙开投 5 回里 2 回是试连到的），不这样的话那几回
     /// 什么都不记，下一次「自动连接」落空。
     ///
-    /// 已经有身份的那一台、蓝牙里暂定的那一台、手填地址的那一台不动。身份的原文不进记录。
+    /// 已经有身份的那一台不改身份；点了名、需要核对编号的，核对过了才把热点记到它名下。身份的原文不进记录。
     private func theReceiverSaidWhoItIs(_ identity: String, in session: inout ActiveSession) {
+        guard !identity.isEmpty else { return }
         let before = session.progress.peer
-        guard before.identity == nil, before.origin == .probed, !identity.isEmpty else { return }
-        let key = ReceiverInterfaceSize.key(sinkID: before.sinkID.raw, identity: identity)
-        session.progress.identified(as: identity, name: carsTable.first { $0.key == key }?.name)
-        if let wifi = session.wifiToSave {
+        if before.identity == nil {
+            let key = ReceiverInterfaceSize.key(sinkID: before.sinkID.raw, identity: identity)
+            let matches = session.carID == key || session.standsIn?.awaited.identity == identity
+            session.progress.identified(
+                as: identity, name: carsTable.first { $0.key == key }?.name, matchesNamedCar: matches)
+        }
+        let car = session.standsIn?.awaited ?? session.progress.peer
+        if let wifi = session.wifiToSave, car.identity == identity {
             session.wifiToSave = nil
-            saveBluetoothWiFi(wifi, for: session.progress.peer)
+            saveBluetoothWiFi(wifi, for: car)
         }
     }
 
@@ -3969,7 +3987,8 @@ public actor CastController {
         else { return nil }
         return SessionSnapshot(
             peer: peer, source: option.id, phase: .connecting, reconnects: 0,
-            throughput: .zero, audio: audioBeforeConnecting)
+            throughput: .zero, audio: audioBeforeConnecting,
+            joinWait: pendingJoin?.peer == peer ? Self.joinWait(waited: .seconds(0)) : nil)
     }
 
     /// 还没开投（排着队等上一次收尾）时快照里的声音情况：只知道开关——轮到它开投的那一刻开关是什么就是什么。
@@ -4012,23 +4031,20 @@ public actor CastController {
     }
 
     /// - Parameter automatic: 这一次是上次用的接收端出现时自动连的，不是用户点的。
-    /// - Parameter joining: 蓝牙一键开投的那一次：手机要先连上这个 Wi‑Fi（见 `castToCarHeardOverBluetooth`）。
+    /// - Parameter wifiForThisCast: 带着这一组去连。只有暂定行才要先连网，已找到目标的重试直接连车机。
     /// - Parameter probing: 这一次是「不带凭据、只请手机来连」的试投（`hotspotPlan`）。
     /// - Parameter carKey: 带着热点去连的那一次（起头在暂定的那一台上，它没有身份）是替清单里哪一台用过的车机
     ///   起的（`RememberedCar.key`）；不知道、别的起法为 nil。内容源照那一台名下记着的起，见 `run` 的 `knownAs`。
     /// - Parameter given: 这一次是替等着的那一台、点了名的那一台在清单里认作它的那一行上试的（`StandIn`）：握上手
     ///   报的编号不是它的就当场拆掉。没给的，这一行自己宣告着一台对上过的车机的编号时照它算（见下）。
     private func start(
-        _ peer: DiscoveredPeer, automatic: Bool = false, joining: CarWiFiCredentials? = nil,
+        _ peer: DiscoveredPeer, automatic: Bool = false, wifiForThisCast: CarWiFiCredentials? = nil,
         probing: Bool = false, becauseHeard: Bool = false, standingFor carKey: String? = nil,
         standingIn given: StandIn? = nil
     ) {
         guard !isDeleting(peer), !isBeingDeleted(carID: carKey),
             given.map({ $0.round == awaitRounds && !isDeleting($0.awaited) }) ?? true
         else { return }
-        // 没说是替谁试的：这一行自己宣告着编号、那台车握手里的编号对上过，认的就是它（见 `StandIn`）。用户点的
-        // 握到别人之后接着等它；控制器自己起的不等。
-        let stand = given ?? standInOnItsOwnRow(peer, keepsWaiting: !automatic)
         guard let sink = environment.sinks.first(where: { $0.id == peer.sinkID }),
             let selected = state.selectedSource,
             let option = environment.sources.first(where: { $0.id == selected })
@@ -4091,7 +4107,8 @@ public actor CastController {
         state.lastEnding = nil
         // 这一次投屏走哪块网卡，判通断的那一头从现在起只看它（手机开着个人热点时，不让网桥顶替掉了的 Wi‑Fi）。
         // 要在下面读「此刻有没有网络」之前说。换布局重来的那一趟不重说：还是这一次投屏、还是那块网卡。
-        if joining == nil {
+        let joinsWiFiFirst = wifiForThisCast != nil && peer.origin == .bluetooth
+        if !joinsWiFiFirst {
             environment.runtime.connectivity?.castUses(TransportEndpoint(peer.id))
         } else {
             // 蓝牙一键开投：手机此刻连着的网络都不算，要等它连上车机的那一个。
@@ -4105,7 +4122,7 @@ public actor CastController {
         fellBehindInThisCast = false
         nextSessionNumber += 1
         joiningCarWiFi =
-            joining == nil
+            !joinsWiFiFirst
             ? nil
             : (
                 nextSessionNumber,
@@ -4119,16 +4136,19 @@ public actor CastController {
                     id: $0.endpoint ?? "", name: $0.name, sinkID: SinkID($0.sinkID), identity: $0.identity)
             }
             : nil
+        // 带热点起投的临时行没有编号；首握手仍应核对点选的那台车曾经确认过的编号。
+        let stand = given ?? standInOnItsOwnRow(knownAs ?? peer, keepsWaiting: !automatic)
         // 这一遍的声音经不经投屏走，照这一刻的「投屏时传输声音」：投着的时候再拨，下一次开投才读到。
         run(
             option, to: peer, via: sink, number: nextSessionNumber,
             startedBy: automatic ? (becauseHeard ? "heard" : "auto") : "user",
             carriesAudio: state.settings.sendsAudio,
             inheritsDisplacedAudio: inheritsDisplacedAudio,
-            keepAliveReady: keepAliveLane?.castWillStart(), joining: joining, probing: probing,
+            keepAliveReady: keepAliveLane?.castWillStart(), wifiForThisCast: wifiForThisCast,
+            joinsWiFiFirst: joinsWiFiFirst, probing: probing,
             knownAs: knownAs, standingIn: stand)
         // 等手机连上车机热点的那一段：每秒报一次已经等了几秒（界面上那个数要在跳，见 `SessionSnapshot.joinWait`）。
-        if joining != nil { joinWaitTicks(nextSessionNumber) }
+        if joinsWiFiFirst { joinWaitTicks(nextSessionNumber) }
         // 少见：这一次是 App 已经在后台时才开始的（点了投屏马上切走，而上一次还在收尾）。进后台的那一下
         // 没有在投的、没问过，这里补问。「在后台开始投屏」起的这一次也是在后台开始的（控制器只是照前台的规矩
         // 办事）：同样问一声。
@@ -4155,12 +4175,13 @@ public actor CastController {
     ///   一次才成）。别的起法为 nil：照 `peer` 自己查。
     /// - Parameter stand: 这一次是替等着的那一台在一行没有编号的上面试的（`StandIn`）：头一条会话握手里报的编号
     ///   得是它的（交给编排器，`firstReceiverMustSay`），不是就当场拆掉——收场时接着等它（`sessionEnded`）。
-    ///   换布局重来的那一趟不带：那时已经握过手、认过了。
+    ///   换布局重来又是新的首连，同样要核对。
     private func run(
         _ option: SourceOption, to peer: DiscoveredPeer, via sink: any ProjectionSink,
         number: Int, startedBy: String, carriesAudio: Bool, inheritsDisplacedAudio: Bool = false,
         keepAliveReady: AsyncStream<Never>? = nil, receiverSaidNight: Bool? = nil,
-        joining: CarWiFiCredentials? = nil, probing: Bool = false, probeSettled: Bool = false,
+        wifiForThisCast: CarWiFiCredentials? = nil, joinsWiFiFirst: Bool = false,
+        probing: Bool = false, probeSettled: Bool = false,
         allowsWiFiSwitch: Bool = false, knownAs: DiscoveredPeer? = nil, standingIn stand: StandIn? = nil
     ) {
         let sourceID = option.id
@@ -4178,8 +4199,8 @@ public actor CastController {
         // 这一趟里先起没接上、重新起的那一个带的也是开始时读到的这个值。
         let request = SourceRequest(
             receiverKey: ReceiverInterfaceSize.key(for: peer),
-            receiverHasMicrophone: microphones.hasMicrophone(remembering), wifiForThisCast: joining,
-            joinsWiFiFirst: joining != nil,
+            receiverHasMicrophone: microphones.hasMicrophone(remembering), wifiForThisCast: wifiForThisCast,
+            joinsWiFiFirst: joinsWiFiFirst,
             receiverEndpoint: peer.origin == .bluetooth ? nil : peer.id, probesWithoutCredentials: probing,
             carriesAudio: carriesAudio, allowsWiFiSwitch: switchesWiFi,
             startsInNightMode: receiverSaidNight ?? phoneIsDark ?? false)
@@ -4224,12 +4245,12 @@ public actor CastController {
             ? CastPipeline.likelyFormat(
                 of: sink, with: made.capabilities, by: settings, startingAt: lastPixels) : nil
         let early = (remembered ?? guessed).map {
-            // 蓝牙一键开投的那一次（`joining != nil`）：先起的那一个说「Wi‑Fi 对不上」不算这一次到此为止，
+            // 蓝牙一键开投的那一次（`joinsWiFiFirst`）：先起的那一个说「Wi‑Fi 对不上」不算这一次到此为止，
             // 见 `EarlySource.givesUpOnWiFiEnding`——下面「当场结束」的那一问和编排器来接时的那一问都从它来。
             EarlySource(
                 first: made, make: sized, format: $0, basis: remembered == nil ? .guess : .remembered,
                 number: number, clock: environment.runtime.clock, notes: environment.runtime.notes,
-                givesUpOnWiFiEnding: joining == nil)
+                givesUpOnWiFiEnding: !joinsWiFiFirst)
         }
         let content: any ProjectionSource = early ?? made
         let dayNight = DayNightLane(
@@ -4280,11 +4301,11 @@ public actor CastController {
             && carriesAudio
         // 蓝牙一键开投的那一次：等网络的时限短一些，首连之前要先在网络上找到那台车机。
         let linkWaitAtStart =
-            joining != nil
+            joinsWiFiFirst
             ? Self.bluetoothJoinLimit
             : (switchesWiFi ? Self.browserWiFiSwitchLinkLimit : SessionCoordinator.startLinkLimit)
         var locatePeer: (@Sendable (DiscoveredPeer) async -> DiscoveredPeer?)?
-        if joining != nil {
+        if joinsWiFiFirst {
             locatePeer = { [weak self] _ in await self?.locateTheCarOnItsWiFi(castNumber: number) }
         }
         let locate = locatePeer
@@ -4301,6 +4322,7 @@ public actor CastController {
         let keepReconnecting = keepReconnectingClosure
         // 替等着的那一台在一行没有编号的上面试的：头一条会话握手里报的编号得是它的。
         let mustSay = stand?.awaited.identity
+        let named = mustSay ?? remembering.identity
         let audio = SessionAudioTracker(
             sourceProvides: content.capabilities.providesAudio, receiverTakes: sink.capabilities.wantsAudio,
             leftToPhone: !carriesAudio, inheritedDisplacement: inheritsDisplacedAudio)
@@ -4387,6 +4409,11 @@ public actor CastController {
                             locatePeer: locate,
                             keepReconnecting: keepReconnecting,
                             firstReceiverMustSay: mustSay,
+                            acceptsSilentReceiver: { [weak self] target in
+                                await self?.acceptsSilentReceiver(
+                                    at: target, named: named, castNumber: number)
+                                    ?? false
+                            },
                             onEvent: { report.yield(.progress($0)) },
                             audioPaused: audio.startsPaused, audioDisplaced: audio.startsDisplaced,
                             onAudioOutput: { report.yield(.audio($0)) },
@@ -4446,7 +4473,7 @@ public actor CastController {
                 peer: peer, waitsForFirstPicture: content.capabilities.firstPictureComesLater),
             source: source, probe: probe, firsts: firsts, task: task, coordinator: coordinator, audio: audio,
             frameRateCap: settings.maxFrameRate, carriesAudio: carriesAudio, audioLanes: audioLanes)
-        active?.wifiToSave = joining
+        active?.wifiToSave = wifiForThisCast
         active?.withoutCredentials = probing
         active?.standsIn = stand
         active?.startedByUser = startedBy == "user"
@@ -4454,11 +4481,22 @@ public actor CastController {
         // 换布局重来的那一趟（手机早连进来过了）不再掐表。
         active?.probeSettled = probeSettled
         previewTouches.tripBegan(coordinator)
-        state.session = SessionSnapshot(
-            peer: peer, castNumber: number, source: sourceID, phase: .connecting, reconnects: 0,
-            throughput: .zero,
-            audio: audio.snapshot)
+        // 第一份也要带 joinWait；不能等第一秒的计时或保活完成才告诉主卡还没连上热点。
+        state.session = active.map(snapshot(of:))
         castStartedForLiveStats()
+    }
+
+    /// 没报编号的握手：还没有明确冲突才照旧用。不按「清单第一行」或「别处也有它」猜这个地址是谁。
+    private func acceptsSilentReceiver(
+        at target: DiscoveredPeer, named: String?, castNumber number: Int
+    ) -> Bool {
+        guard let session = active, session.number == number else { return false }
+        guard let expected = named ?? session.progress.peer.identity ?? target.identity,
+            let current = state.receivers.rows.first(where: {
+                $0.peer.sinkID == target.sinkID && $0.peer.id == target.id
+            })?.peer.identity
+        else { return true }
+        return current == expected
     }
 
     /// 重连之前编排器来问：这一次投屏的接收端现在在哪。
@@ -4486,7 +4524,7 @@ public actor CastController {
     ) -> SessionCoordinator.ReconnectTarget {
         var wanted = original
         if original.identity == nil, let session = active, session.number == number {
-            let known = session.progress.peer
+            let known = session.standsIn?.awaited ?? session.progress.peer
             if known.sinkID == original.sinkID, let identity = known.identity {
                 wanted = DiscoveredPeer(
                     id: original.id, name: original.name, sinkID: original.sinkID, identity: identity,
@@ -5121,6 +5159,12 @@ public actor CastController {
         if let why = environment.autoConnectBlocker?(target, state) {
             return endTheRetryRound(why: "blocked_\(why)")
         }
+        // 已经找到、握手被拒的那一台：蓝牙刚取来的新热点还没核对，不能重读旧值。
+        if let joining = round.joining, joining.awaitsConfirmation,
+            round.carID == ReceiverInterfaceSize.key(for: target)
+        {
+            return joinAgain(round, with: joining, located: target)
+        }
         let waited = "\(max(0, environment.runtime.clock.now().nanos &- round.failedAt.nanos) / 1_000_000)"
         let began = { [runtime = environment.runtime] (via: String, number: Int) in
             runtime.note(
@@ -5187,10 +5231,10 @@ public actor CastController {
             ask, about: round.peer, after: round.lastCast, heardAs: round.beganHeard ? key : nil)
     }
 
-    /// 自动再试到点，最近没成的那一次是带着热点去连的、到收场都没在网络上认出车机，它此刻也不在清单里：带着
-    /// 同一组再走一遍——请手机连它的热点、在那个网络上找它、浏览不出声就试连（`castJoining` 的那条路）。照
-    /// 自动的算；算在起头时知道的那一台名下。
-    private func joinAgain(_ given: RetryRound, with joining: RetryRound.Joining) {
+    /// 带着同一组再试：已经认出点名那一行的直接连它；不在的照旧连热点、找车机。仍须握手核对后才存。
+    private func joinAgain(
+        _ given: RetryRound, with joining: RetryRound.Joining, located: DiscoveredPeer? = nil
+    ) {
         var round = given
         guard environment.allowsBluetoothCast, joining.sink == state.selectedReceiverProtocol else {
             return endTheRetryRound(why: "not_started")
@@ -5202,10 +5246,13 @@ public actor CastController {
         round.done += 1
         round.stage = .casting
         retryRound = round
+        let via = located == nil ? "join" : "cast"
         environment.runtime.note(
-            "cast.retry", ["state": "started", "n": "\(round.done)", "via": "join", "waitedMs": waited])
-        let peer = DiscoveredPeer(
-            id: "bluetooth", name: joining.name, sinkID: joining.sink, origin: .bluetooth)
+            "cast.retry", ["state": "started", "n": "\(round.done)", "via": via, "waitedMs": waited])
+        let peer =
+            located
+            ?? DiscoveredPeer(
+                id: "bluetooth", name: joining.name, sinkID: joining.sink, origin: .bluetooth)
         beginJoining(
             peer, joining.wifi, savingIt: joining.cameOverBluetooth || joining.typed,
             carWasHeard: joining.carWasHeard, for: round.carID, automatic: true, becauseHeard: false,
@@ -5498,14 +5545,15 @@ public actor CastController {
         environment.castEnded?()
         publishExperimentsToEnvironment()
         state.session = nil
-        // 替等着的那一台在一行没有编号的上面试的这一次，头一回握上手报的编号不是它的：那是另一台。不算一次
-        // 投屏的失败——下面那些（失败卡、自动再试、按着不自动连）都不走，接着等原来那一台。
-        if error is SessionCoordinator.AnotherReceiverAnswered, !session.progress.isPastHandshake,
+        // 握手报了别的编号，或没报但同址已改报另一台：没有投给它，照原来那台的等待规则收场。
+        let addressChanged = error is SessionCoordinator.ReceiverAddressTaken
+        if error is SessionCoordinator.AnotherReceiverAnswered || addressChanged,
+            !session.progress.isPastHandshake,
             let stand = session.standsIn
         {
             networkSearchCountsAgain()
             idleBeginsIfDisarmed()
-            theStandInWasAnotherReceiver(session, stand)
+            theStandInWasAnotherReceiver(session, stand, announcementChanged: addressChanged)
             publish()
             leaveTheFrontIfTheBackgroundRunIsOver()
             stopDiscoveryIfIdleInBackground()
@@ -5618,16 +5666,19 @@ public actor CastController {
         stopDiscoveryIfIdleInBackground()
     }
 
-    /// 没成的这一次是带着热点去连的、到收场都没在网络上认出车机（还是蓝牙里暂定的那一台）：自动再试要带着
-    /// 再走一遍的那几样（`RetryRound.joining`）。不是这一种为 nil。
+    /// 还没找到车，或发现了点名的那一行但握手前就被拒：自动再试仍要用这一组。已核对、已交给存储的不再补存。
     private func joiningToRepeat(after session: ActiveSession) -> RetryRound.Joining? {
         let peer = session.progress.peer
-        guard peer.origin == .bluetooth, peer.identity == nil, let wifi = session.joinedWith
+        let pending =
+            peer.origin != .bluetooth && session.hotspotCameOverBluetooth
+            && session.standsIn != nil && session.wifiToSave != nil
+        guard (peer.origin == .bluetooth && peer.identity == nil) || pending, let wifi = session.joinedWith
         else { return nil }
         return RetryRound.Joining(
             wifi: wifi, name: peer.name, sink: peer.sinkID,
             cameOverBluetooth: session.hotspotCameOverBluetooth,
-            carWasHeard: session.carWasHeardOverBluetooth, typed: session.hotspotWasTyped)
+            carWasHeard: session.carWasHeardOverBluetooth, typed: session.hotspotWasTyped,
+            awaitsConfirmation: pending)
     }
 
     /// 接收端要的画面格式变了，而内容源不能在投屏中途改（车载界面的源就是这样；车机换一档布局就会碰到）：
@@ -5661,17 +5712,31 @@ public actor CastController {
         if interfaceSizes.rememberPixels(width: change.to.width, height: change.to.height, of: peer) {
             state.interfaceSizes = interfaceSizes.all()
         }
+        // 新编排器会建一条全新的连接。既要继承点名的目标，也要认上一次握手才刚对上的编号。
+        var stand = session.standsIn
+        if stand == nil, session.identityHeardInHandshake {
+            stand = StandIn(
+                awaited: peer, round: awaitRounds, since: environment.runtime.clock.now(), notAt: [],
+                keepsWaiting: session.startedByUser)
+        }
         // 声音正被接收端别的音源占着的话，重新开始的这一次也先不出声（和自动连上时一样）。
         run(
             option, to: peer, via: sink, number: nextSessionNumber,
             startedBy: "format", carriesAudio: session.carriesAudio,
             inheritsDisplacedAudio: session.audio.snapshot == .displaced,
-            receiverSaidNight: session.source.receiverDayNight, probing: session.withoutCredentials,
-            probeSettled: session.probeSettled, allowsWiFiSwitch: session.allowsWiFiSwitch)
+            receiverSaidNight: session.source.receiverDayNight, wifiForThisCast: session.wifiToSave,
+            probing: session.withoutCredentials, probeSettled: session.probeSettled,
+            allowsWiFiSwitch: session.allowsWiFiSwitch, standingIn: stand)
         // 还是那一次投屏：谁起的、到点要不要向车机要，照原来的（`run` 按 `startedBy` 填的是「format」）。手机还没
         // 连进来就重来的，新的内容源说「那一句发出去了」时重新掐 3 秒；已经连进来过的不再掐。
         active?.startedByUser = session.startedByUser
         active?.asksCarWhenTheProbeTimesOut = session.asksCarWhenTheProbeTimesOut
+        active?.carID = session.carID
+        active?.route = session.route
+        active?.joinedWith = session.joinedWith
+        active?.hotspotCameOverBluetooth = session.hotspotCameOverBluetooth
+        active?.hotspotWasTyped = session.hotspotWasTyped
+        active?.carWasHeardOverBluetooth = session.carWasHeardOverBluetooth
         // 在后台重来的：保活那一问按新的编号再记一笔（进后台时问的那一笔记在上一个编号下，读记录的人
         // 在新编号下找不到）。
         if inBackground { askKeepAliveInBackground(castNumber: nextSessionNumber) }
@@ -6313,7 +6378,8 @@ public actor CastController {
         let transport = sink.map {
             LiveStats.Transport(
                 framesSent: $0.videoFramesSent, framesDropped: $0.videoFramesDropped,
-                queueClears: $0.queueClears, backlog: $0.backlog, backlogClearsAt: $0.backlogClearsAt)
+                queueClears: $0.queueClears, backlog: $0.backlog, backlogClearsAt: $0.backlogClearsAt,
+                viewerArrivals: $0.viewerArrivals)
         }
         liveStatsHub.publish(
             LiveStats(
@@ -6738,6 +6804,11 @@ public actor CastController {
     /// 因为没激活按着的不放开：改 Wi‑Fi 和激活没有关系，放开了只是让车机再弹一遍「尚未激活」。那一种靠用户
     /// 自己点一次投它放开。
     public func carWiFiSaved(for receiver: String, networkName: String? = nil) {
+        // 再试之前用户已经改过这一台：不再带旧的临时值，也不能等握手成功又盖回去。
+        if retryRound?.carID == receiver, retryRound?.joining?.awaitsConfirmation == true {
+            retryRound?.joining = nil
+            if active?.carID == receiver { active?.wifiToSave = nil }
+        }
         if let networkName, !networkName.isEmpty {
             environment.onCarWiFiSaved?(receiver, networkName)
         }

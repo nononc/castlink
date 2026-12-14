@@ -39,12 +39,13 @@ struct SearchingMark: View {
             }
         }
         .frame(width: side, height: side)
+        .foregroundStyle(Color.accentColor)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(spoken)
     }
 
     /// 那几道波纹和中心的点。`phase` 是一圈里走到哪了（0…1）：每一道照自己错开的那一段算走到哪。
-    private struct Ripples: View {
+    struct Ripples: View {
         let phase: Double
         let side: CGFloat
 
@@ -55,12 +56,10 @@ struct SearchingMark: View {
                     let ripple = HomeTitleLayout.ripple(
                         at: (phase + Double(index) / Double(count)).truncatingRemainder(dividingBy: 1))
                     Wave(radius: CGFloat(ripple.radius) / 24)
-                        .stroke(
-                            Color.accentColor, style: StrokeStyle(lineWidth: side * 0.05, lineCap: .round)
-                        )
+                        .stroke(style: StrokeStyle(lineWidth: side * 0.05, lineCap: .round))
                         .opacity(ripple.opacity)
                 }
-                Circle().fill(Color.accentColor).frame(width: side * 3.8 / 24, height: side * 3.8 / 24)
+                Circle().frame(width: side * 3.8 / 24, height: side * 3.8 / 24)
             }
         }
     }

@@ -472,8 +472,7 @@ public actor SessionCoordinator {
         case holdOff
     }
 
-    /// 这一轮没去连：接收端原来的地址上现在是另一台（`ReconnectTarget.holdOff`，或者握手握到过别的接收端的
-    /// 那个地址、上层又说不准的那一轮）。和连不上一样算一次失败。
+    /// 接收端的地址上现在是另一台：重连时不去连，或握手没有报编号而上层已收到冲突的宣告。
     public struct ReceiverAddressTaken: Error, Equatable, Sendable {
         public init() {}
     }
@@ -482,7 +481,8 @@ public actor SessionCoordinator {
     /// 地址上换了一台。那条会话当场拆掉——不报「连上了」、不给它发画面、不让内容源照它的格式重来；和连不上
     /// 一样算一次失败。
     ///
-    /// 比的两头都是握手里报的那个编号（同一个来源），所以两头都报了才比得出；有一头没报的说不出不是它，照常用。
+    /// 比的两头都是握手里报的那个编号（同一个来源）。没报的不能据此排除，但上层可能在握手期间收到了
+    /// 明确冲突的宣告（`acceptsSilentReceiver`）。
     ///
     /// 头一次连接也可能抛它：上层说了头一条会话握手里报的编号得是哪一个（`run` 的 `firstReceiverMustSay`），
     /// 握上手报的是另一个。同样当场拆掉——不往上说它是谁、不报「连上了」、内容源不启动；这时没有可等的，
@@ -496,6 +496,19 @@ public actor SessionCoordinator {
     private static func identity(saidBy session: any SinkSession) -> String? {
         guard let said = session.receiverIdentity, !said.isEmpty else { return nil }
         return said
+    }
+
+    /// 握手有编号就照握手核对。没报的在放行前再问一次上层：找地址到握手完成之间，清单可能已经变了。
+    private static func receiverConflict(
+        at peer: DiscoveredPeer, said: String?, expected: String?,
+        ifSilent: (@Sendable (DiscoveredPeer) async -> Bool)?
+    ) async -> (any Error)? {
+        if let said {
+            guard let expected, said != expected else { return nil }
+            return AnotherReceiverAnswered()
+        }
+        guard await ifSilent?(peer) == false else { return nil }
+        return ReceiverAddressTaken()
     }
 
     /// 首连连到一半被叫歇着、或者连不成的那一刻门闩关着 / 网断着，不算失败地重来最多这么多次。
@@ -672,8 +685,10 @@ public actor SessionCoordinator {
     ///     上层在等一台它认得的接收端、而去连的那个地址上是谁事先看不出来（没人宣告、试连到的那一行）时给。
     ///     报的是另一个：那条会话当场拆掉，`run` 以 `AnotherReceiverAnswered` 结束——排在 `onReceiverIdentity`、
     ///     `.connected`、启动内容源前面，所以不往上说它是谁、不报「连上了」、一帧都不发（内容源要是已经被上层
-    ///     先起来了，上层自己停）。握手里没报编号的说不出不是它，照常用——这一次投屏认定的还是这一个编号，
+    ///     先起来了，上层自己停）。握手里没报编号、没有别的冲突的照常用——这一次投屏认定的还是这一个编号，
     ///     重连握到报别的编号的照 `resolvePeer` 那里说的拆掉。
+    ///   - acceptsSilentReceiver: 每次握手没报编号时，拿这一次实际连的地址来问（首连和重连都问）。清单已经明确
+    ///     换成另一台的答 false，同报了别的编号一样当场拆掉。不给、认不出的照旧兼容。
     ///   - onEvent: 进度回报。在编排器内同步调用，须轻量。
     ///   - audioPaused: 这次投屏一开始声音就先停着（用户关着「传声音」）。投屏中用 `pauseAudio()` /
     ///     `resumeAudio()` 改。
@@ -717,6 +732,7 @@ public actor SessionCoordinator {
         locatePeer: (@Sendable (DiscoveredPeer) async -> DiscoveredPeer?)? = nil,
         keepReconnecting: (@Sendable (any Error) -> Bool)? = nil,
         firstReceiverMustSay: String? = nil,
+        acceptsSilentReceiver: (@Sendable (DiscoveredPeer) async -> Bool)? = nil,
         onEvent: (@Sendable (SessionEvent) -> Void)? = nil,
         audioPaused: Bool = false,
         audioDisplaced: Bool = false,
@@ -839,6 +855,9 @@ public actor SessionCoordinator {
             try Task.checkCancellation()
             guard back else { throw LinkNeverCameUp(waited: retryLinkLimit) }
         }
+        let firstSaid = Self.identity(saidBy: session)
+        let conflict = await Self.receiverConflict(
+            at: peer, said: firstSaid, expected: firstReceiverMustSay, ifSilent: acceptsSilentReceiver)
         if Task.isCancelled {
             // 连上的那一刻被喊停：这条会话用不上了，内容源也不必启动。
             await Self.tearDown(session)
@@ -846,15 +865,15 @@ public actor SessionCoordinator {
         }
         // 上层说了头一条会话握手里报的编号得是哪一个，报的是另一个：不是要的那一台。当场拆掉，这一次到此为止
         // ——还没往上说它是谁、没报「连上了」、内容源没启动。
-        if let must = firstReceiverMustSay, let said = Self.identity(saidBy: session), said != must {
+        if let conflict {
             await Self.tearDown(session)
-            throw AnotherReceiverAnswered()
+            throw conflict
         }
         // 这一次投屏的接收端在握手里报的编号：头一条报了的会话说了算，重连握上手的那一头拿它核对
         // （`AnotherReceiverAnswered`）。握到过别的接收端的那些地址记在 `strangersAt` 里。
         // 头一条没报、而上层说了它得是哪一个（`firstReceiverMustSay`）的：照上层说的那一个核对——头一条没报
         // 只是说不出不是它，这一次投屏认定的还是那一台；空着的话重连握到报别的编号的也照样接上。
-        var receiverSaid = Self.identity(saidBy: session) ?? firstReceiverMustSay
+        var receiverSaid = firstSaid ?? firstReceiverMustSay
         var strangersAt: Set<String> = []
         // 上层担保过「它就在这儿」（`.connect`）、握上手却是别的接收端的那几个地址：上层还照样担保着的时候不再去连
         // ——它那一头看到的宣告可能是原来那一台留下的旧的，每连一次别人的那一台就被邀请一次（出过：退避一到就连
@@ -863,7 +882,7 @@ public actor SessionCoordinator {
         // （看不见它了、说不准了）或者连回去了就不算数了，之后再担保是新的一回，再信一次。
         var vouchedWronglyAt: Set<String> = []
         // 先说它是谁、再说它有没有麦克风：后一样是按接收端记的，试连到的那一台要先认成那台车机才记得到它名下。
-        if let identity = Self.identity(saidBy: session) { onReceiverIdentity?(identity) }
+        if let firstSaid { onReceiverIdentity?(firstSaid) }
         if let hasMicrophone = session.receiverHasMicrophone { onReceiverMicrophone?(hasMicrophone) }
         onEvent?(.connected(session.negotiated))
         await adoptForAudio(session)
@@ -1027,6 +1046,9 @@ public actor SessionCoordinator {
                     // 连的工夫里内容源结束了：这次连接当场取消，不等它自己超时（实车上要白等 5–10 秒才收场）。取消掉的那一次抛了错：回到上面，那里先看「内容源
                     // 结束了」，轮不到再算一次失败。
                     session = try await Self.connectUnlessSourceEnds(sink, to: target, env: env, feed: feed)
+                    let said = Self.identity(saidBy: session)
+                    let conflict = await Self.receiverConflict(
+                        at: target, said: said, expected: receiverSaid, ifSilent: acceptsSilentReceiver)
                     // 连的工夫里内容源结束了、或者被喊停了（接收端的 `connect` 不理会取消、照样连成了）：这条
                     // 刚建好的会话用不上，当场拆掉，回到上面去收场——不报「连上了」，免得界面闪一下「正在投屏」
                     // 再结束，也不为它去向手机要关键帧（那会让手机白白重建一次编码器）。和首连那一段一个规矩。
@@ -1037,14 +1059,15 @@ public actor SessionCoordinator {
                     // 握上手的不是这一次投屏的那一台（原来的地址上换了一台、它没宣告）：当场拆掉——还没报
                     // 「连上了」、没给它发过画面、内容源没照它的格式动过。照连不上算一次；这个地址记下，上层
                     // 认不出要的那一台在那儿之前不再去连。
-                    if let known = receiverSaid, let said = Self.identity(saidBy: session), said != known {
+                    if let conflict {
                         await Self.tearDown(session)
                         strangersAt.insert(target.id)
-                        if vouched { vouchedWronglyAt.insert(target.id) }
-                        cause = AnotherReceiverAnswered()
+                        // 回报不同才是旧宣告不可信。清单自己已改报别人，之后重新宣告原编号可以再试。
+                        if vouched, said != nil { vouchedWronglyAt.insert(target.id) }
+                        cause = conflict
                         continue
                     }
-                    if receiverSaid == nil { receiverSaid = Self.identity(saidBy: session) }
+                    if receiverSaid == nil { receiverSaid = said }
                     strangersAt.remove(target.id)
                     vouchedWronglyAt = []
                     // 这一次投屏的接收端现在在这儿：下一回断了，拿去问上层的是这一台。一直拿开投时的那一台去问

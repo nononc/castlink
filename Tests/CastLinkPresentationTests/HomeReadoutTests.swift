@@ -1,7 +1,10 @@
+import BrowserReceiver
 import CastLinkAppCore
 import CastLinkCore
 import CastLinkPorts
 import CastLinkPresentation
+import Foundation
+import Simulation
 import XCTest
 
 final class HomeReadoutTests: XCTestCase {
@@ -139,6 +142,128 @@ final class HomeReadoutTests: XCTestCase {
         XCTAssertEqual(ui.homeReadout(readout).metrics.map(\.value), ["30", "—", "—"])
     }
 
+    func testViewerChangesDoNotTurnAPartialSecondIntoAPerViewerRate() {
+        var readout = HomeReadout()
+        var stats = LiveStats(
+            video: .init(bitsPerSecond: 4_000_000, framesPerSecond: 30, width: 1280, height: 720),
+            transport: .init(framesSent: 0, framesDropped: 0, queueClears: 0, backlog: .bytes(0)),
+            audio: .init(state: .idle), viewers: 1)
+        readout.receive(stats, at: 0)
+        for (second, viewers, sent, expected) in [
+            (1, 1, 30, "30"), (2, 2, 61, "—"), (3, 2, 121, "30"), (4, 1, 180, "—"), (5, 1, 210, "30"),
+        ] {
+            stats.viewers = viewers
+            stats.transport?.framesSent = sent
+            readout.receive(stats, at: Double(second))
+            let card = ui.homeReadout(readout)
+            XCTAssertEqual(card.metrics.map(\.value), ["30", expected, "0"], "第 \(second) 秒")
+            XCTAssertEqual(card.viewers, ui.copy.liveViewers(viewers))
+        }
+    }
+
+    /// 每次送一秒的量，最后一幅是新的关键帧，新来的观众只会补到这一幅。
+    private struct Feed: ProjectionSource {
+        let id = SourceID("readout")
+        let capabilities = SourceCapabilities(
+            codecs: [.h264], maxWidth: 1920, maxHeight: 1080, maxFPS: 30, providesAudio: false)
+        let output = AsyncStream<MediaFrame>.makeStream()
+
+        func start(prefer: NegotiatedFormat, env: RuntimeEnv) async throws -> AsyncStream<MediaFrame> {
+            output.stream
+        }
+        func inject(_ event: InputEvent) async {}
+        func stop() async { output.continuation.finish() }
+
+        func sendSecond(_ second: Int) {
+            let key = Data([
+                0, 0, 1, 0x67, 0x42, 0, 0x1F, 0xAB, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80, 0, 0, 1, 0x65, 0x88,
+            ])
+            for index in 0..<30 {
+                let full = index == 0 || index == 29
+                output.continuation.yield(
+                    .video(
+                        .init(
+                            codec: .h264, annexB: full ? key : Data([0, 0, 1, 0x41, 0x9A]),
+                            ptsNanos: Int64(second * 30 + index) * 33_333_333, keyframe: full)))
+            }
+        }
+    }
+
+    /// 两次采样都是两位，但这一秒乙刚走、丙到末尾才来：甲收齐 30、丙补 1，不能显示 16。
+    func testViewerReplacementBetweenSamplesDoesNotHalveTheRate() async throws {
+        let clock = VirtualClock()
+        let notes = RecordingNotes()
+        let listener = InMemoryBrowserListener()
+        let sink = BrowserReceiverSink(
+            preferred: .hd1080p30, nowMicros: { Double(clock.now().nanos) / 1000 }
+        ) { _ in listener }
+        let feed = Feed()
+        let controller = CastController(
+            .init(
+                runtime: .init(
+                    clock: clock, random: DeterministicRandom(), fabric: InMemoryFabric(clock: clock),
+                    notes: notes),
+                sinks: [sink], sources: [SourceOption(id: feed.id) { feed }], store: InMemoryKeyValueStore()))
+        await controller.startDiscovery()
+        try await waitUntil("浏览器入口") { await controller.snapshot.receivers.rows.count == 1 }
+        let state = await controller.snapshot
+        await controller.cast(to: try XCTUnwrap(state.receivers.rows.first))
+
+        func join(_ channel: InMemoryBrowserChannel, _ name: String) async throws -> VirtualCarBrowser {
+            let viewer = VirtualCarBrowser(channel: channel, viewerID: name)
+            await viewer.start()
+            await viewer.sendReady()
+            try await waitUntil("观众准备好") { await viewer.formatCount > 0 }
+            return viewer
+        }
+        let a = try await join(listener.connectViewer(), "A")
+        let leaving = listener.connectViewer()
+        let b = try await join(leaving, "B")
+        feed.sendSecond(0)
+        try await waitUntil("甲乙各收到一秒") { await (a.videoCount(), b.videoCount()) == (30, 30) }
+        await a.picturesAreWritten()
+        await b.picturesAreWritten()
+        let latest = StateBroadcast<LiveStats>()
+        let watch = Task { for await stats in controller.liveStats() { latest.send(stats) } }
+        defer { watch.cancel() }
+        try await waitUntil("第一份读数") { latest.current != nil }
+        var readout = HomeReadout()
+        let first = try XCTUnwrap(latest.current)
+        XCTAssertEqual(first.viewers, 2)
+        XCTAssertEqual(first.transport?.framesSent, 60)
+        readout.receive(first)
+
+        leaving.disconnect()
+        try await waitUntil("乙离开，累计数已收下") { !notes.notes(about: "browser.viewer.left").isEmpty }
+        clock.advance(by: .milliseconds(500))
+        feed.sendSecond(1)
+        try await waitUntil("甲继续收齐") { await a.videoCount() == 60 }
+        await a.picturesAreWritten()
+        let c = try await join(listener.connectViewer(), "C")
+        try await waitUntil("丙只补到最后一帧") { await c.videoCount() == 1 }
+        await c.picturesAreWritten()
+        clock.advance(by: .milliseconds(500))
+        try await waitUntil("第二份读数") { latest.current?.sampledAt?.nanos == 1_000_000_000 }
+        let changed = try XCTUnwrap(latest.current)
+        XCTAssertEqual(changed.viewers, 2)
+        XCTAssertEqual(changed.transport?.framesSent, 91)
+        XCTAssertEqual(changed.transport?.framesDropped, 0)
+        readout.receive(changed)
+        XCTAssertEqual(ui.homeReadout(readout).metrics.map(\.value), ["30", "—", "0"])
+
+        clock.advance(by: .milliseconds(500))
+        feed.sendSecond(2)
+        try await waitUntil("甲丙稳定收齐") { await (a.videoCount(), c.videoCount()) == (90, 31) }
+        await a.picturesAreWritten()
+        await c.picturesAreWritten()
+        clock.advance(by: .milliseconds(500))
+        try await waitUntil("第三份读数") { latest.current?.sampledAt?.nanos == 2_000_000_000 }
+        readout.receive(try XCTUnwrap(latest.current))
+        XCTAssertEqual(ui.homeReadout(readout).metrics.map(\.value), ["30", "30", "0"])
+        await controller.stopCasting()
+        await controller.stopDiscovery()
+    }
+
     /// 几位观众同时看的时候（车机浏览器），「发送帧率」是每位观众平均收到的：两位各收 30 帧显示 30，和旁边的
     /// 「源帧率」比得上。原来显示的是写给所有人的总数（60），看着像发得比源还快。
     func testTheSendingRateIsPerViewerWhenSeveralAreWatching() {
@@ -152,20 +277,29 @@ final class HomeReadoutTests: XCTestCase {
         readout.receive(stats, at: 1)
         XCTAssertEqual(ui.homeReadout(readout).metrics.map(\.value), ["30", "30", "1"], "两位各 30：显示 30")
 
-        // 一位走了：还是每位 30。
+        // 一位走了：人数稳定之后还是每位 30。
         stats.viewers = 1
         stats.transport?.framesSent = 90
         readout.receive(stats, at: 2)
-        XCTAssertEqual(ui.homeReadout(readout).metrics[1].value, "30")
-        // 说不出几位的接收端（车机）照总数。
-        stats.viewers = nil
+        XCTAssertEqual(ui.homeReadout(readout).metrics[1].value, "—")
         stats.transport?.framesSent = 120
         readout.receive(stats, at: 3)
         XCTAssertEqual(ui.homeReadout(readout).metrics[1].value, "30")
+        // 说不出几位的接收端（车机）照总数。
+        stats.viewers = nil
+        stats.transport?.framesSent = 150
+        readout.receive(stats, at: 4)
+        XCTAssertEqual(ui.homeReadout(readout).metrics[1].value, "—")
+        stats.transport?.framesSent = 180
+        readout.receive(stats, at: 5)
+        XCTAssertEqual(ui.homeReadout(readout).metrics[1].value, "30")
         // 三位、总数除不尽：四舍五入。
         stats.viewers = 3
-        stats.transport?.framesSent = 120 + 88
-        readout.receive(stats, at: 4)
+        stats.transport?.framesSent = 240
+        readout.receive(stats, at: 6)
+        XCTAssertEqual(ui.homeReadout(readout).metrics[1].value, "—")
+        stats.transport?.framesSent += 88
+        readout.receive(stats, at: 7)
         XCTAssertEqual(ui.homeReadout(readout).metrics[1].value, "29")
     }
 
@@ -179,22 +313,25 @@ final class HomeReadoutTests: XCTestCase {
             transport: .init(framesSent: 300, framesDropped: 0, queueClears: 0, backlog: .bytes(1_024)),
             audio: .init(state: .idle), viewers: 1)
         readout.receive(stats, at: 10)
-        // 第二位连上：这一秒两位各收 30 帧，另补给新来的 120 帧。
+        // 第二位连上：人数变了的那一段先不报；下一秒两位各收 30 帧，另补给新来的 120 帧。
         stats.viewers = 2
-        stats.transport?.framesSent = 300 + 60 + 120
+        stats.transport?.framesSent += 30
         readout.receive(stats, at: 11)
+        XCTAssertEqual(ui.homeReadout(readout).metrics.map(\.value), ["30", "—", "1"])
+        stats.transport?.framesSent += 60 + 120
+        readout.receive(stats, at: 12)
         XCTAssertEqual(ui.homeReadout(readout).metrics.map(\.value), ["30", "30", "1"], "补的那一截不算发得比源快")
         // 之后照常；比源帧率低的照实显示。
         stats.transport?.framesSent += 60
-        readout.receive(stats, at: 12)
+        readout.receive(stats, at: 13)
         XCTAssertEqual(ui.homeReadout(readout).metrics[1].value, "30")
         stats.transport?.framesSent += 40
-        readout.receive(stats, at: 13)
+        readout.receive(stats, at: 14)
         XCTAssertEqual(ui.homeReadout(readout).metrics[1].value, "20")
         // 源帧率说不出来（还不知道画面多大）：不封顶。
         stats.video = .init(bitsPerSecond: 4_000_000, framesPerSecond: 30)
         stats.transport?.framesSent += 200
-        readout.receive(stats, at: 14)
+        readout.receive(stats, at: 15)
         XCTAssertEqual(ui.homeReadout(readout).metrics.map(\.value), ["—", "100", "1"])
     }
 

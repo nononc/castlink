@@ -612,10 +612,14 @@ struct FaultWorld {
     let env: RuntimeEnv
     let peerEnv: RuntimeEnv
 
-    init(seed: UInt64 = 1, slowDelivery: [SlowDelivery.Rule] = SlowDelivery.fromProcess) {
+    init(
+        seed: UInt64 = 1, slowDelivery: [SlowDelivery.Rule] = SlowDelivery.fromProcess,
+        productClock: (any TimeSource)? = nil
+    ) {
         let system = SystemClock()
         let wire = InMemoryFabric(clock: system)
-        let clock = TimerCensusClock(system)
+        // 只替换盖时间戳和量等待的产品时钟；网络传输和台子的超时仍走真钟。
+        let clock = TimerCensusClock(productClock ?? system)
         let faults = FaultInjectingFabric(wire, clock: system, seed: seed)
         for rule in slowDelivery { faults.inject(rule.faults, on: rule.selector) }
         let link = VirtualConnectivityMonitor()

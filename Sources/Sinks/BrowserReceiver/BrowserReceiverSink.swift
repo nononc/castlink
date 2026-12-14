@@ -376,7 +376,8 @@ public final class BrowserMultiViewerSession: SinkSession, @unchecked Sendable {
             return SinkLiveStats(
                 videoFramesSent: total.picturesSent, videoFramesDropped: total.picturesDropped,
                 queueClears: total.clears, backlog: most.map { .bytes($0) },
-                backlogClearsAt: .bytes(ViewerCongestionGate.highWater), viewers: viewers.count)
+                backlogClearsAt: .bytes(ViewerCongestionGate.highWater), viewers: viewers.count,
+                viewerArrivals: tally.arrivals)
         }
     }
 

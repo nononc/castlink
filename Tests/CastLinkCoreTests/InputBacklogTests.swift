@@ -195,6 +195,16 @@ final class InputBacklogTests: XCTestCase {
             ])
     }
 
+    /// 触控屏漏报了抬起，同一槽位直接重新按下。上一轮回到原地的补位不能跑到这次按下之后。
+    func testARepeatedDownCannotInheritThePreviousPressReturnMove() {
+        let events = [
+            touch(.began, 0.1), touch(.moved, 0.6), touch(.moved, 0.1),
+            touch(.began, 0.9), touch(.ended, 0.9),
+        ]
+        XCTAssertEqual(
+            queued(events), ["began 0@0.10", "moved 0@0.60", "began 0@0.90", "ended 0@0.90"])
+    }
+
     /// 不是触摸的事件（按键、要关键帧）也是边界：它前后的移动不并到一起，它排在原来的位置。
     func testAKeyPressBetweenMovesKeepsItsPlace() {
         let events: [InputEvent] = [

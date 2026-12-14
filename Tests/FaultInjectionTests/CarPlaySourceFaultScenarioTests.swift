@@ -37,8 +37,11 @@ final class CarPlaySourceFaultScenarioTests: XCTestCase {
         let phone: ScriptedCarPlayPhone
         let run: Outcome<Void>
 
-        init(seed: UInt64 = 1, prepare: (FaultWorld) -> Void = { _ in }) {
-            self.init(seed: seed, authSetup: nil, manners: ScriptedCarPlayPhone.Manners(), preparing: prepare)
+        init(seed: UInt64 = 1, productClock: VirtualClock? = nil, prepare: (FaultWorld) -> Void = { _ in }) {
+            self.init(
+                seed: seed, authSetup: nil, manners: ScriptedCarPlayPhone.Manners(),
+                productClock: productClock,
+                preparing: prepare)
         }
 
         /// - Parameters:
@@ -56,10 +59,10 @@ final class CarPlaySourceFaultScenarioTests: XCTestCase {
 
         private init(
             seed: UInt64, authSetup: (@Sendable (Data) throws -> Data)?,
-            manners: ScriptedCarPlayPhone.Manners, maxReconnects: Int = 0,
+            manners: ScriptedCarPlayPhone.Manners, maxReconnects: Int = 0, productClock: VirtualClock? = nil,
             preparing prepare: (FaultWorld) -> Void
         ) {
-            let world = FaultWorld(seed: seed)
+            let world = FaultWorld(seed: seed, productClock: productClock)
             prepare(world)
             let identities = self.identities
             let source = CarPlayLoopbackSource(
@@ -514,16 +517,34 @@ final class CarPlaySourceFaultScenarioTests: XCTestCase {
     /// 它们等过、等了多久——时间戳是接收端收到那一刻盖的（`SourceCapabilities.videoStampedOnArrival`），
     /// 所以量得出来。这一段到会话收场还没过去（后面没有按时的帧）：收场时记，标上没缓过来。
     ///
-    /// 这里走的是真钟：机器忙的时候开头那两帧自己也可能等过限（各自另成一段，或者并进后面这一段）。所以只看
-    /// 卡住之后多出来的记录——就一笔，里面是排着的那三帧（卡着的那一帧自己也等过的话是四帧）。
+    /// 盖时间戳和量等待共用虚拟钟。开头两帧按时交出的，只数后面排着的三帧，不看机器忙不忙。
     func testFramesHeldUpBehindAStuckReceiverAreNotedWithHowLongTheyWaited() async throws {
+        try await checkHeldFrames(openingDelays: [], expected: 3)
+    }
+
+    func testHeldFramesWhenOnlyOneOpeningFrameWasLate() async throws {
+        // 第二帧按时，第一段已经结束；第二帧自己晚了，就和后面的三帧连在一起。
+        try await checkHeldFrames(openingDelays: [.milliseconds(270)], expected: 3)
+        try await checkHeldFrames(openingDelays: [.milliseconds(0), .milliseconds(280)], expected: 4)
+    }
+
+    func testHeldFramesWhenBothOpeningFramesWereAlreadyLate() async throws {
+        try await checkHeldFrames(openingDelays: [.milliseconds(270), .milliseconds(280)], expected: 5)
+    }
+
+    private func checkHeldFrames(openingDelays: [TimeSpan], expected: Int) async throws {
+        let clock = VirtualClock()
+        clock.advance(by: .seconds(1))
         let stamped = Locked(0)
         let original = ReceiverInterleaving.install { gap in
-            if gap == .unitDecoded { stamped.update { $0 += 1 } }
+            guard gap == .unitDecoded else { return }
+            let index = stamped.value
+            if index < openingDelays.count { clock.advance(by: openingDelays[index]) }
+            stamped.update { $0 += 1 }
         }
         defer { ReceiverInterleaving.install(original) }
 
-        let rig = Rig()
+        let rig = Rig(productClock: clock)
         try await rig.ready()
         XCTAssertTrue(rig.source.capabilities.videoStampedOnArrival)
         let call = try await rig.call()
@@ -536,10 +557,12 @@ final class CarPlaySourceFaultScenarioTests: XCTestCase {
         try await waitUntil("发送卡住了") { session.stuckSends == 1 }
         let notedBefore = rig.world.notes.notes(about: "session.video.waited").count
         let before = stamped.value
+        // 新的一刻盖戳，排头那一帧的等待恰好是随后推进的 320 毫秒。
+        clock.advance(by: .milliseconds(1))
         for _ in 0..<3 { try await call.sendFrame() }
         // 三帧都盖过时间戳了再等：等的这一段不短于限（250 毫秒）。
         try await waitUntil("三帧都到了接收端") { stamped.value == before + 3 }
-        try await Task.sleep(nanoseconds: 300_000_000)
+        clock.advance(by: .milliseconds(320))
         XCTAssertEqual(
             rig.world.notes.notes(about: "session.video.waited").count, notedBefore, "排着的还没有一帧交出去")
 
@@ -550,8 +573,8 @@ final class CarPlaySourceFaultScenarioTests: XCTestCase {
         XCTAssertEqual(notes.count, 1)
         let note = try XCTUnwrap(notes.first)
         XCTAssertEqual(note["open"], "1", "后面没有按时的帧：到收场还开着")
-        XCTAssertTrue(["3", "4"].contains(note["frames"] ?? ""), "排着的三帧：\(note)")
-        XCTAssertGreaterThanOrEqual(Int(note["maxMs"] ?? "") ?? 0, 300)
+        XCTAssertEqual(note["frames"], "\(expected)")
+        XCTAssertEqual(note["maxMs"], "320")
     }
     #endif
 

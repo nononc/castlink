@@ -24,6 +24,7 @@ final class AddCarThroughControllerTests: XCTestCase {
     /// 一部手机，人在家（不在哪一台车机的网络上）。`usedBefore`：之前投成过一台（「我的车」，上次用的那一台）。
     private struct Phone {
         let clock = VirtualClock()
+        let link = VirtualConnectivityMonitor(initial: .down)
         let notes = RecordingNotes()
         let wifi = InMemoryCarWiFiStore()
         let controller: CastController
@@ -40,7 +41,8 @@ final class AddCarThroughControllerTests: XCTestCase {
             let sink = QuietSink(id: AddCarThroughControllerTests.easyConn)
             var environment = CastEnvironment(
                 runtime: RuntimeEnv(
-                    clock: clock, random: DeterministicRandom(), fabric: InMemoryFabric(), notes: notes),
+                    clock: clock, random: DeterministicRandom(), fabric: InMemoryFabric(), connectivity: link,
+                    notes: notes),
                 sinks: [sink], sources: [SourceOption(id: source.id) { _ in source }], store: store,
                 localAddresses: StaticAddresses([AddCarThroughControllerTests.atHome]))
             environment.carListProtocols = [sink.id]
@@ -57,6 +59,23 @@ final class AddCarThroughControllerTests: XCTestCase {
         func addCar(_ form: WiFiForm) async -> BluetoothCarCastAnswer {
             let request = presentation.newCarRequest(form)
             return await controller.castToANewCar(named: request.name, joining: request.wifi)
+        }
+
+        /// 分开看连热点和在热点上查找两步。没有连通性监听时，点按返回后可能已经在找车机了。
+        func checkJoiningAndLocating(beside otherRows: [String] = []) async throws {
+            let controller = self.controller
+            try await waitUntil("等手机连上热点") { await controller.snapshot.session?.phase == .waitingForLink }
+            let joining = await home()
+            XCTAssertEqual(joining.table, ["车机｜正在连接车机热点（0 / 30 秒）｜停止投屏"] + otherRows)
+            XCTAssertEqual(joining.addCar, AddCarRow(title: "添加车机", canAct: false))
+
+            link.set(.up)
+            try await waitUntil("热点已连通，正在找车机") {
+                await controller.snapshot.cars.contains { $0.activity == .locating(hotspot: .saved) }
+            }
+            let locating = await home()
+            XCTAssertEqual(locating.table, ["车机｜正在搜索车机｜停止投屏"] + otherRows)
+            XCTAssertEqual(locating.addCar, AddCarRow(title: "添加车机", canAct: false))
         }
 
         /// 首页此刻画出来的：那张表一组一行（名字｜那一句｜按钮），和「添加车机」那一行。
@@ -139,9 +158,7 @@ final class AddCarThroughControllerTests: XCTestCase {
         let mark = phone.clock.scheduledCount
         let answer = await phone.addCar(Self.typed)
         XCTAssertEqual(answer, .taken)
-        let joining = await phone.home()
-        XCTAssertEqual(joining.table, ["车机｜正在连接｜停止投屏"])
-        XCTAssertEqual(joining.addCar, AddCarRow(title: "添加车机", canAct: false))
+        try await phone.checkJoiningAndLocating()
 
         try await phone.theCarNeverShowsUp(since: mark)
         let notFound = await phone.home()
@@ -171,9 +188,7 @@ final class AddCarThroughControllerTests: XCTestCase {
         let mark = phone.clock.scheduledCount
         let answer = await phone.addCar(Self.typed)
         XCTAssertEqual(answer, .taken)
-        let joining = await phone.home()
-        XCTAssertEqual(joining.table, ["车机｜正在连接｜停止投屏", "我的车｜上次连接｜开始投屏（灰）"])
-        XCTAssertEqual(joining.addCar, AddCarRow(title: "添加车机", canAct: false))
+        try await phone.checkJoiningAndLocating(beside: ["我的车｜上次连接｜开始投屏（灰）"])
 
         try await phone.theCarNeverShowsUp(since: mark)
         let notFound = await phone.home()

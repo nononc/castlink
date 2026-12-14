@@ -19,9 +19,9 @@ final class BrowserStalledViewerWithoutMediaTests: XCTestCase {
     }
 
     /// 堵住、灌到清队之后再没有帧来。
-    private func stalledViewer() async throws -> ViewerFixture {
+    private func stalledViewer(decoder: String = "webcodecs") async throws -> ViewerFixture {
         let fixture = ViewerFixture()
-        try await fixture.ready()
+        try await fixture.ready(decoder: decoder)
         await fixture.send(ReviewFrames.key(100))
         try await fixture.settle()
         fixture.channel.block()
@@ -31,6 +31,51 @@ final class BrowserStalledViewerWithoutMediaTests: XCTestCase {
         let episodes = await fixture.session.congestionEpisodes
         XCTAssertEqual(episodes, 1, "前提：判了一次拥塞、清过队")
         return fixture
+    }
+
+    /// 没有下一帧能触发「缓过来了」。页面还在对表，队列已经排空，靠这一眼索取恢复画面。
+    func testIdleRecoveryRequestsOneKeyframeAndRestoresTouchesOnlyAfterItIsWritten() async throws {
+        for decoder in ["webcodecs", "mse"] {
+            let viewer = try await stalledViewer(decoder: decoder)
+            let before = viewer.inputs.keyframeRequests
+            try await ping(viewer)
+            XCTAssertEqual(viewer.inputs.keyframeRequests, before, "还堵着时不要关键帧")
+            viewer.channel.unblock()
+            try await viewer.settle()
+            let held = await viewer.session.mediaHeldBack
+            for _ in 0..<20 {
+                viewer.clock.advance(seconds: 1)
+                try await ping(viewer)
+                try await viewer.settle()
+            }
+            let heldAfter = await viewer.session.mediaHeldBack
+            XCTAssertEqual(heldAfter, held, "对表不是丢帧")
+            XCTAssertEqual(viewer.channel.closeCount, 0)
+            let press = #"{"type":"touches","points":[{"id":1,"x":0.3,"y":0.5}]}"#
+            let lift = #"{"type":"touches","points":[]}"#
+            viewer.channel.push(press)
+            viewer.channel.push(lift)
+            try await ping(viewer)
+            let ignored = await viewer.session.touchesIgnored
+            XCTAssertEqual(ignored, 1, "在等新画面，不放行")
+            XCTAssertEqual(viewer.inputs.keyframeRequests - before, 1, "\(decoder)：只补要一次，不靠下一帧")
+            try await viewer.settle()
+            viewer.channel.block()
+            await viewer.send(ReviewFrames.key(100))
+            try await eventually("补来的关键帧仍在途") { viewer.channel.parkedSends == 1 }
+            viewer.channel.push(press)
+            viewer.channel.push(lift)
+            try await ping(viewer)
+            let stillIgnored = await viewer.session.touchesIgnored
+            XCTAssertEqual(stillIgnored, 2, "关键帧入队不算写成")
+            viewer.channel.unblock()
+            try await viewer.settle()
+            viewer.channel.push(press)
+            viewer.channel.push(lift)
+            try await eventually("新画面写成后点按恢复") { viewer.inputs.touches.count == 2 }
+            XCTAssertEqual(viewer.inputs.touches, ["began:0@0.3", "ended:0@0.3"])
+            await viewer.channel.close()
+        }
     }
 
     func testAStalledViewerIsDroppedWhenItSpeaksThoughNoMediaArrives() async throws {
@@ -67,17 +112,15 @@ final class BrowserStalledViewerWithoutMediaTests: XCTestCase {
         XCTAssertEqual(recovered.channel.closeCount, 0, "排着的都写成了：不是卡死")
     }
 
-    /// 清过队、之后缓过来了的观众（排着的都写成了，手里没有等它收的东西）：画面静着、没有帧来的时候「拥塞」
-    /// 那个记号还立着（要等下一帧媒体到了才放下）。这当中它隔十几秒说一句不用回话的（自报、要关键帧——后台的
-    /// 标签页定时器被浏览器拖慢，对表要一分钟才一次），不能被当成卡死断开：没有东西在等它收，「十秒没写成一条」
-    /// 说明不了什么。
+    /// 清过队、之后缓过来的观众隔十几秒才开口要一次关键帧：没有东西在等它收，不算卡死；
+    /// 这句话自己就要了关键帧，恢复时不再替它要一回。
     func testARecoveredViewerWithNothingQueuedIsNotDroppedHoweverQuietItIs() async throws {
         let fixture = try await stalledViewer()
         fixture.channel.unblock()
         try await fixture.settle()
         XCTAssertEqual(fixture.session.pendingOutboundBytes, 0, "前提：排着的都写成了")
 
-        // 两句不用回话的，隔着十一秒。
+        let before = fixture.inputs.keyframeRequests
         for round in 1...2 {
             fixture.clock.advance(seconds: 11)
             fixture.channel.push(#"{"type":"keyframe"}"#)
@@ -85,7 +128,9 @@ final class BrowserStalledViewerWithoutMediaTests: XCTestCase {
                 await fixture.session.account.viewerKeyframesAsked == round
             }
         }
-        for _ in 0..<200 { await Task.yield() }
+        fixture.channel.hangUp()
+        try await eventually("输入都记完了") { fixture.inputs.finished }
+        XCTAssertEqual(fixture.inputs.keyframeRequests - before, 2, "页面每次开口只应一次")
         let account = await fixture.session.account
         XCTAssertFalse(account.kicked, "手里没有等它收的东西：不算卡死")
         XCTAssertEqual(fixture.channel.closeCount, 0)

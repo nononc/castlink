@@ -101,10 +101,11 @@ public struct SessionProgress: Sendable, Equatable {
         presence = .presenting
     }
 
-    /// 没人宣告、试连到的那一台在握手里报了自己的身份：从此它是有身份的那一台（照宣告出来的算），地址不变。
-    /// 已经有身份的、蓝牙里暂定的那一台不动。
-    public mutating func identified(as identity: String, name: String? = nil) {
-        guard peer.identity == nil, peer.origin == .probed else { return }
+    /// 试连到的，或者宣告没带编号、但握手确实对上点名车机的：认下编号，地址不变。
+    /// 手填地址、没点名的普通宣告不因此变成记着的车；蓝牙里暂定的那一台也不动。
+    public mutating func identified(as identity: String, name: String? = nil, matchesNamedCar: Bool = false) {
+        guard peer.identity == nil, peer.origin == .probed || (peer.origin == .announced && matchesNamedCar)
+        else { return }
         peer = DiscoveredPeer(
             id: peer.id, name: name ?? peer.name, sinkID: peer.sinkID, identity: identity, origin: .announced)
     }
