@@ -15,39 +15,62 @@ public struct DiagnosticsFile: Transferable, Sendable {
         let presentation: CastPresentation
     }
 
+    /// 只导出一遍、而那一遍的记录已经不在了（记录文件写满挪掉了、被清空了）：没有文件可给。
+    public struct CastRecordsGone: Error, Equatable {}
+
     let stores: [any DiagnosticsStore]
     let info: DiagnosticsInfo
     /// nil 是导出全部。
     var cast: OneCast?
+    /// 系统来要文件的那一刻才发现那一遍的记录已经不在了：叫一声（在系统合成文件的那条线上叫，别在里面等）。
+    var onCastGone: (@Sendable () -> Void)?
 
     public static var transferRepresentation: some TransferRepresentation {
         FileRepresentation(exportedContentType: .json) { file in
-            let now = Date()
-            let (bundle, name) = file.bundle(at: now)
-            // 写进临时目录下自己的那个子目录；以前导出的先删掉，只留写下不到一分钟的（见 `DiagnosticsExports`）。
-            let url = try DiagnosticsExports.location(
-                for: name, in: FileManager.default.temporaryDirectory, now: now)
-            try bundle.encoded().write(to: url, options: .atomic)
-            return SentTransferredFile(url)
+            SentTransferredFile(try file.written(at: Date(), in: FileManager.default.temporaryDirectory))
         }
     }
 
-    /// 这一刻导出来的内容和文件名。只导出一遍、而那一遍的记录已经不在了的（文件写满挪掉了）：导出全部，
-    /// 不给人一个空文件。
-    func bundle(at now: Date) -> (DiagnosticsBundle, String) {
-        if let cast {
-            let kept = cast.presentation.castExport(stores.flatMap { $0.records() }, startedAt: cast.started)
-            if !kept.isEmpty {
-                return (
-                    DiagnosticsBundle(exportedAt: now, info: info, records: kept),
-                    DiagnosticsBundle.fileName(at: now, castStartedAt: cast.started)
-                )
-            }
+    /// 合成这一刻的文件写到盘上，返回写在哪：临时目录下自己的那个子目录；以前导出的先删掉，只留写下不到一分钟的
+    /// （见 `DiagnosticsExports`）。那一遍的记录已经不在了的：什么都不写，叫一声 `onCastGone`，把错抛出去。
+    func written(at now: Date, in temporary: URL) throws -> URL {
+        let (bundle, name): (DiagnosticsBundle, String)
+        do {
+            (bundle, name) = try self.bundle(at: now)
+        } catch {
+            onCastGone?()
+            throw error
         }
-        return (
-            DiagnosticsBundle(exportedAt: now, info: info, stores: stores),
-            DiagnosticsBundle.fileName(at: now)
-        )
+        let url = try DiagnosticsExports.location(for: name, in: temporary, now: now)
+        try bundle.encoded().write(to: url, options: .atomic)
+        return url
+    }
+
+    /// 要导出的那一遍此刻还在不在记录里。导出全部的那一种总是在。要把各存储读一遍（记录文件可能有上百 KB）：
+    /// 界面上用下面那个不占主线程的。
+    var castIsRecorded: Bool {
+        guard let cast else { return true }
+        return !cast.presentation.castExport(stores.flatMap { $0.records() }, startedAt: cast.started).isEmpty
+    }
+
+    /// 同 `castIsRecorded`，给界面用：这个函数不归哪个 actor，从主线程上叫它也是换到后台去读。
+    func castIsStillRecorded() async -> Bool { castIsRecorded }
+
+    /// 这一刻导出来的内容和文件名。只导出一遍、而那一遍的记录已经不在了的：抛 `CastRecordsGone`。**不拿全部记录
+    /// 顶替**（早先是这样，为的是不给人一个空文件）：用户点的是「导出本次记录」，全部记录里是别的投屏；要全部
+    /// 由他自己另点「导出全部诊断信息」。
+    func bundle(at now: Date) throws -> (DiagnosticsBundle, String) {
+        guard let cast else {
+            return (
+                DiagnosticsBundle(exportedAt: now, info: info, stores: stores),
+                DiagnosticsBundle.fileName(at: now)
+            )
+        }
+        guard
+            let file = cast.presentation.castExportFile(
+                stores.flatMap { $0.records() }, startedAt: cast.started, info: info, at: now)
+        else { throw CastRecordsGone() }
+        return (file.bundle, file.name)
     }
 }
 
@@ -90,6 +113,53 @@ struct ExportDiagnosticsLink: View {
         ShareLink(item: file, preview: SharePreview(copy.diagnosticsFileTitle)) {
             Label(title, systemImage: "square.and.arrow.up")
         }
+    }
+}
+
+/// 「导出本次记录」那一行。那一遍的记录已经不在了的：换成一句说明，下面跟「导出全部诊断信息」——不替用户
+/// 导出别的东西，要全部由他自己点。
+///
+/// 两处看得出「不在了」：这一行出现时先在后台看一眼；点了分享、系统来要文件的那一刻再看一次（页面开着的工夫
+/// 里记录才被新的覆盖的）。
+struct ExportThisCastRows: View {
+    let file: DiagnosticsFile
+    /// 导出全部的那一份；没有就只写那一句。
+    let everything: DiagnosticsFile?
+    let copy: CastCopy
+    @StateObject private var records = CastRecordsWatch()
+
+    var body: some View {
+        if records.gone {
+            Text(copy.thisCastRecordsGone).font(.subheadline).foregroundStyle(.secondary)
+            if let everything {
+                ExportDiagnosticsLink(file: everything, title: copy.exportAllDiagnostics, copy: copy)
+            }
+        } else {
+            ExportDiagnosticsLink(file: records.watching(file), title: copy.exportThisCast, copy: copy)
+                .task { await records.look(at: file) }
+        }
+    }
+}
+
+/// 一遍投屏的记录还在不在：`ExportThisCastRows` 的那一格状态。
+@MainActor
+final class CastRecordsWatch: ObservableObject {
+    @Published private(set) var gone = false
+
+    /// 这一行出现时看一眼（读各存储的那一下不在主线程上）。
+    func look(at file: DiagnosticsFile) async {
+        if await !file.castIsStillRecorded() { gone = true }
+    }
+
+    /// 同一份文件，系统来要它、发现那一遍的记录不在了时回到这里说一声。
+    func watching(_ file: DiagnosticsFile) -> DiagnosticsFile {
+        var file = file
+        file.onCastGone = { [weak self] in
+            // 另起的任务（照 Tools/ci/tasks-baseline.txt 开头那三条看过）：① 它只把「不在了」这一格立起来，没有
+            // 可取消的事；② 句柄不留：一句话就办完；③ 叫几回都是立同一格，这一行没了（self 已释放）就不做。
+            Task { @MainActor in self?.gone = true }
+        }
+        return file
     }
 }
 #endif

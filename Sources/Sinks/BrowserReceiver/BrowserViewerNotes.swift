@@ -39,6 +39,10 @@ struct ViewerReportState: Equatable {
     /// 按帧到的间隔算屏上最多画得下几帧（见 `BrowserWire.ViewerReport.framesFit`）；老页面不报是 nil。
     /// 不会比收到的多。
     var fit: Int?
+    /// 画了几帧、其中上屏了几帧（见 `BrowserWire.ViewerReport.framesDrawn`）；老页面不报是 nil。画了的不会比
+    /// 收到的多，上屏的不会比画了的多。
+    var drawn: Int?
+    var presented: Int?
     /// 声音：`running` / `suspended`（等用户点一下）/ `none`；别的词是 `other`。
     var audio: String
     var errors: Int
@@ -53,6 +57,8 @@ struct ViewerReportState: Equatable {
         received = Self.clamp(report.framesReceived, upTo: 1_000_000_000)
         shown = Self.clamp(report.framesShown, upTo: 1_000_000_000)
         if let reported = report.framesFit { fit = Self.clamp(reported, upTo: received) }
+        if let reported = report.framesDrawn { drawn = Self.clamp(reported, upTo: received) }
+        if let reported = report.framesPresented { presented = Self.clamp(reported, upTo: drawn ?? received) }
         audio = Self.word(report.audio, among: ["running", "suspended", "none"])
         errors = Self.clamp(report.errorCount, upTo: 1_000_000)
     }
@@ -86,6 +92,8 @@ struct ViewerReportState: Equatable {
                 "received": "\(received)", "shown": "\(shown)", "audio": audio, "errors": "\(errors)",
             ])
         if let fit { note.fields.append(.init("fit", "\(fit)")) }
+        if let drawn { note.fields.append(.init("drawn", "\(drawn)")) }
+        if let presented { note.fields.append(.init("presented", "\(presented)")) }
         return note
     }
 
@@ -123,12 +131,16 @@ struct ViewerReportTrace {
         var received: Int
         var shown: Int
         var fit: Int?
+        var drawn: Int?
+        var presented: Int?
         var decoder: String
     }
 
     /// 这一份要不要记。要记的话算进已记的笔数里。
     mutating func shouldNote(_ state: ViewerReportState) -> Bool {
-        latest = Latest(received: state.received, shown: state.shown, fit: state.fit, decoder: state.decoder)
+        latest = Latest(
+            received: state.received, shown: state.shown, fit: state.fit, drawn: state.drawn,
+            presented: state.presented, decoder: state.decoder)
         let signature = state.signature
         guard signature != last, noted < Self.limit else { return false }
         last = signature

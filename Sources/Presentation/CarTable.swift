@@ -176,26 +176,34 @@ extension CastPresentation {
 
         let asking: Bool = { if case .working? = connection { return true } else { return false } }()
         let heard: Bool = { if case .heard? = connection { return true } else { return false } }()
-        let busy = snapshot.session != nil || asking
+        let busy = snapshot.session != nil || asking || snapshot.homeWait?.state == .waiting
         let searched = Self.carTableCanSayNotFound(snapshot, connection: connection, bluetooth: bluetooth)
         // 蓝牙关着：上次用的那一台那一行说出来。没允许的那一种不在这一行说——表下面另有带箭头的一行
         // （`BluetoothCarHome.bluetoothPermission`），一屏不说两遍。
         let why: String? = bluetooth == .off ? copy.bluetoothIsOff : nil
 
-        // 原来那一套里并进最前面那一组的那一行（网络上发现的车机正经蓝牙要热点、没要到）：那一组说的就是它。
-        let kept = Set(rows.map(\.id))
-        let absorbed = home.rows.map(\.id).filter { !kept.contains($0) }
-        // 一台车在原来那一套里自己那一行是哪一行。
-        let rowID = { (car: CarEntry) -> String? in
+        // 一台车换址时，旧地址可能已由另一台占用。投屏行跟着本次操作，普通行只认清单里这台车的
+        // 发现记录。两行的 id 可能恰好相同，不能再按地址取第一行或一次消费同址的所有行。
+        func owns(_ row: CastHomeRow, car: CarEntry) -> Bool {
             switch car.activity {
-            case .joiningHotspot, .locating, .session: return snapshot.session?.peer.id
-            case .retrying: return snapshot.autoRetry?.peer.id
-            case .awaited: return snapshot.awaitedReceiver?.peer.id
+            case .joiningHotspot, .locating, .session:
+                return row.action == .stop && row.id == home.liveStatsRowID
+            case .retrying:
+                return snapshot.autoRetry != nil && row.action == .stop && row.state == .busy
+            case .awaited:
+                return row.id == snapshot.homeWait?.homeRowID
             case .ended(let ending):
-                if case .cast = ending.cause, snapshot.lastFailure != nil { return snapshot.failedPeer?.id }
-                return car.receiver?.peer.id
-            case .none, .bluetooth: return car.receiver?.peer.id
+                if case .cast = ending.cause, snapshot.lastFailure != nil, snapshot.homeWait == nil {
+                    return row.state == .failed
+                }
+            case .none, .bluetooth: break
             }
+            guard let peer = car.receiver?.peer, let listed = row.receiver?.peer else { return false }
+            return peer.sinkID == listed.sinkID && peer.id == listed.id && peer.identity == listed.identity
+        }
+        // 被蓝牙入口吸收的行还可能属于另一台，按完整的发现记录归还。
+        let absorbed = home.rows.filter { original in
+            !rows.contains { $0.id == original.id && $0.receiver?.peer == original.receiver?.peer }
         }
         // 没有哪一台记着的车机是它的主的那一次（手填热点去连的，没找到车机）留下的暂定那一行：原来那一套把它并进
         // 替上次用的那一台说话的那一组——以为要的就是上次那一台，「重试」连的也是它。清单说了不是：那一行还回去
@@ -203,7 +211,7 @@ extension CastPresentation {
         let leftoverIsNobodys =
             standsForLastCar
             && cars.contains { car in
-                !car.remembered && car.receiver == nil && (rowID(car).map(absorbed.contains) ?? false)
+                !car.remembered && car.receiver == nil && absorbed.contains { owns($0, car: car) }
             }
         let card = leftoverIsNobodys ? nil : card
         let standsForLastCar = standsForLastCar && !leftoverIsNobodys
@@ -233,7 +241,7 @@ extension CastPresentation {
         let owner: CarEntry? = {
             guard let card else { return nil }
             if let askedCar { return askedCar }
-            if let car = cars.first(where: { rowID($0).map(absorbed.contains) ?? false }) { return car }
+            if let car = cars.first(where: { car in absorbed.contains { owns($0, car: car) } }) { return car }
             if standsForLastCar { return cars.first { $0.remembered && $0.isLastUsed } }
             if card.action == .start, card.state == .idle {
                 return cars.first { Self.carHeardIsAttributed(to: $0, among: cars) }
@@ -244,9 +252,9 @@ extension CastPresentation {
         // 原来那一套会把清单里唯一的那一台并进那一组（以为要热点的是它）。说的是用户点的另一台时，把那一行还回去；
         // 那一组正办着的话它的「开始投屏」「重试」照一次只办一台灰着。
         var rows = rows
-        if leftoverIsNobodys { rows += home.rows.filter { absorbed.contains($0.id) } }
+        if leftoverIsNobodys { rows += absorbed }
         if askedCar != nil {
-            for row in home.rows where absorbed.contains(row.id) {
+            for row in absorbed {
                 let waits: Bool = {
                     guard card?.action == .stop else { return false }
                     switch row.action {
@@ -264,9 +272,10 @@ extension CastPresentation {
         }
 
         var groups: [(group: CarTableGroup, saysNotFound: Bool)] = []
-        var used: Set<String> = []
+        var used: Set<Int> = []
         for car in cars {
             let name = carName(car)
+            let index = rows.indices.first { !used.contains($0) && owns(rows[$0], car: car) }
             if let owner, owner.id == car.id, let card {
                 // 没在办的那几种照这张表自己的说法（蓝牙已发现 / 未发现 / 已连接车机热点…）；办着、没成的照那一组的。
                 // 说了「未找到车机」之后蓝牙听到了它：那一句不再是真话，翻回「蓝牙已发现」和「开始投屏」。
@@ -310,11 +319,12 @@ extension CastPresentation {
                     }
                     groups.append((group(car, named), false))
                 }
-                if let id = rowID(car) { used.insert(id) }
+                if let index { used.insert(index) }
                 continue
             }
-            if let id = rowID(car), let row = rows.first(where: { $0.id == id }) {
-                used.insert(id)
+            if let index {
+                let row = rows[index]
+                used.insert(index)
                 // 没记过的那一项、说的是经蓝牙要到热点去连而没成的那一次（占着暂定的那一行：没有地址，照那一行
                 // 自己的画法只有灰着的「开始投屏」）：给「重试」，走按车机开投的入口、带这一项的标识——控制器认得
                 // 出它说的是哪一次，再经蓝牙向车机要一遍，蓝牙里此刻没听到车机也去（`CastController.cast(toCar:)`）。
@@ -372,8 +382,11 @@ extension CastPresentation {
             let idle = idleCard(car, name: name, heard: heardIt, searched: searched, why: why, busy: busy)
             groups.append((group(car, idle.card), idle.saysNotFound))
         }
-        // 原来那一套里还有、清单里却对不上哪一台的行（不该有；有的话照旧画，不丢）。
-        for row in rows where !used.contains(row.id) {
+        // 同车两个地址的广播短暂重叠时，清单只列一台。没法按身份归并的仍然照旧保留。
+        let represented = Set(used.compactMap { index in rows[index].receiver?.peer.identity })
+        for index in rows.indices where !used.contains(index) {
+            let row = rows[index]
+            if let identity = row.receiver?.peer.identity, represented.contains(identity) { continue }
             groups.append((CarTableGroup(id: row.id, body: .row(row), found: false), false))
         }
 

@@ -102,7 +102,8 @@ final class CarDataRealStoresIntegrationTests: XCTestCase {
     }
 
     /// 真实 `CarWiFiVault` 遇到钥匙串删除报错：
-    /// 1. 全清不吞错、写新号 + 记待补清，二次启动不重清用户新改设置，三次恢复后补清干净；
+    /// 1. 全清不吞错（结果里写着那一项没删掉）、写新号、热点换一代：旧的当场读不到，不记待补清；之后的启动
+    ///    不重清用户新改的设置，也不动他新存的热点；
     /// 2. 删除车机返回 false、其余数据不动。
     func testRealCarWiFiVaultDeleteFailuresAreNeverSwallowed() async throws {
         let store = InMemoryKeyValueStore()
@@ -113,25 +114,30 @@ final class CarDataRealStoresIntegrationTests: XCTestCase {
         ReceiverMemory(store: store).remember(Self.carA)
         shelf.failsDeletes = true
 
+        // 全清时钥匙串那一整项删不掉：热点换了一代，旧的当场读不到，算清了；没删掉这件事写在结果里，不记「待补清」
+        // （原来记下来、下次启动整项再删一遍——这当中新存的热点跟着一起没了）。
         let first = await AppDataSchema.resetIfNeeded(store: store, carWiFi: vault)
-        XCTAssertFalse(first.succeeded)
-        XCTAssertEqual(first.failed, [.carWiFi])
+        XCTAssertTrue(first.succeeded)
+        XCTAssertEqual(first.cleared, AppDataSchema.Category.allCases)
+        XCTAssertEqual(first.left, [.carWiFi], "没删掉不吞")
         XCTAssertEqual(AppDataSchema.storedVersion(in: store), AppDataSchema.currentVersion)
-        XCTAssertEqual(AppDataSchema.pendingRetries(in: store), [.carWiFi])
-        XCTAssertNotNil(try vault.credentials(for: keyA))
+        XCTAssertEqual(AppDataSchema.pendingRetries(in: store), [])
+        XCTAssertNil(try vault.credentials(for: keyA), "旧的读不到了")
 
-        // 用户修改设置后再次启动，钥匙串仍报错：只补清 carWiFi，不重清设置。
+        // 用户改了设置、给这台车重新存了热点后再次启动，钥匙串仍报错：什么都不清，设置和新存的热点都在。
         store.set(Data("user-setting".utf8), forKey: "castlink.settings")
+        try vault.save(networkName: Self.hotspotA, password: "password-a-456", for: keyA)
         let second = await AppDataSchema.resetIfNeeded(store: store, carWiFi: vault)
-        XCTAssertFalse(second.succeeded)
+        XCTAssertFalse(second.didReset)
         XCTAssertEqual(store.data(forKey: "castlink.settings"), Data("user-setting".utf8))
+        XCTAssertEqual(try vault.credentials(for: keyA)?.password, "password-a-456")
 
-        // 钥匙串恢复后再次启动：补清成功。
+        // 钥匙串恢复后再次启动：新存的还在。
         shelf.failsDeletes = false
         let third = await AppDataSchema.resetIfNeeded(store: store, carWiFi: vault)
         XCTAssertTrue(third.succeeded)
         XCTAssertEqual(AppDataSchema.pendingRetries(in: store), [])
-        XCTAssertNil(try vault.credentials(for: keyA))
+        XCTAssertEqual(try vault.credentials(for: keyA)?.password, "password-a-456")
         XCTAssertEqual(store.data(forKey: "castlink.settings"), Data("user-setting".utf8))
 
         // 删车机时真实 CarWiFiVault 删除抛错：返回 false、数据不动。

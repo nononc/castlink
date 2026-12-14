@@ -511,6 +511,29 @@ final class CastHistoryTests: XCTestCase {
         XCTAssertNil(rows["网络断开"], "监听没报过断：没有这一行")
     }
 
+    /// 等一台车机时替它试的那一行握上手不是它、当场拆掉的那一次（`cast.end cause=withdrawn
+    /// why=another_receiver`）：不算失败，「结束」那一行写「开始前已取消」，不把原因的字原样摆出来。
+    func testACastDroppedBecauseAnotherCarAnsweredReadsAsCanceledBeforeStarting() throws {
+        let dropped =
+            castStart(at: 0) + [
+                note(
+                    "cast.end", at: 1,
+                    [
+                        ("n", "1"), ("cause", "withdrawn"), ("why", "another_receiver"), ("frames", "0"),
+                        ("afterMs", "900"),
+                    ])
+            ]
+        for (copy, expected) in [
+            (chinese, "开始前已取消"), (CastPresentation(copy: .english), "Canceled before starting"),
+        ] {
+            let entry = try XCTUnwrap(copy.castHistory(dropped, now: start + 60, timeZone: utc).first)
+            XCTAssertFalse(entry.failed)
+            XCTAssertTrue(entry.detail.rows.contains { $0.value == expected }, "\(entry.detail.rows)")
+            XCTAssertFalse(entry.detail.rows.contains { $0.value.contains("another_receiver") })
+            XCTAssertFalse(entry.detail.summary.contains("withdrawn"), entry.detail.summary)
+        }
+    }
+
     /// 和车机断开后等了 2 分钟没连回来，自动收掉：不算失败，「结束」那一行说为什么。
     func testACastTheCarNeverCameBackToEndsWithoutFailing() throws {
         let ended =

@@ -6,7 +6,8 @@ import VideoFraming
 ///
 /// 流程：连接后发 `hello`；收到客户端 `ready`（带它选的解码路径）
 /// 后才开始下发媒体，并向内容源要一个关键帧；`ping{t0}` 回 `pong{t0,s}`；`touches` 经 `TouchTracker`
-/// 推导相位成 `InputEvent`。
+/// 推导相位成 `InputEvent`——这位观众屏上没有新画面时（关键帧还没给它、它在等关键帧）的触摸不转，
+/// 见 `handleTouches`。
 ///
 /// 两条视频路径，由浏览器在 `ready.decoder` 里选：
 /// - `webcodecs`：Annex-B 直传（操作码 1/2），浏览器用 WebCodecs 解。
@@ -90,6 +91,11 @@ public actor BrowserReceiverSession {
     /// 对外可见的会话统计，便于测试断言。
     public private(set) var readyReceived = false
     public private(set) var pongsSent = 0
+    /// 没转给内容源的触点消息数：来的时候这位观众屏上没有新画面，或者那一下是没有新画面时按下的
+    /// （见 `handleTouches`）。
+    private(set) var touchesIgnored = 0
+    /// 这位观众此刻按着的那一下不算数（没有新画面时按下的，或者按着的当口画面没了）：到它全抬起来为止都不转。
+    private var gestureIgnored = false
     /// 进入拥塞的次数。
     public var congestionEpisodes: Int { gate.episodes }
     /// 放进这个观众发送队列的媒体消息数（画面和声音；不等于它收到的——排着没发出去的不算少）。
@@ -244,7 +250,9 @@ public actor BrowserReceiverSession {
                 do {
                     try await channel.send(message)
                 } catch {
-                    // 发不出去说明连接已经坏了：关掉它，让下面的读循环随之结束。
+                    // 发不出去说明连接已经坏了：关掉它，让下面的读循环随之结束。没写成的这一条是画面的话
+                    // 记进「没给到」（不算已发送）。
+                    outbox.sendFailed()
                     outbox.close()
                     await channel.close()
                     return
@@ -371,6 +379,7 @@ public actor BrowserReceiverSession {
             // 中间丢过帧，得从关键帧重新接上。为它去要的那一下不在这里（见 `deliver`）：手上这一帧就是关键帧的
             // 不用要，离上一次为它要还不到点的先不要。
             awaitingKeyframe = true
+            releaseTheGestureInFlight()
             congestedKeyframeOwed = true
             catchingUp = true
             if !congestedKeyframeIsDue(now: nowMicros()) { congestedKeyframesHeld += 1 }
@@ -440,6 +449,7 @@ public actor BrowserReceiverSession {
         }
         // 码流之后若换回能播的编码：从关键帧重新起，并重新告知格式（页面收到 format 才撤掉提示）。
         awaitingKeyframe = true
+        releaseTheGestureInFlight()
         packager = nil
         announcedCodec = ""
         return false
@@ -596,6 +606,43 @@ public actor BrowserReceiverSession {
     /// 当前时钟偏移（微秒），无样本时 nil。
     public var clockOffsetMicros: Double? { clock.offsetMicros }
 
+    /// 这位观众屏上此刻有没有新画面：说过「准备好了」，而且关键帧已经给了它（没在等关键帧）。刚连上、页面
+    /// 换了解码器、收不动之后丢过帧在等关键帧、它播不了这路编码的时候都没有——它屏上是旧图，或者一片空白。
+    private var viewerHasAFreshPicture: Bool { readyReceived && !awaitingKeyframe }
+
+    /// 页面报来一次触点（滚轮在页面上也是折成触点报的）。
+    ///
+    /// **没有新画面时的触摸不转给内容源**：转了就是在手机上点了一下，点的是人没看见的地方（恢复画面的那一
+    /// 会儿他看着的是旧图）。这一头自己拦，不靠页面自觉——旧版页面、别的客户端都管得住。
+    /// - 没有新画面时按下的那一下从头到尾不算：按着的当口画面来了也不算（他按下去时看到的不是这一幅），到
+    ///   全抬起来（报来的触点是空的）之后的下一下才算。
+    /// - 只拦触点。`ready`、`report`、`ping` 照常办：画面多大跟着观众的窗口走的时候，要先收到它们才出得了
+    ///   第一幅画面。
+    private func handleTouches(_ points: [BrowserWire.Touch]) {
+        if points.isEmpty {
+            // 全抬起来了：正转着的那一下照常收尾；不算数的那一下到此为止。
+            gestureIgnored = false
+            for event in tracker.update(points) { inputContinuation.yield(event) }
+            return
+        }
+        guard !gestureIgnored, viewerHasAFreshPicture else {
+            releaseTheGestureInFlight()
+            gestureIgnored = true
+            touchesIgnored += 1
+            return
+        }
+        for event in tracker.update(points) { inputContinuation.yield(event) }
+    }
+
+    /// 这位观众屏上的画面没了（见 `viewerHasAFreshPicture`）：它还按着的手指当场取消，这一下到全抬起来为止
+    /// 都不再转。每一处把 `awaitingKeyframe` 立起来的地方都叫一声。
+    private func releaseTheGestureInFlight() {
+        let cancelled = tracker.cancel()
+        guard !cancelled.isEmpty else { return }
+        gestureIgnored = true
+        for event in cancelled { inputContinuation.yield(event) }
+    }
+
     private func handle(_ message: BrowserMessage) {
         guard case .text(let data) = message else { return }  // 浏览器→手机只发文本控制
         guard let inbound = try? BrowserWire.decodeControl(data) else { return }
@@ -611,6 +658,7 @@ public actor BrowserReceiverSession {
             // 对方是个全新的解码器：重新从关键帧起、MSE 重新发 init 段。它之前欠着的关键帧不用再记（下面按
             // 「新来的」给它接上）。
             awaitingKeyframe = true
+            releaseTheGestureInFlight()
             congestedKeyframeOwed = false
             catchingUp = false
             packager = nil
@@ -654,7 +702,7 @@ public actor BrowserReceiverSession {
             enqueue(.text(BrowserWire.encodePong(t0: t0, serverMicros: nowMicros())))
             pongsSent += 1
         case .touches(let points):
-            for event in tracker.update(points) { inputContinuation.yield(event) }
+            handleTouches(points)
         case .report(let report):
             if let view = report.viewPixels {
                 onView?(BrowserWire.ViewPixels(width: view.width, height: view.height))

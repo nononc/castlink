@@ -913,7 +913,7 @@ private final class ReinviteLoop: @unchecked Sendable {
 /// 车机一帧）。超限由 TCP 背压自然挡住。长时间无帧时按 `holdNanos` 回一个空帧保活（车机据此
 /// 等待约 30ms 再拉），避免把车机拉帧读循环永久挂住。
 ///
-/// **保序**：往视频通道写的只有 `pump()` 一处，且任一时刻至多一轮在跑（见该方法的说明）。
+/// **保序**：往一条视频连接上写的只有它的写任务一个（见 `MediaChannel.startWriter`）。
 /// 待发队列到此刻为止没送到车机的帧，分开记的几个累计数。
 ///
 /// 读法：`jumps` 涨、`clears` 不涨，是车机一时取得慢、队里正好排着更新的关键帧，画面跳了一下但没停；
@@ -958,7 +958,9 @@ final class PullCounters: @unchecked Sendable {
     private var notes: (any DiagnosticNotes)?
     private var firstAnswerAt: Int64?
     private var marksPassed = 0
+    /// 写成了的画面幅数、写失败的画面幅数（见 `sentPicture`、`pictureNotWritten`）。
     private var picturesSent = 0
+    private var writesFailed = 0
     private var queueHeadAt: Int64?
     private var hitches = Hitches()
     /// 上一次记「卡了几下」时的两个累计数：没有新的就不再记。
@@ -1099,6 +1101,8 @@ final class PullCounters: @unchecked Sendable {
             let afterMillis: Int64
             let stats: SinkPullStats
             let losses: QueueLosses
+            let written: Int
+            let writeFailed: Int
             let hitches: Hitches?
         }
         let due = lock.withLock { () -> Due? in
@@ -1116,7 +1120,7 @@ final class PullCounters: @unchecked Sendable {
             while at - first >= Self.progressMark(after: marksPassed) { marksPassed += 1 }
             return Due(
                 notes: notes, afterMillis: (at - first) / 1_000_000, stats: stats, losses: losses,
-                hitches: hitchesToNoteLocked())
+                written: picturesSent, writeFailed: writesFailed, hitches: hitchesToNoteLocked())
         }
         guard let due else { return }
         // 进度那一笔之后紧跟着：这一段里卡过、顿过的。
@@ -1129,6 +1133,7 @@ final class PullCounters: @unchecked Sendable {
                 "empty": "\(due.stats.emptyPulls)", "avgWaitMillis": String(format: "%.1f", average),
                 "dropped": "\(due.losses.dropped)", "jumps": "\(due.losses.jumps)",
                 "clears": "\(due.losses.clears)", "skipped": "\(due.losses.skipped)",
+                "written": "\(due.written)", "writeFailed": "\(due.writeFailed)",
             ])
     }
 
@@ -1179,9 +1184,14 @@ final class PullCounters: @unchecked Sendable {
 
     var snapshot: SinkPullStats { lock.withLock { stats } }
     var lossesSnapshot: QueueLosses { lock.withLock { losses } }
+    /// 写成了的、写失败的画面各几幅。
+    var writes: (written: Int, failed: Int) { lock.withLock { (picturesSent, writesFailed) } }
 
-    /// 往视频口上发了一幅画面（空帧不算）。
+    /// 往视频口上写成了一幅画面（空帧不算）：那一下发送返回了才叫。
     func sentPicture() { lock.withLock { picturesSent += 1 } }
+
+    /// 往视频口上写一幅画面没写成（连接坏了）：不算已发送，算没送到。
+    func pictureNotWritten() { lock.withLock { writesFailed += 1 } }
 
     /// 待发队列里最旧的一帧是什么时刻入队的（队空着是 nil）。队头换了就报过来。
     func queueHead(_ enqueuedAt: Int64?) { lock.withLock { queueHeadAt = enqueuedAt } }
@@ -1189,9 +1199,10 @@ final class PullCounters: @unchecked Sendable {
     /// 此刻的几样数，给界面上的实时状态看：这条会话累计发了几幅、没送到几幅、整队清空过几次，和队里最旧
     /// 的一帧已经等了多久。读它不等人（只拿一下这把锁）。
     struct Live: Equatable {
+        /// 写成了的画面幅数（正写着的、写失败的不算）。
         var picturesSent = 0
-        /// 没送到接收端的：积压、滞留清掉的（整队清空和跳到关键帧时丢的都在里面），加上等关键帧时到了又
-        /// 用不上、当场扔掉的。
+        /// 没送到接收端的：积压、滞留清掉的（整队清空和跳到关键帧时丢的都在里面），等关键帧时到了又
+        /// 用不上、当场扔掉的，加上往线上写失败的。
         var notDelivered = 0
         var clears = 0
         var backlogMillis = 0
@@ -1206,7 +1217,7 @@ final class PullCounters: @unchecked Sendable {
     func live(at now: Int64) -> Live {
         lock.withLock {
             Live(
-                picturesSent: picturesSent, notDelivered: losses.dropped + losses.skipped,
+                picturesSent: picturesSent, notDelivered: losses.dropped + losses.skipped + writesFailed,
                 clears: losses.clears,
                 backlogMillis: queueHeadAt.map { Int(max(now - $0, 0) / 1_000_000) } ?? 0)
         }
@@ -1244,10 +1255,19 @@ actor MediaChannel {
     private var livenessTask: Task<Void, Never>?
     /// 每起或每取消一个保活定时器加一；定时器醒来时凭它确认自己仍是当前这一个。
     private var livenessEpoch = 0
-    /// 保活已到点、欠车机一个空帧（由 `pump()` 在轮到它时决定发不发）。
+    /// 保活已到点、欠车机一个空帧（由写任务在轮到它时决定发不发）。
     private var emptyFrameDue = false
-    /// 有一轮 `pump()` 正在跑（可能正挂在 `send` 上）。
-    private var pumping = false
+    /// 往这条视频连接上写的那个任务，和叫醒它的口子：每接一条视频连接起一个，**只有它调 `transport.send`**
+    /// （见 `startWriter`）。入队、车机来拉、保活到点都只是叫它一声（`kick`），不等它写完。
+    private var writer: Task<Void, Never>?
+    private var wake: AsyncStream<Void>.Continuation?
+    /// 现在这个写任务是第几个（每接一条连接、每放下一条、收尾各加一）：写任务每写完一下凭它认「我还是不是
+    /// 当前的那个」，不是了就什么都不再碰。
+    private var writerNumber = 0
+    /// 叫过写任务几声、它办完了几声；它在这条连接上写不动、自己退出了没有（见 `writerIsIdle`）。
+    private var kicks = 0
+    private var kicksHandled = 0
+    private var writerGaveUp = false
     /// 接收端每换一次画面尺寸加一（由会话给）。比它旧的帧是按上一个尺寸放行的，不再收。
     private var formatEpoch = 0
     /// 到了、还没答的拉帧请求各是什么时刻到的（按先后）。提前发出去的帧对应的请求不进这里。
@@ -1261,7 +1281,8 @@ actor MediaChannel {
     private var closed = false
     /// 内容源上一幅是什么时刻交来的。视频口没了就忘掉（见 `detach`）。
     private var lastPictureFromSourceAt: Int64?
-    /// 往线上写画面花掉的时间累计、正在写的那一下是什么时刻开始的、送出去了几幅画面（空帧不算）。
+    /// 往线上写画面花掉的时间累计、正在写的那一下是什么时刻开始的、从队里取出来交给线上几幅画面（空帧不算；
+    /// 量的是取的快慢，写没写成不管——给人看的「已发送」在 `PullCounters` 那里，写成了才记）。
     /// 写占了一半以上的时间肯定是链路带不走；反过来不成立——真 TCP 上系统的发送缓冲把写都吸走了，链路再窄
     /// 写也几乎不花时间（见 `PaceEvidence`）。
     private var sendBusyNanos: Int64 = 0
@@ -1344,21 +1365,33 @@ actor MediaChannel {
         stamp: @escaping @Sendable () -> Int64 = { 0 }
     ) async {
         guard !closed else { return }
+        stopWriter()
         self.transport = transport
         self.link = link
         self.keyframeSink = keyframeSink
         self.flow = flow
         self.stamp = stamp
-        await pump()
+        startWriter(on: transport)
+        kick()
     }
 
-    /// 源产出一帧：入队并尝试推送（可领先车机 prefetch 帧）。
-    /// 已有一轮推送在跑时入队即返回，不等这一帧上线。
+    deinit {
+        wake?.finish()
+        writer?.cancel()
+        livenessTask?.cancel()
+    }
+
+    /// 源产出一帧：入队，叫写任务一声（可领先车机 prefetch 帧）。**入队即返回，不等这一帧上线**——往线上写
+    /// 可能卡很久（链路不好、车机不收），等它的话调用方（编排器的发帧循环）跟着卡，排在后面的声音一包也过
+    /// 不去。积压由队列自己管（队深、滞留多久，见 `MediaRecoveryQueue`）。
     ///
     /// - Parameter formatEpoch: 这一帧是按第几个画面尺寸放行的（见 `discardQueued`）。
     func enqueue(_ data: Data, keyframe: Bool, formatEpoch epoch: Int = 0) async {
         // 放行之后、入队之前接收端换了尺寸：这一帧是旧尺寸的，和清掉的那些一样不要。
         guard epoch >= formatEpoch else { return }
+        // 这条连接上一次发送失败过（它不可用了，还没被放下）：帧来了也不排——排了也没人发，只会排满、清队、
+        // 白向源要关键帧。等它被放下、车机连一条新的来，从关键帧接上。
+        guard !writerGaveUp else { return }
         let at = now()
         if let last = lastPictureFromSourceAt { counters?.sourceGap(at - last) }
         lastPictureFromSourceAt = at
@@ -1367,7 +1400,7 @@ actor MediaChannel {
         }
         reportLossesIfChanged()
         reportQueueHeadIfChanged()
-        await pump()
+        kick()
     }
 
     /// 重连补帧：把上一个关键帧立刻推给车机（车机先解出上一帧画面，不黑屏干等新 IDR），
@@ -1390,7 +1423,7 @@ actor MediaChannel {
         core.enqueue(Queued(data: keyframe, keyframe: true), keyframe: true, nowNanos: now())
         core.beginWaitingForKeyframe()
         reportQueueHeadIfChanged()
-        await pump()
+        kick()
         return true
     }
 
@@ -1406,7 +1439,7 @@ actor MediaChannel {
         }
         credit += 1
         flow?(credit <= 0, arrived)
-        await pump()
+        kick()
         scheduleLivenessIfWaiting()
     }
 
@@ -1416,8 +1449,13 @@ actor MediaChannel {
     /// 收尾和「车机新连上一条视频口」会前后脚：新连接在会话的锁里记下了、还没接到这条通道上，会话就收了
     /// 尾，把那条连接交出去留着晚点关（留着的这段时间里不许往上写：断着网去写，系统会把连接废掉），或者
     /// 当场关掉。接着那一头走到 `attach`，要是还认，这条通道就又握着那条连接，下一帧会写上去。
-    func close() {
+    ///
+    /// **返回时写任务已经退出**：它正卡在一次发送里的话，等那一下放手（取消它之后传输最多再等一个宽限）。
+    /// 收尾接下来要处置这条连接（关掉，或者留着晚点关），那时不能还有一次写在途。
+    func close() async {
         closed = true
+        let finishing = writer
+        stopWriter()
         cancelLiveness()
         giveUpOnWhatIsOnTheWay()
         transport = nil
@@ -1425,6 +1463,7 @@ actor MediaChannel {
             reportedBackpressure = false
             onBackpressure?(false)
         }
+        await finishing?.value
     }
 
     /// 这条视频口到此为止：交出去、接收端还没回头来要下一个的那几个单元不会再有回音了。最早的那个是画面
@@ -1443,6 +1482,7 @@ actor MediaChannel {
     ///   收尾得晚（车机切走又马上切回来时会碰到），不能把新接上的那条放下。不给就是放下当前这条。
     func detach(link closed: Int? = nil) {
         if let closed, closed < link { return }
+        stopWriter()
         cancelLiveness()
         transport = nil
         credit = 0
@@ -1476,26 +1516,91 @@ actor MediaChannel {
 
     // MARK: - 私有
 
-    /// 把此刻该上线的东西按序发给车机。本通道**只有这里**调用 `transport.send`，且任一时刻至多一轮在跑。
+    /// 给刚接上的这条视频连接起一个写任务：它等着被叫（`kick`），每被叫一次把此刻该上线的都按序发出去
+    /// （`writeWhatIsDue`）。**这条连接上只有它调 `transport.send`**，所以同一条连接上任一时刻至多一次发送在途，
+    /// 增量帧不会乱序（两次发送并发时谁先上线不确定，乱序即车机花屏）。
     ///
-    /// actor 在 `await` 上会放行别的调用：`send` 挂起期间，车机的 0x72、源的下一帧、保活定时器都能进来。
-    /// 若它们各自出队各自发，两次 `send` 就并发了——各自跳到线程池上执行，谁先上线不确定，
-    /// 增量帧乱序即车机花屏。所以已有一轮在跑时后来者直接返回；在跑的这一轮每次 `send` 回来都重读
-    /// 队列、信用和传输，期间新到的帧与 0x72 由它接着发。
-    private func pump() async {
-        guard !pumping else { return }
-        pumping = true
-        defer { pumping = false }
-        while let transport, let unit = nextWireUnit() {
+    /// 写不放在调用方身上（原来是谁碰上谁写：入队的、车机来拉的、保活到点的）：发这一下可能卡很久，
+    /// - 卡在入队的那一位身上，编排器的发帧循环跟着卡，声音排在后面过不去；
+    /// - 卡着的时候车机换了一条视频连接，新连接上入队的、来拉的都碰上「有一轮正在发」各自返回；那一轮等到
+    ///   失败回来就收工，新连接上的头一幅要等内容源的下一帧来才发——画面不动时下一帧可能很久不来。
+    ///
+    /// 换连接、放下连接、收尾时这个任务被取消（卡着的那次发送随之放手），新接上的连接另起一个。
+    private func startWriter(on transport: any Transport) {
+        let (wakeups, continuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        wake = continuation
+        writerNumber += 1
+        writerGaveUp = false
+        kicksHandled = kicks
+        let number = writerNumber
+        // 另起的任务（照 Tools/ci/tasks-baseline.txt 开头那三条看过）：① 句柄留在 `writer` 里，换连接、放下
+        // 连接、收尾时取消（`stopWriter`），通道自己没了也取消（`deinit`）；② 被取消时叫醒它的那条流结束、
+        // 正卡着的发送放手，它随即退出；③ 每写完一下先对 `number`：不是当前的那个了，什么都不再碰。
+        writer = Task { [weak self] in
+            for await _ in wakeups {
+                guard await self?.writeWhatIsDue(on: transport, as: number) == true else { break }
+            }
+        }
+    }
+
+    /// 写任务到此为止（换连接、放下连接、收尾）：不再叫它，取消它——正卡着的那次发送随之放手。它手上那一下
+    /// 回来时凭 `writerNumber` 知道自己不是当前的了，什么都不再碰。
+    private func stopWriter() {
+        wake?.finish()
+        wake = nil
+        writer?.cancel()
+        writer = nil
+        writerNumber += 1
+        sendBeganAt = nil
+    }
+
+    /// 叫写任务一声：有东西该上线了（入队了、车机来拉了、保活到点了）。不等它写。叫的时候它正写着也不丢：
+    /// 这一声留着，它写完手上的回头再看一遍。
+    private func kick() {
+        guard let wake else { return }
+        kicks += 1
+        wake.yield(())
+    }
+
+    /// 写任务此刻闲着：叫它的那几声都办完了，手上没有哪一次发送在途。没接着连接、它在这条连接上写不动退出了
+    /// 的也算（再等也不会有东西上线）。
+    ///
+    /// **给用例用**：往线上写不在调用方身上，入队、来拉都当场返回；要照线上的东西断言的用例先等到这里。
+    var writerIsIdle: Bool {
+        wake == nil || writerGaveUp || (sendBeganAt == nil && kicksHandled == kicks)
+    }
+
+    /// 写任务被叫了一声：把此刻该上线的东西按序发给车机，直到没有可发的。每发完一下都重读队列和信用，
+    /// 这期间新到的帧与 0x72 接着发。
+    ///
+    /// - Returns: 还接着等下一声叫（true）；这条连接写不动了、或者已经不是当前的写任务（false）。
+    private func writeWhatIsDue(on transport: any Transport, as number: Int) async -> Bool {
+        while number == writerNumber, let unit = nextWireUnit() {
             // 信用在 `nextWireUnit` 里已经扣过：这里报的就是这次应答交出去之后的状态。
             flow?(credit <= 0, stamp())
             let began = now()
             sendBeganAt = began
-            let sent = (try? await transport.send(unit)) != nil
+            let sent = (try? await transport.send(unit.data)) != nil
+            // 给人看的「已发送」数的是写成了的：这一下返回了才记，写失败的记进「没送到」。这条会话的账，
+            // 换没换连接都记（旧连接上卡着的那一幅后来写成、写失败，也各算各的）。
+            if unit.picture {
+                if sent { counters?.sentPicture() } else { counters?.pictureNotWritten() }
+            }
+            // 发这一下的工夫里换了连接、收了尾：这一下是旧连接上的，下面这几样账不归现在记。
+            guard number == writerNumber else { return false }
             sendBusyNanos += max(now() - began, 0)
             sendBeganAt = nil
-            guard sent else { return }
+            // 没写成：这条连接不可用了，在它上面不再写（等它被放下、车机连一条新的来）。
+            guard sent else {
+                writerGaveUp = true
+                return false
+            }
         }
+        guard number == writerNumber else { return false }
+        kicksHandled = kicks
+        // 队里的发完了、车机还欠着应答：保活的钟从这里起。
+        scheduleLivenessIfWaiting()
+        return true
     }
 
     /// 取下一个该上线的单元。有信用且有帧 → 帧；否则保活到点且车机仍在空等 → 空帧。
@@ -1503,7 +1608,9 @@ actor MediaChannel {
     ///
     /// 信用在这里**当场**扣，不等 `send` 返回：否则 `send` 挂起期间到的 0x72 会把在途这一帧正在应答的
     /// 那次拉取也算成「车机在空等」，白起一个保活定时器。
-    private func nextWireUnit() -> Data? {
+    ///
+    /// - Returns: 要写的字节，和它是不是一幅画面（空帧不是）。
+    private func nextWireUnit() -> (data: Data, picture: Bool)? {
         if credit > -prefetch {
             let before = core.stats.keyframeRequests
             let frame = core.dequeue(nowNanos: now())
@@ -1516,11 +1623,10 @@ actor MediaChannel {
                 emptyFrameDue = false
                 credit -= 1
                 picturesSent += 1
-                counters?.sentPicture()
                 onTheWay.append((frame.data.count, frame.keyframe, now()))
                 countAnswer(empty: false)
                 // 线级封帧：4 字节长度前缀 + 裸 Annex-B 帧体（车机先读长度再读帧体）。
-                return EasyConnFraming.pullFrame(frame.data)
+                return (EasyConnFraming.pullFrame(frame.data), true)
             }
         }
         guard emptyFrameDue else { return nil }
@@ -1530,7 +1636,7 @@ actor MediaChannel {
         onTheWay.append((0, false, now()))
         countAnswer(empty: true)
         // 空帧：4 字节长度前缀为 0、无帧体——车机读到长度 0 后短暂等待（约 30 ms）再拉下一帧。
-        return EasyConnFraming.le(0)
+        return (EasyConnFraming.le(0), false)
     }
 
     /// 要发出去的这个单元答的是最早到的那个还没答的拉帧请求：记它等了多久。没有在等的请求
@@ -1646,14 +1752,14 @@ actor MediaChannel {
         }
     }
 
-    /// 保活超时：车机还在等但持续无帧 → 欠它一个空帧，交给 `pump()` 排在在途的帧之后发，
+    /// 保活超时：车机还在等但持续无帧 → 欠它一个空帧，交给写任务排在在途的帧之后发，
     /// 避免车机拉帧读循环永久挂住。
-    private func livenessFire(_ epoch: Int) async {
+    private func livenessFire(_ epoch: Int) {
         // 取消只是让定时器的 sleep 提前返回，它照样会走到这里：被取消的不是到点，不算数。
         guard epoch == livenessEpoch else { return }
         livenessTask = nil
         emptyFrameDue = true
-        await pump()
+        kick()
     }
 
     private func cancelLiveness() {
@@ -3236,6 +3342,13 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
         get async { await media.framesAheadOfPulls }
     }
 
+    /// 也是给走虚拟时钟的用例看的：视频口上此刻该上线的是不是都写完了（`MediaChannel.writerIsIdle`）。画面交给
+    /// 会话就返回，往线上写的是视频通道自己的写任务——用例交了一幅就去拨钟的话，那一幅是拨之前还是拨之后
+    /// 交出去的、写花了多久，就看运气了。用例每拨一下钟之前等它是 true。
+    var videoWritesAreSettled: Bool {
+        get async { await media.writerIsIdle }
+    }
+
     /// 也是给走虚拟时钟的用例看的：判活记下的「最近一次从车机收到东西」是哪一刻（会话的钟，纳秒）；没在判活
     /// 是 nil。用例让车机发了一个包之后，等它变成钟此刻的读数再拨钟——靠真睡几十毫秒等那个包落地，机器忙的
     /// 时候不够（落地晚了就记在拨过之后的时刻上）。
@@ -3876,6 +3989,9 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
         guard stats.pulls > 0 else { return }
         let average = Double(stats.waitNanos) / Double(stats.pulls) / 1_000_000
         let losses = pullCounters.lossesSnapshot
+        // `written`、`writeFailed`：写成了的、写失败的画面幅数。界面上的「已发送」就是 written，「丢帧」是
+        // dropped + skipped + writeFailed——拿这一笔和界面上最后看到的数对得上。
+        let writes = pullCounters.writes
         notes?.note(
             "easyconn.pulls",
             [
@@ -3883,6 +3999,7 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
                 "avgWaitMillis": String(format: "%.1f", average),
                 "dropped": "\(losses.dropped)", "jumps": "\(losses.jumps)",
                 "clears": "\(losses.clears)", "skipped": "\(losses.skipped)",
+                "written": "\(writes.written)", "writeFailed": "\(writes.failed)",
             ])
         pullCounters.noteHitchesAtClose()
     }
@@ -3894,9 +4011,10 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
     public var pullStats: SinkPullStats? { pullCounters.snapshot }
 
     /// 给人看的实时状态里这条会话的数（见 `SinkLiveStats`）。读它只拿一下计数那把锁，不进视频通道。
-    /// - 送出去的：往视频口上写了的画面（空帧不算）。视频口中途换过连接接着数。
-    /// - 没送的：积压、滞留清掉的（整队清空和跳到关键帧时丢的都在里面），加上等关键帧时到了又用不上、当场扔掉
-    ///   的——和记录里的 `dropped + skipped` 是同一个数。
+    /// - 送出去的：往视频口上写成了的画面（空帧不算；正写着的、写失败的不算）。视频口中途换过连接接着数。
+    ///   和记录里的 `written` 是同一个数。
+    /// - 没送的：积压、滞留清掉的（整队清空和跳到关键帧时丢的都在里面），等关键帧时到了又用不上、当场扔掉
+    ///   的，加上往线上写失败的——和记录里的 `dropped + skipped + writeFailed` 是同一个数。
     /// - 积着的：待发队列里最旧的一帧已经等了多久（队空着是 0）。**不含已经交给系统、还在路上的**（这头看
     ///   不到系统缓冲里还剩多少），所以链路窄的时候它是涨到半秒、清队、归零的锯齿，不是「延迟」。
     /// - 清队线：队头那一帧等满 `maximumFrameAge` 就整队清掉（`EasyConnReverseSink.defaultMaximumFrameAge`）；没设

@@ -75,6 +75,24 @@ public struct CastCopy: Sendable, Equatable {
 
     // MARK: 首页
 
+    public var carList: String { pick("车机列表", "Cars") }
+    public var otherCars: String { pick("其他车机", "Other Cars") }
+    public var otherWays: String { pick("其他连接方式", "Other Ways to Connect") }
+    public var discovered: String { pick("已发现", "Found") }
+    public var tryConnecting: String { pick("尝试连接", "Try Connecting") }
+    public var joinAndCast: String { pick("连接已存热点并投屏", "Join Saved Hotspot and Cast") }
+    public var cardLink: String { pick("详情", "Details") }
+    public var signalReplay: String { pick("重播投屏示意动画", "Replay casting animation") }
+    public var connectionHelp: String { pick("连接帮助", "Connection Help") }
+    public var cannotFindCar: String { pick("找不到车机", "Can’t find a car") }
+    public var homeCasting: String { pick("投屏中", "Casting") }
+    public var connectionStatus: String { pick("连接状态", "Connection Status") }
+    public var viaLocalNetwork: String { pick("通过 Wi‑Fi 直连", "Wi-Fi direct") }
+    public var viaBluetooth: String { pick("通过蓝牙连接", "Via Bluetooth") }
+    public func connectionElapsed(_ seconds: Int) -> String {
+        pick("已等待 \(seconds) 秒", "Waiting \(seconds) s")
+    }
+    public func connectionLimit(_ seconds: Int) -> String { pick("最长 \(seconds) 秒", "Up to \(seconds) s") }
     public var nearby: String { pick("可用车机", "Available Cars") }
     /// 一台车机都还没找到、搜了 8 秒还是空的：只给一句简短的连接引导（不展开检查清单）。这是蓝牙这条路用不上时的
     /// 那一句（手机的蓝牙关着、没允许，或者选的投屏协议用不着蓝牙）：手动连车机热点就是正路。用得上时是下面那一句，
@@ -348,7 +366,9 @@ public struct CastCopy: Sendable, Equatable {
     public var sending: String { pick("实时数据", "Live Data") }
     public var sentFrameRate: String { pick("帧率", "Frame Rate") }
     public var sentBitrate: String { pick("码率", "Bitrate") }
-    public var framesSent: String { pick("已发送帧数", "Frames Sent") }
+    /// 详情「实时数据」里内容源交出来的画面帧数（和上面的帧率、码率是同一处量的：还没经过接收端）。
+    /// 原来写「已发送帧数」，和实时状态里「已发送 n 帧」（往接收端写成了的）是两个数、一个叫法。
+    public var framesProduced: String { pick("画面帧数", "Frames Produced") }
     public var keyframes: String { pick("关键帧", "Keyframes") }
     public var reconnections: String { pick("重新连接", "Reconnections") }
     public func frames(_ count: String) -> String { count }
@@ -763,6 +783,14 @@ public struct CastCopy: Sendable, Equatable {
     public var exportAllDiagnostics: String { pick("导出全部诊断信息", "Export All Diagnostics") }
     /// 一遍投屏的记录页、详情 › 连接诊断：只导出这一遍（连同它开投前后那一段、版本和机型）。
     public var exportThisCast: String { pick("导出本次记录", "Export This Cast") }
+    /// 「导出本次记录」那一行的位置上：那一遍的记录已经不在了（记录存满，最早的被新的覆盖；或者清空过）。不拿全部
+    /// 记录顶替，换成这一句，下面跟「导出全部诊断信息」（`exportAllDiagnostics`）——要全部由用户自己点。
+    public var thisCastRecordsGone: String {
+        pick(
+            "本次投屏的记录已被新的记录覆盖或已清空，无法单独导出。",
+            "This cast’s records have been overwritten by newer ones or cleared, so it can’t be exported on its own."
+        )
+    }
     /// 设置 › 诊断信息（红字）：把存着的投屏记录和诊断日志全部删掉。先弹确认框：正文 `clearDiagnosticsMessage`，
     /// 红色按钮 `clearDiagnosticsConfirm`。
     public var clearDiagnostics: String { pick("清空诊断信息", "Clear Diagnostics") }
@@ -840,14 +868,24 @@ public struct CastCopy: Sendable, Equatable {
     public var previewToggle: String { pick("首页显示投屏画面", "Show Cast Picture on Home") }
     public var previewFooter: String {
         pick(
-            "投屏时在首页显示预览区域，\(terms.tap)可显示或暂停画面；返回 App 后需重新\(terms.tap)。每次开始显示时，车机画面会短暂模糊。",
-            "While casting, a preview area appears on Home; tap it to show or pause the picture. After returning to CastLink, tap it again. Each time the preview starts, the car’s screen blurs briefly."
+            "投屏时，\(terms.tap)「\(startPreview)」可在首页查看画面。返回 App 后需重新开启。每次开启时，车机画面会短暂模糊。关闭此选项后仍可使用「\(controlFullScreen)」。",
+            "Tap \(startPreview) on Home to see the picture. Start it again after returning to CastLink. Each time it starts, the car’s screen blurs briefly. \(controlFullScreen) remains available with this setting off."
         )
     }
     // MARK: 实时状态
     // 不叫丢包、不叫延迟：连接是 TCP，看不到网络丢包；积压是锯齿形的。
 
     public var liveStats: String { pick("实时状态", "Live status") }
+    public var sourceRate: String { pick("源帧率", "Source") }
+    public var sendingRate: String { pick("发送帧率", "Sending") }
+    public var rateUnit: String { pick("帧/秒", "fps") }
+    public var framesWritten: String { pick("已发送", "Sent") }
+    public var droppedFrames: String { pick("丢帧", "Dropped") }
+    public var framesUnit: String { pick("帧", "frames") }
+    public var sendBacklog: String { pick("发送积压", "Queued") }
+    public var millisecondsUnit: String { pick("毫秒", "ms") }
+    public var carAudio: String { pick("车机声音", "Car Audio") }
+    public var audioTransmitting: String { pick("传输中", "Playing") }
     /// 旁白里两样之间的停顿。
     public var spokenPause: String { pick("，", ", ") }
     /// 屏上那一句给旁白念的样子：「 · 」换成停顿，单位的缩写和斜杠写全，拿不到的「—」说「暂无」。
@@ -873,7 +911,8 @@ public struct CastCopy: Sendable, Equatable {
     public var liveVideo: String { pick("画面", "Video") }
     public var liveTransport: String { pick("传输", "Sending") }
     public var liveAudio: String { pick("声音", "Audio") }
-    /// `frames` 是分好节的数（「1,234」）。英文里数是 1 时用单数。
+    /// 往接收端写成了的画面幅数（写失败的不在里面，在「丢帧」里）。`frames` 是分好节的数（「1,234」）。
+    /// 英文里数是 1 时用单数。
     public func liveSent(_ frames: String) -> String {
         pick("已发送 \(frames) 帧", frames == "1" ? "1 frame sent" : "\(frames) frames sent")
     }
@@ -907,7 +946,37 @@ public struct CastCopy: Sendable, Equatable {
         )
     }
 
-    /// 默认不显示：灰色无边框的占位，点中间显示，再点暂停停在最后一帧。占位和暂停时整块朗读的话。
+    public var startPreview: String { pick("开启预览", "Show Preview") }
+    public var cancelPreview: String { pick("取消预览", "Cancel Preview") }
+    public var pausePreview: String { pick("暂停预览", "Pause Preview") }
+    public var resumePreview: String { pick("继续预览", "Resume Preview") }
+    public var phonePreviewOff: String { pick("手机预览未开启", "Preview Is Off") }
+    public var phonePreviewPaused: String { pick("手机预览已暂停", "Preview Paused") }
+    public var previewDoesNotInterrupt: String {
+        pick("不影响车机上的投屏", "Casting continues on the car")
+    }
+    public var controlFullScreen: String { pick("全屏操作", "Full Screen") }
+    public var homeReconnecting: String { pick("连接中断，正在重连", "Connection lost. Reconnecting.") }
+    public var previewRestoring: String { pick("正在恢复画面，触控已暂停", "Restoring picture. Touch is paused.") }
+    public var previewRestoringTitle: String { pick("正在恢复画面", "Restoring picture") }
+    public var waitingForRecovery: String { pick("等待恢复", "Waiting to resume") }
+    public var previewTouchPaused: String { pick("触控已暂停", "Touch is paused.") }
+    public var previewUpdated: String {
+        pick("画面已更新，选择「操作」可继续控制", "Picture updated. Choose Control to resume.")
+    }
+    public var previewCarHasControl: String {
+        pick("触摸未发送。车机松开后，请重新选择「操作」。", "Touch not sent. Choose Control when the car’s screen is free.")
+    }
+    public var getHotspotStep: String { pick("获取热点", "Get hotspot") }
+    public var joinHotspotStep: String { pick("连接热点", "Join hotspot") }
+    public var findCarStep: String { pick("查找车机", "Find car") }
+    public var connectCarStep: String { pick("连接车机", "Connect") }
+    public var waitForPictureStep: String { pick("等待画面", "Wait for video") }
+    public var otherCarsWhileConnecting: String {
+        pick("连接期间可查看其他车机的设置。", "Settings for other cars are available while connecting.")
+    }
+
+    /// 默认不显示；显示、暂停、继续均由独立按钮控制。
     public var previewTapToShow: String { pick("\(terms.tap)显示投屏画面", "Tap to show the cast picture") }
     public var previewPaused: String { pick("投屏画面，已暂停", "Cast picture, paused") }
     /// 旁白在显示、暂停时念的提示：点这一块是做什么。
@@ -920,10 +989,9 @@ public struct CastCopy: Sendable, Equatable {
 
     // MARK: 在预览上操作车载界面
     //
-    // 界面上看得见的就这几个词：入口「操作」，整屏里「观看 / 操作」、切方向、「完成」。被操作的东西叫
-    // 「车载界面」。「整屏」「全屏」这两个词界面上不出现；这一页里没有「停止投屏」。
+    // 首页「全屏操作」与预览开关并列，进去之后是「观看 / 操作」、切方向、「完成」。这一页不放停止投屏。
 
-    /// 卡片预览右上角的入口，也是整屏里两段切换的第二段。
+    /// 整屏里两段切换的第二段。
     public var previewOperate: String { pick("操作", "Control") }
     /// 两段切换的第一段：只看，触摸不送进车载界面。
     public var previewWatch: String { pick("观看", "View") }
@@ -932,6 +1000,16 @@ public struct CastCopy: Sendable, Equatable {
     public var previewPortrait: String { pick("竖屏", "Portrait") }
     /// 回到首页那张卡，预览接着显示。
     public var previewDone: String { pick("完成", "Done") }
+    public var previewControlHint: String {
+        pick("只有蓝框内的触摸会传到车机", "Only touches inside the blue frame go to the car.")
+    }
+    public var previewWatchHint: String {
+        pick("仅观看，触摸不会传到车机", "View only. Touches won’t go to the car.")
+    }
+    public var previewExitHint: String {
+        pick("「完成」仅退出全屏，不影响投屏", "Done closes full screen without ending the cast.")
+    }
+    public var previewCarPriority: String { pick("车机优先", "Car in control") }
     /// 按下被车机那一头挡掉时画面上的一句：同一时刻只让先按下的一头操作。
     public var previewBlockedByCar: String { pick("车机屏幕正在操作", "The car’s screen is in use") }
     /// 旁白读入口的话。
@@ -1369,11 +1447,32 @@ public struct CastCopy: Sendable, Equatable {
 
     // MARK: 第一次打开
 
+    public var onboardingStart: String { pick("开始设置", "Get Started") }
+    public var onboardingStep: String { pick("下一步", "Next") }
+    public var onboardingSample: String { pick("示例", "Example") }
+    public var onboardingSampleName: String { pick("我的车", "My Car") }
+    public var onboardingNearby: String {
+        pick(
+            "打开车机上的投屏应用。\n让手机靠近车机，保持蓝牙开启。",
+            "Open the projection app on the car.\nKeep your iPhone nearby with Bluetooth on.")
+    }
+    public var onboardingLocal: String { pick("本地网络", "Local Network") }
+    public var onboardingLocalPurpose: String {
+        pick("查找车机并传输画面", "Find cars and send video over the local network")
+    }
+    public var onboardingBluetoothPurpose: String {
+        pick("发现附近的车机并获取热点", "Find nearby cars and get their hotspot details")
+    }
+    public var onboardingPermissionNote: String {
+        pick(
+            "iPhone 会分别请求授权。\n可随时在系统设置中更改。",
+            "iOS asks for each permission separately. You can change these choices in Settings.")
+    }
     public var onboardingPages: [Onboarding.Page] {
         if language == .chineseSimplified {
             return [
                 Onboarding.Page(
-                    title: "将手机画面投屏到车机", body: "CastLink 可将手机画面投屏到车机，也可通过车机浏览器观看。"),
+                    title: "将手机画面投到车机", body: "通过车机上的投屏应用或浏览器，\n在大屏幕上查看车载界面。"),
                 Onboarding.Page(
                     title: "连接车机", body: "CastLink 通过蓝牙发现车机，并自动连接车机热点。首次使用时：",
                     options: ["在车机上打开投屏应用", "打开手机蓝牙，靠近车机", "车机出现后，\(terms.tap)「\(startCasting)」"],
@@ -1386,7 +1485,7 @@ public struct CastCopy: Sendable, Equatable {
             Onboarding.Page(
                 title: "Cast Your iPhone to Your Car",
                 body:
-                    "CastLink casts your iPhone’s screen to your car’s projection app or its web browser."
+                    "Use the projection app or web browser on your car’s display to see the in-car interface."
             ),
             Onboarding.Page(
                 title: "Connect to Your Car",

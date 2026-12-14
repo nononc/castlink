@@ -137,12 +137,21 @@ final class SessionCoordinatorLiveStatsTests: XCTestCase {
         let sink: CountingSink
         let coordinator = SessionCoordinator()
         let streams = Streams()
+        let notes = RecordingNotes()
         let env: RuntimeEnv
 
         init(sink: CountingSink = CountingSink()) {
             self.sink = sink
             env = RuntimeEnv(
-                clock: clock, random: DeterministicRandom(), fabric: InMemoryFabric(clock: clock))
+                clock: clock, random: DeterministicRandom(), fabric: InMemoryFabric(clock: clock),
+                notes: notes)
+        }
+
+        /// 记下的每一笔 `session.sent`，各是哪几个数。
+        var sentNotes: [[String: String]] {
+            notes.notes(about: "session.sent").map { note in
+                Dictionary(uniqueKeysWithValues: note.fields.map { ($0.name, $0.value) })
+            }
         }
 
         func run() -> Run {
@@ -245,6 +254,50 @@ final class SessionCoordinatorLiveStatsTests: XCTestCase {
         XCTAssertEqual(
             stats, SinkLiveStats(videoFramesSent: 107, videoFramesDropped: 6, queueClears: 2),
             "这一趟结束了：两条会话的累计都在")
+    }
+
+    /// 每条会话结束时把它最后的那几个数记一笔（`session.sent`）：写成了几幅、没送到几幅、清过几次队——就是
+    /// 界面上「已发送」「丢帧」的来历，拿记录对得上最后看到的数。中途重连过的各记各的。
+    func testEachSessionsFinalCountsAreNotedWhenItEnds() async throws {
+        let rig = Rig()
+        let run = rig.run()
+        try await rig.streamOneFrame(0)
+        let first = rig.sink.sessions[0]
+        first.say(SinkLiveStats(videoFramesSent: 90, videoFramesDropped: 4, queueClears: 1))
+        XCTAssertEqual(rig.sentNotes, [], "投着的时候不记")
+        first.sayAtTeardown(
+            SinkLiveStats(
+                videoFramesSent: 100, videoFramesDropped: 5, queueClears: 2, backlog: .milliseconds(80),
+                viewers: 1))
+        let timersBefore = rig.clock.pendingCount
+        first.reportClosed()
+        try await waitUntil("第一条会话拆掉，进入退避") {
+            first.isTornDown && rig.clock.pendingCount == timersBefore + 1
+        }
+        XCTAssertEqual(
+            rig.sentNotes, [["written": "100", "notDelivered": "5", "clears": "2"]], "收尾之后读到的最后的数")
+
+        rig.clock.advance(by: .milliseconds(200))
+        try await rig.streamOneFrame(1, onSession: 2)
+        rig.sink.sessions[1].say(SinkLiveStats(videoFramesSent: 7, videoFramesDropped: 1, queueClears: 0))
+        rig.source.finish()
+        try await waitUntil("收工") { run.isFinished }
+        XCTAssertEqual(
+            rig.sentNotes,
+            [
+                ["written": "100", "notDelivered": "5", "clears": "2"],
+                ["written": "7", "notDelivered": "1", "clears": "0"],
+            ])
+    }
+
+    /// 说不出这些数的接收端：不记。
+    func testASinkThatSaysNothingNotesNothing() async throws {
+        let rig = Rig(sink: CountingSink(starting: nil))
+        let run = rig.run()
+        try await rig.streamOneFrame(0)
+        rig.source.finish()
+        try await waitUntil("收工") { run.isFinished }
+        XCTAssertEqual(rig.sentNotes, [])
     }
 
     /// 同一个编排器再跑一趟：从头数，上一趟的不带过来。

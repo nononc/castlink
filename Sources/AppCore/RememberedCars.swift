@@ -12,15 +12,23 @@ public struct RememberedCar: Sendable, Equatable, Codable {
     public var lastUsedAt: Date?
     /// 最近一次出画面时它的端点（「地址:端口」）：它没搜到的时候，拿来看手机此刻在不在它的网段上。
     public var endpoint: String?
+    /// 这台车机在握手里报的编号就是 `identity`，对上过（`true`）；没对上过、没报过为 nil。
+    ///
+    /// 给谁用：等它重新出现时，它原来的地址上是一行没有编号的（没人宣告、试连到的），连上之后握手里报的编号
+    /// 不是它的——那不是它。只有对上过的车机才这样认：握手里的编号和宣告出来的身份是不是同一串，各家车机
+    /// 不一定一样，这一台自己对上过才作数。对上过一次就一直算（之后哪一次握手里没报，不抹掉）。
+    public var identityHeardInHandshake: Bool?
 
     public init(
-        sinkID: String, identity: String, name: String, lastUsedAt: Date? = nil, endpoint: String? = nil
+        sinkID: String, identity: String, name: String, lastUsedAt: Date? = nil, endpoint: String? = nil,
+        identityHeardInHandshake: Bool? = nil
     ) {
         self.sinkID = sinkID
         self.identity = identity
         self.name = name
         self.lastUsedAt = lastUsedAt
         self.endpoint = endpoint
+        self.identityHeardInHandshake = identityHeardInHandshake
     }
 
     /// 这台车名下存东西用的键（热点、屏幕 DPI、「自动连接」开关），也是它在清单里的 `id`。
@@ -60,18 +68,37 @@ public struct RememberedCars: Sendable {
     }
 
     /// 这台车机投出了画面：记下——已经记着的更新名字、时刻、端点，挪到最前。没有稳定身份的记不了，返回 nil。
+    /// - Parameter identityHeardInHandshake: 这一次握手里它报的编号就是它的身份
+    ///   （`RememberedCar.identityHeardInHandshake`）。之前对上过的照旧算，不因为这一次没对而抹掉。
     /// - Returns: 因为超出上限被挤掉的那几台（平常是空的）。
     @discardableResult
-    public func used(_ peer: DiscoveredPeer, at time: Date) -> [RememberedCar]? {
+    public func used(_ peer: DiscoveredPeer, at time: Date, identityHeardInHandshake: Bool = false)
+        -> [RememberedCar]?
+    {
         guard let identity = peer.identity else { return nil }
         var cars = all()
+        let heardBefore = cars.first { $0.matches(peer) }?.identityHeardInHandshake == true
         cars.removeAll { $0.matches(peer) }
         cars.insert(
             RememberedCar(
                 sinkID: peer.sinkID.raw, identity: identity, name: peer.name, lastUsedAt: time,
-                endpoint: peer.id),
+                endpoint: peer.id,
+                identityHeardInHandshake: heardBefore || identityHeardInHandshake ? true : nil),
             at: 0)
         return write(cars)
+    }
+
+    /// 表里的这一台在握手里报的编号就是它的身份：记上（不挪位置，别的不动）。不在表里的、没有身份的、已经
+    /// 记着的不写，返回 false。
+    @discardableResult
+    public func heardItsIdentityInHandshake(_ peer: DiscoveredPeer) -> Bool {
+        var cars = all()
+        guard let index = cars.firstIndex(where: { $0.matches(peer) }),
+            cars[index].identityHeardInHandshake != true
+        else { return false }
+        cars[index].identityHeardInHandshake = true
+        _ = write(cars)
+        return true
     }
 
     /// 刚给这台车机存了热点、它还没投成过：补一台没有时刻的，排在最前。已经记着的不动（返回 nil）。

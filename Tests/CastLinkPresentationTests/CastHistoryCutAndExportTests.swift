@@ -381,4 +381,36 @@ final class CastHistoryCutAndExportTests: XCTestCase {
             DiagnosticsBundle.fileName(at: start + 100, timeZone: utc),
             "castlink-diagnostics-20270115-080140.json")
     }
+
+    /// 「导出本次记录」点下去的那一刻，那一遍的记录已经不在了：没有文件可给。早先是拿存着的全部记录顶替——
+    /// 用户要的是这一遍，全部记录里是别的投屏；要全部得他自己另点「导出全部诊断信息」。
+    func testTheOneCastFileIsNotMadeOnceThatCastIsNoLongerInTheRecords() throws {
+        var rows = launch(at: 0) + castStart(at: 30, n: 1) + ladder(from: 30) + castEnd(at: 40, n: 1)
+        rows += castStart(at: 300, n: 2) + ladder(from: 300) + castEnd(at: 310, n: 2)
+        let info = try XCTUnwrap(rows.first { $0.kind == .launched }?.info)
+        let now = start + 400
+
+        // 还在的那一遍：一份只带它自己的文件，名字里是它开始的钟点。
+        let there = try XCTUnwrap(
+            chinese.castExportFile(rows, startedAt: start + 300, info: info, at: now, timeZone: utc))
+        XCTAssertEqual(topics(there.bundle.records).filter { $0 == "cast.start" }.count, 1)
+        XCTAssertEqual(there.bundle.records, chinese.castExport(rows, startedAt: start + 300))
+        XCTAssertEqual(there.bundle.info, info)
+        XCTAssertEqual(there.bundle.exportedAt, now)
+        XCTAssertEqual(
+            there.name, DiagnosticsBundle.fileName(at: now, castStartedAt: start + 300, timeZone: utc))
+
+        // 这些记录里，那一遍导出来的文件叫什么；没有文件为 nil。
+        func file(of started: Double, in records: [DiagnosticsRecord]) -> String? {
+            chinese.castExportFile(records, startedAt: start + started, info: info, at: now, timeZone: utc)?
+                .name
+        }
+        // 记录文件写满、最早的一段挪掉了：头一遍没有文件，第二遍照旧。
+        let rolled = Array(rows.drop { $0.time < start + 200 })
+        XCTAssertNil(file(of: 30, in: rolled))
+        XCTAssertEqual(file(of: 300, in: rolled), there.name)
+        // 清空过（只剩清空之后补的那几条）、一条记录都没有：同样没有文件。
+        XCTAssertNil(file(of: 30, in: launch(at: 350)))
+        XCTAssertNil(file(of: 30, in: []))
+    }
 }

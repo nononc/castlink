@@ -89,14 +89,40 @@ public struct ReceiverList: Sendable, Equatable {
         rows.first { receiver.matches($0.peer) }
     }
 
-    /// 同一台接收端现在的样子：先按身份找（地址可能已经变了），找不到再按原来的行找。都没有返回 nil。
+    /// 同一台接收端现在的样子：先按身份找（地址可能已经变了），找不到再按原来的行找。都没有、或者原来那一行上
+    /// 明明是另一台（`Whereabouts.takenByAnother`）返回 nil。
     public func current(of peer: DiscoveredPeer) -> DiscoveredPeer? {
+        guard case .here(let found) = whereabouts(of: peer) else { return nil }
+        return found
+    }
+
+    /// 一台接收端此刻在哪。
+    public enum Whereabouts: Sendable, Equatable {
+        /// 在表里，是这一行（地址可能已经变了）。
+        case here(DiscoveredPeer)
+        /// 不在表里，而它原来的地址上现在是**编号不同**的另一台：那不是它，不能拿来顶替——车机的热点常常是
+        /// 同一个网关地址，换了一台车地址照旧。和 `absent` 分开：重连时「不在」还去试原来的地址（刚掉线的车机
+        /// 多半不在表里），「被别人占了」不试。
+        case takenByAnother(DiscoveredPeer)
+        /// 哪儿都没有。
+        case absent
+    }
+
+    /// 先按身份找；找不到再看原来那一行。原来那一行上的算不算它：两头都有编号、编号不同才说得出不是；有一头
+    /// 没有编号（没人宣告、试连到的，手填地址的）说不出来，照旧算它——是不是，连上之后它在握手里报了编号才知道。
+    public func whereabouts(of peer: DiscoveredPeer) -> Whereabouts {
         if let identity = peer.identity,
             let moved = rows.first(where: { $0.peer.sinkID == peer.sinkID && $0.peer.identity == identity })
         {
-            return moved.peer
+            return .here(moved.peer)
         }
-        return peers[Self.rowID(sink: peer.sinkID, peerID: peer.id)]
+        guard let atTheSameAddress = peers[Self.rowID(sink: peer.sinkID, peerID: peer.id)] else {
+            return .absent
+        }
+        if let wanted = peer.identity, let found = atTheSameAddress.identity, wanted != found {
+            return .takenByAnother(atTheSameAddress)
+        }
+        return .here(atTheSameAddress)
     }
 
     private mutating func rebuild() {

@@ -13,11 +13,28 @@ import UIKit
 public enum CastRoute: Hashable, Sendable {
     /// 这一次投屏的详情：投着的、刚失败的，或者最近那一次。
     case details
-    /// 在首页点的那一台的详情（`CastHomeRow.id`）：不是正在投的、刚失败的那一台时，说的就是它，能开始就给「开始投屏」。
-    case receiverDetails(String)
+    /// 在首页点的那一行的详情（`CastHomeRow.id`），连同点的那一刻那一行说的那一台：那一页从头到尾是它的——不是
+    /// 正在投的、刚失败的那一台时说的就是它，能开始就给「开始投屏」；它后来下线了、地址被别的车占了也不改说别的
+    /// （`CastPresentation.receiverDetails(openedFor:in:)`）。那一行说的是一次投屏、那一台不在清单里的没有后一项。
+    case receiverDetails(String, TappedReceiver?)
     /// 首页最前面那一组替上次用的那一台说话时，点名字那一行进的那一台车机的详情（`BluetoothCarCard.detailCarKey`，
     /// 它名下那几样设置的键）：它此刻不在清单里也打得开，不用先开始投屏。
     case carDetails(String)
+    /// 从首页的连接状态直接进入，断线时主卡收起也能继续查看该车的记录。
+    case connectionDiagnostics(TappedReceiver, number: Int?)
+}
+
+/// 首页点的那一行说的那一台，点的那一刻的样子（`CastRoute.receiverDetails`）。
+public struct TappedReceiver: Hashable, Sendable {
+    public let peer: DiscoveredPeer
+
+    public init(_ peer: DiscoveredPeer) { self.peer = peer }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(peer.id)
+        hasher.combine(peer.sinkID)
+        hasher.combine(peer.identity)
+    }
 }
 
 /// 根视图的两个标签。
@@ -153,6 +170,11 @@ public final class CastViewModel: ObservableObject {
     @Published public private(set) var carWiFiSummaries: [String: CarWiFiSummary] = [:]
     /// Wi‑Fi 表单是为哪一台接收端打开的（`showWiFiEditor(for:)` 定，表单收起时清掉）。
     @Published private var wifiEditorReceiver: String?
+    /// Wi‑Fi 表单这是第几回打开（`showWiFiEditor(for:)` 每叫一次加一）。表单照它重读存着的那一份；读是要等的，
+    /// 读完拿它对一下还是不是这一回（`carWiFiForEditor()`）。
+    @Published public private(set) var wifiEditorOpening = 0
+    /// 读各台存着的 Wi‑Fi 摘要读到第几次了：先开始、后回来的那一次不算数（`reloadCarWiFi()`）。
+    private var carWiFiReads = 0
     /// 表单为它打开的那一台的名字，写在表单标题上（每台各记各的，填的是哪一台要看得出）；不知道时为 nil。
     @Published public private(set) var wifiEditorName: String?
     /// 每台接收端记着的 Wi‑Fi，给首页、详情逐行看（`castHome` / `castDetail` 的 `savedWiFi`）：没有存取口、还没读到时为 nil，
@@ -470,6 +492,7 @@ public final class CastViewModel: ObservableObject {
     }
 
     private func receive(_ snapshot: CastSnapshot) {
+        let previous = self.snapshot.session
         diagnostics?.recorder.record(snapshot)
         if snapshot.session == nil {
             history.removeAll()
@@ -485,7 +508,23 @@ public final class CastViewModel: ObservableObject {
             addCarDraft = WiFiForm()
         }
         // 这一次投屏收场了：整屏操作那一页跟着收起。不收的话它记着「开着」，下一次开投自己又冒出来
-        if snapshot.session == nil { closePreviewOperation() }
+        let replaced =
+            previous.map { old in
+                guard let next = snapshot.session else { return true }
+                return old.castNumber != next.castNumber
+                    || !CastPresentation.isSameReceiver(old.peer, next.peer)
+            } ?? false
+        if snapshot.session == nil || replaced {
+            closePreviewOperation()
+            if cardPreviewHasPicture { cardPreviewHasPicture = false }
+            if replaced {
+                cardPreviewBlock = nil
+                cardPreviewPlaying = false
+                cardPreview = nil
+            }
+        } else if !canOperatePreview || previous.map({ $0.peer.id != snapshot.session?.peer.id }) == true {
+            previewPictureInterrupted()
+        }
         startPreviewOperationIfAsked()
         updateScreenWake()
         updateTicking()
@@ -639,39 +678,86 @@ public final class CastViewModel: ObservableObject {
             previewOperation, preview: cardPreview, snapshot: snapshot, hasPicture: cardPreviewHasPicture)
     }
 
-    /// 卡片预览右上角的「操作」此刻点不点得了：正在出画面时才行。
+    /// 首页「全屏操作」此刻点不点得了：正在出画面时才行。
     public var canOperatePreview: Bool { CastPresentation.canOperatePreview(snapshot) }
 
-    /// 点卡片预览右上角的「操作」：整屏打开，直接就是「操作」。卡片的预览没在播的话，由卡片先让它播起来
-    /// （整屏那一页显示的是卡片的那一个显示层）。
+    /// 点「全屏操作」：卡片的预览没在播的话，等这次启动显示层的新画面。
     /// - Returns: 开了没有；不在出画面时不开。
     @discardableResult
     public func openPreviewOperation(on preview: CastPreview) -> Bool {
-        guard canOperatePreview else { return false }
+        guard !previewOperation.isOpen, canOperatePreview, let current = castHome.operationPreview,
+            current.rowID == preview.rowID, current.belongsToSameCast(as: preview)
+        else { return false }
         // 卡片暂停时显示层留着旧的静态最后一帧；须等恢复播放后的新帧送达才放行触控。
-        if !cardPreviewPlaying { cardPreviewHasPicture = false }
+        if !showsPreview || !cardPreviewPlaying || cardPreview?.hasSameSurface(as: preview) != true {
+            cardPreviewHasPicture = false
+        }
         cardPreview = preview
         previewOperation.open()
         return true
+    }
+
+    /// 只有视图挂载能接手显示层。旧块的 onChange、清屏、离屏都不能抢回归属。
+    public func attachCardPreview(_ preview: CastPreview, playing: Bool, from block: UUID) {
+        guard castHome.operationPreview?.belongsToSameCast(as: preview) == true else { return }
+        guard showsPreview || previewOperation.isOpen else { return }
+        cardPreviewBlock = block
+        cardPreviewChanged(preview, playing: playing, hasPicture: false, from: block)
     }
 
     /// 首页卡片里的预览报它此刻的样子：出现了、比例变了、播 / 停、显示层里有了画面或者清掉了；那一块没了报 nil。
     /// 预览停了（用户点了暂停的不会有——整屏盖着点不到；这里是退到后台、锁屏、连着恢复不过来）、那一块没了、
     /// 换成了另一台的，开着的整屏那一页跟着收起。
     ///
-    /// - Parameter block: 报的是哪一块（每一块自己起的号）。给了的话，别的一块已经报过「在」之后，这一块迟到的
-    ///   「没了」不算数；没给（用例里直接叫）照字面算。
+    /// - Parameter block: 每一块挂载时通过 `attachCardPreview` 登记的号。另一块接手后，
+    ///   旧块迟到的「在播」和「没了」都不算；没给（用例里直接叫）照字面算。
     public func cardPreviewChanged(
         _ preview: CastPreview?, playing: Bool, hasPicture: Bool, from block: UUID? = nil
     ) {
-        if preview == nil, let block, let current = cardPreviewBlock, current != block { return }
+        if let block, block != cardPreviewBlock { return }
+        let previous = cardPreview
+        let changed = preview.flatMap { new in previous.map { !$0.hasSameSurface(as: new) } } ?? false
+        if let preview, let previous, !previous.belongsToSameCast(as: preview) {
+            closePreviewOperation()
+        } else if preview == nil || !playing {
+            closePreviewOperation()
+        } else if changed {
+            previewPictureInterrupted()
+        }
         cardPreviewBlock = preview == nil ? nil : block
-        if preview == nil || !playing || preview?.rowID != cardPreview?.rowID { closePreviewOperation() }
         if cardPreview != preview { cardPreview = preview }
-        let livePicture = playing && hasPicture && preview != nil
-        if cardPreviewHasPicture != livePicture { cardPreviewHasPicture = livePicture }
         cardPreviewPlaying = playing && preview != nil
+        updateLivePicture(cardPreviewPlaying && hasPicture && !changed)
         startPreviewOperationIfAsked()
+    }
+
+    /// 画面失效和下一帧可能夹在两次 SwiftUI 刷新之间。显示层直接读写同一份标志，
+    /// 不等视图的 onChange 转述；横竖屏切换时旧显示层也不能改新一块的状态。
+    func livePicture(from block: UUID) -> Binding<Bool> {
+        Binding(
+            get: { self.cardPreviewBlock == block && self.cardPreviewHasPicture },
+            set: { picture in
+                guard self.cardPreviewBlock == block, self.cardPreviewPlaying else { return }
+                self.updateLivePicture(picture)
+            })
+    }
+
+    private func updateLivePicture(_ picture: Bool) {
+        let available = picture && canOperatePreview
+        guard available != cardPreviewHasPicture else { return }
+        if available {
+            cardPreviewHasPicture = true
+        } else {
+            previewPictureInterrupted()
+        }
+    }
+
+    /// 显示层会留下最后一幅。失去实时画面时立即撤销触控并放开手指，不等 SwiftUI 拆掉手势层。
+    /// 新画面只恢复观看；第一次主动点「全屏操作」等待首帧和中途断线是两种不同的情况。
+    private func previewPictureInterrupted() {
+        if cardPreviewHasPicture { cardPreviewHasPicture = false }
+        guard previewOperation.isOpen, previewOperation.mode == .operating else { return }
+        if previewOperation.pictureInterrupted() { controller.previewStoppedOperating() }
     }
 
     /// 调试启动参数要的那一下（`previewOperationStart`）：出着画面、卡片的预览在播时，替用户点开整屏那一页并摆成要的
@@ -691,6 +777,7 @@ public final class CastViewModel: ObservableObject {
     /// 「观看 / 操作」两段。从「操作」切走的那一下把还按着的手指放开。
     public func selectPreviewMode(_ mode: PreviewOperation.Mode) {
         guard previewOperation.isOpen, previewOperation.mode != mode else { return }
+        guard mode == .watching || (canOperatePreview && cardPreviewHasPicture) else { return }
         if previewOperation.select(mode) { controller.previewStoppedOperating() }
     }
 
@@ -704,32 +791,39 @@ public final class CastViewModel: ObservableObject {
     public func closePreviewOperation() {
         guard previewOperation.isOpen else { return }
         if previewOperation.close() { controller.previewStoppedOperating() }
+        if !showsPreview {
+            cardPreviewBlock = nil
+            cardPreviewPlaying = false
+            cardPreviewHasPicture = false
+        }
     }
 
     /// 整屏那一页画面上的一下触摸（位置已经换成画面里的比例）：当场送给控制器，叫的先后就是送进去的先后。
     /// 按下只在这一页正收触摸时送（开着、选的是「操作」、显示层里有画面）；移动、抬起照送——它所在的那一次
     /// 触摸不在送的话，控制器自己不理。按下被车机那一头挡掉时屏上说一句（`PreviewOperation.isBlockedByCar`）。
-    public func previewTouch(_ touch: TouchEvent) {
+    public func previewTouch(_ touch: TouchEvent, generation: UInt? = nil) {
+        if let generation, generation != previewOperation.gestureGeneration { return }
         guard touch.phase == .began else {
             _ = controller.previewTouch(touch)
             return
         }
-        guard previewOperation.acceptsTouches(hasPicture: cardPreviewHasPicture) else { return }
+        guard canOperatePreview, previewOperation.acceptsTouches(hasPicture: cardPreviewHasPicture) else {
+            return
+        }
         switch controller.previewTouch(touch) {
         case .receiverIsOperating:
             previewOperation.pressRefused()
+            controller.previewStoppedOperating()
             previewRefusals &+= 1
-        case .delivered:
-            // 每一下都写的话整页跟着重画：只在那一句还挂着时撤
-            if previewOperation.isBlockedByCar { previewOperation.pressAccepted() }
-        case .ignored, .notCasting:
+        case .delivered, .ignored, .notCasting:
             break
         }
     }
 
     /// 收触摸的那一层没了（切到「观看」、切了横竖、显示层里的画面清掉了、这一页收起了）：还按着的手指放开。
     /// 没有手指按着时叫了什么都不做。
-    public func previewTouchesReleased() {
+    public func previewTouchesReleased(generation: UInt? = nil) {
+        if let generation, generation != previewOperation.gestureGeneration { return }
         controller.previewStoppedOperating()
     }
 
@@ -848,6 +942,11 @@ public final class CastViewModel: ObservableObject {
     /// 起连（`joinCarHotspotAndCast`），不再对永不会出现在局域网发现里的 `bluetooth` 调 `castWhenListed`；
     /// 其余不在列表里的局域网车机照旧等它重新出现再开投。手填地址的照旧重试。
     private func retryOrWaitForReceiver() {
+        if let wait = snapshot.awaitedReceiver, snapshot.session == nil {
+            // 原地址可能已经属于别的车机。由控制器继续按原目标等待，保留已排除的地址。
+            castWhenListed(wait.peer)
+            return
+        }
         guard
             CastPresentation.retryTarget(failedPeer: snapshot.failedPeer, receivers: snapshot.receivers)
                 == nil,
@@ -877,20 +976,36 @@ public final class CastViewModel: ObservableObject {
         actions.send { await controller.stopWaitingForReceiver() }
     }
 
-    public func retry() {
-        forgetCastAfterCertificate()
-        switch CastPresentation.retryTarget(failedPeer: snapshot.failedPeer, receivers: snapshot.receivers) {
-        case .receiver(let row)?:
+    public func retry(_ intended: RetryTarget? = nil) {
+        guard snapshot.session == nil else { return }
+        guard snapshot.awaitedReceiver?.state != .waiting else { return }
+        let current = CastPresentation.retryTarget(
+            failedPeer: snapshot.failedPeer, receivers: snapshot.receivers)
+        guard let target = intended ?? current else { return }
+        switch target {
+        case .whenListed(let peer):
+            guard snapshot.awaitedReceiver == AwaitedReceiver(peer: peer, state: .timedOut) else { return }
+            forgetCastAfterCertificate()
+            castWhenListed(peer)
+        case .receiver(let original):
+            guard case .receiver(let row) = current,
+                CastPresentation.isSameReceiver(row.peer, original.peer)
+            else { return }
+            if let failed = snapshot.failedPeer, failed.identity != nil, row.peer.identity == nil {
+                forgetCastAfterCertificate()
+                castWhenListed(failed)
+                return
+            }
             cast(to: row)
-        case .address(let host, let port, let via)?:
+        case .address(let host, let port, let via):
+            guard target == current else { return }
+            forgetCastAfterCertificate()
             castAfterWiFiRead.cancel()
             history.removeAll()
             historyOwner = nil
             startTappedAt = ProcessInfo.processInfo.systemUptime
             let controller = self.controller
             actions.send { _ = await ManualConnection.submit(controller, host: host, port: port, via: via) }
-        case nil:
-            break
         }
     }
 
@@ -978,31 +1093,40 @@ public final class CastViewModel: ObservableObject {
         actions.send { await controller.selectSource(source) }
     }
 
-    public func update(_ settings: CastSettings) {
-        snapshot.settings = settings
+    /// 改设置里的一项（或几项）：界面手里那一份当场改，控制器那里照它自己此刻的设置改这一项
+    /// （`CastController.changeSettings`）。
+    ///
+    /// 不把界面手里这一整份交过去：这一份要等控制器回话才更新，刚选了车机浏览器、它还没回话就拨声音，
+    /// 交过去的那一整份里投屏协议还是旧的——协议就退回去了。
+    public func changeSettings(_ change: @escaping @Sendable (inout CastSettings) -> Void) {
+        change(&snapshot.settings)
         let controller = self.controller
-        actions.send { await controller.updateSettings(settings) }
+        actions.send { await controller.changeSettings(change) }
+    }
+
+    /// 「帧率上限」。
+    public func setMaxFrameRate(_ maxFrameRate: Int) {
+        changeSettings { $0.maxFrameRate = maxFrameRate }
+    }
+
+    /// 「分辨率上限」。
+    public func setResolution(_ resolution: CastSettings.Resolution) {
+        changeSettings { $0.resolution = resolution }
     }
 
     /// 「投屏时传输声音」：对下一次投屏生效。
     public func setSendsAudio(_ sendsAudio: Bool) {
-        var settings = snapshot.settings
-        settings.sendsAudio = sendsAudio
-        update(settings)
+        changeSettings { $0.sendsAudio = sendsAudio }
     }
 
     /// 设置里「实验功能」那一组：拨一个开关（`Experiments`）。什么时候算数看那一项自己写的。
     public func setExperiment(_ id: String, on: Bool) {
-        var settings = snapshot.settings
-        settings.experiments.set(id, on: on)
-        update(settings)
+        changeSettings { $0.experiments.set(id, on: on) }
     }
 
     /// 「实验功能」里几选一的那一种：选一档。
     public func chooseExperiment(_ id: String, _ option: String) {
-        var settings = snapshot.settings
-        settings.experiments.choose(id, option)
-        update(settings)
+        changeSettings { $0.experiments.choose(id, option) }
     }
 
     /// 「快捷指令」里的「开始投屏」运行了一次：问控制器（`CastController.castForShortcut()`），交回要回给
@@ -1046,9 +1170,7 @@ public final class CastViewModel: ObservableObject {
         if !showsPreview, snapshot.session != nil, self.showsPreview {
             controller.previewWillHide(.switchedOff)
         }
-        var settings = snapshot.settings
-        settings.showsPreview = showsPreview
-        update(settings)
+        changeSettings { $0.showsPreview = showsPreview }
     }
 
     /// 设置指定车机的自动连接开关（默认开）。
@@ -1116,6 +1238,7 @@ public final class CastViewModel: ObservableObject {
         thenCastCar: String? = nil
     ) {
         wifiEditorReceiver = peer.map { ReceiverInterfaceSize.key(for: $0) } ?? carWiFiReceiver
+        wifiEditorOpening += 1
         wifiEditorName = peer.map { presentation.displayName(of: $0) }
         retriesAfterWiFiSave = thenRetry
         castsAfterWiFiSave = thenCast
@@ -1128,9 +1251,31 @@ public final class CastViewModel: ObservableObject {
         retriesAfterWiFiSave || castsAfterWiFiSave != nil || castsCarAfterWiFiSave != nil
     }
 
+    /// 重读各台存着的 Wi‑Fi 摘要。读是要等的，几次读会叠在一起（表单打开时一次、存好之后一次）：只认最晚
+    /// 开始的那一次——先开始的回来得晚的话，带的是更早的样子，会把刚存的盖回去。
     public func reloadCarWiFi() async {
-        carWiFiSummaries = await carWiFi?.summaries() ?? [:]
+        carWiFiReads += 1
+        let mine = carWiFiReads
+        let read = await carWiFi?.summaries() ?? [:]
+        guard mine == carWiFiReads else { return }
+        carWiFiSummaries = read
         carWiFiRead = true
+    }
+
+    /// 表单打开时读它要填的那一台存着的热点：名称（摘要）和密码一起读，认定是给这一回打开读的。
+    ///
+    /// 读是要等的。等的工夫里表单收起了、又为另一台打开了，这一份就不是现在这一台的——返回 nil，表单什么都
+    /// 不动（那一回打开自己会读）。读到的往表单里放，还要过「人动没动过」那一关（`WiFiForm.filled`）。
+    /// 密码只交给表单：不留在视图模型里，不进快照、诊断和导出。
+    public func carWiFiForEditor() async -> CarWiFiOnRecord? {
+        let opening = wifiEditorOpening
+        let receiver = carWiFiReceiver
+        await reloadCarWiFi()
+        var password: String?
+        if let receiver { password = await savedCarWiFiPassword(for: receiver) }
+        guard opening == wifiEditorOpening, receiver == carWiFiReceiver else { return nil }
+        let summary = receiver.flatMap { carWiFiSummaries[$0] }
+        return CarWiFiOnRecord(summary: summary, password: summary == nil ? nil : password)
     }
 
     /// 表单打开时把这一台存着的密码读出来，放进密码栏（默认遮掩，点眼睛可查看与修改）。没有密码的网络是空串；这一台没存过、这一刻读不出来是 nil（表单照

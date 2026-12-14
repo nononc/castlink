@@ -1,0 +1,92 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 198" width="560" height="198" stroke-linecap="round" stroke-linejoin="round" role="img">
+    <title>CastLink · 山海公路</title>
+  <defs>
+    <clipPath id="phone-scene">
+      <rect x="0" y="0" width="82" height="140" rx="14" fill="#fff"/>
+    </clipPath>
+    <clipPath id="landscape">
+      <rect x="0" y="0" width="300" height="136" rx="13" fill="#fff"/>
+    </clipPath>
+    <linearGradient id="sunset" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#28375f"/>
+      <stop offset="0.3333" stop-color="#5a5d9a"/>
+      <stop offset="0.6667" stop-color="#e29ea0"/>
+      <stop offset="1" stop-color="#f5c183"/>
+    </linearGradient>
+    <filter id="ridge" color-interpolation-filters="sRGB" x="-60%" y="-65%" width="220%" height="245%">
+      <feDropShadow dx="1" dy="4" stdDeviation="3" flood-color="#020819" flood-opacity="0.24"/>
+    </filter>
+  </defs>
+  <g filter="url(#ridge)">
+    <g transform="translate(173 19)">
+      <rect x="-6" y="-6" width="312" height="148" rx="19" fill="#101932" stroke="#859cc1" stroke-width="2.5"/>
+      <g clip-path="url(#landscape)">
+        <rect x="0" y="0" width="300" height="136" rx="0" fill="url(#sunset)"/>
+        <path d="M156 23a30 30 0 1 1-11 47 25 25 0 0 0 11-47Z" fill="#fff3ca"/>
+        <circle cx="30" cy="16" r="2" fill="#fff2c4"/>
+        <circle cx="111" cy="27" r="1.4" fill="#fff2c4"/>
+        <circle cx="84" cy="11" r="1.6" fill="#fff2c4"/>
+        <circle cx="239" cy="16" r="1.9" fill="#fff2c4"/>
+        <circle cx="264" cy="30" r="1.6" fill="#fff2c4"/>
+        <circle cx="211" cy="27" r="1.3" fill="#fff2c4"/>
+        <path d="M0 65 57 37 91 49 115 39 163 69 210 48 245 58 306 25V140H0Z" fill="#505490"/>
+        <path d="M-2 16 69 69 103 55 159 77 191 71 258 39 303 67V140H0Z" fill="#24446e"/>
+        <path d="M0 61Q100 75 163 79L300 75V110H0Z" fill="#7470b8"/>
+        <path d="M0 72 162 79 264 83 305 88 305 140H0Z" fill="#1e4260"/>
+        <path d="M312 52 283 60 242 73 191 83 307 93Z" fill="#143052"/>
+        <path d="M0 59 100 82 76 89 132 106 68 135H0Z" fill="#143052"/>
+        <g transform="translate(49 92) scale(1.18)">
+          <path d="M-2 0v-9h-10l7-13h-4l7-13h-3l5-13 6 13H3l6 13H5l7 13H2v9Z" fill="#143052"/>
+        </g>
+        <g transform="translate(67 92) scale(0.82)">
+          <path d="M-2 0v-9h-10l7-13h-4l7-13h-3l5-13 6 13H3l6 13H5l7 13H2v9Z" fill="#143052"/>
+        </g>
+        <g transform="translate(254 91) scale(1.25)">
+          <path d="M-2 0v-9h-10l7-13h-4l7-13h-3l5-13 6 13H3l6 13H5l7 13H2v9Z" fill="#143052"/>
+        </g>
+        <g transform="translate(275 94) scale(1.65)">
+          <path d="M-2 0v-9h-10l7-13h-4l7-13h-3l5-13 6 13H3l6 13H5l7 13H2v9Z" fill="#143052"/>
+        </g>
+        <g transform="translate(231 87) scale(0.78)">
+          <path d="M-2 0v-9h-10l7-13h-4l7-13h-3l5-13 6 13H3l6 13H5l7 13H2v9Z" fill="#143052"/>
+        </g>
+        <path d="M145 79Q230 82 183 92C140 101 166 117 235 138H56Q70 101 155 92C203 88 201 83 145 79Z" fill="#52618d"/>
+        <path d="M145 79Q229 83 178 92C128 101 162 119 215 138H77Q82 108 166 92Q214 83 145 79Z" fill="#95aada"/>
+        <path d="M128 139 135 124M141 114l8-8m7-5 6-3" fill="none" stroke="#d8e9fa" stroke-width="3.3"/>
+        <g id="little-car">
+          <rect x="119" y="106" width="9" height="15" rx="3" fill="#11263b"/>
+          <rect x="163" y="106" width="9" height="15" rx="3" fill="#11263b"/>
+          <path d="M119 112V99l6-11q2-4 7-4h26q5 0 7 4l7 11v13q0 5-7 5h-39q-7 0-7-5Z" fill="#ffa054" stroke="#23384b" stroke-width="2.8"/>
+          <path d="M127 97l4-9h28l5 9Z" fill="#224557"/>
+          <path d="M124 104h7m28 0h8" fill="none" stroke="#fff5cd" stroke-width="4"/>
+          <rect x="139" y="107" width="13" height="5" rx="1.5" fill="#fff3d5"/>
+        </g>
+      </g>
+      <rect x="102" y="147" width="96" height="5" rx="2.5" fill="#859cc1"/>
+    </g>
+  </g>
+  <g filter="url(#ridge)">
+    <g transform="translate(81 37) rotate(-7)">
+      <rect x="-7" y="-7" width="96" height="154" rx="21" fill="#101932" stroke="#93b4de" stroke-width="3.8"/>
+      <g clip-path="url(#phone-scene)">
+        <rect x="0" y="0" width="82" height="140" rx="0" fill="url(#sunset)"/>
+        <path d="M37 26a23 23 0 1 1-8 36 19 19 0 0 0 8-36Z" fill="#fff1c8"/>
+        <path d="M0 46 36 70 70 54 82 62v85H0Z" fill="#505490"/>
+        <path d="M-2 66 26 60 62 82 90 68v69H0Z" fill="#24446e"/>
+        <path d="M-2 97 72 79 87 90v55H0Z" fill="#1e4260"/>
+        <g transform="translate(15 105) scale(1)">
+          <path d="M-2 0v-9h-10l7-13h-4l7-13h-3l5-13 6 13H3l6 13H5l7 13H2v9Z" fill="#143052"/>
+        </g>
+        <g transform="translate(74 93) scale(0.79)">
+          <path d="M-2 0v-9h-10l7-13h-4l7-13h-3l5-13 6 13H3l6 13H5l7 13H2v9Z" fill="#143052"/>
+        </g>
+        <path d="M28 89Q82 91 54 103T88 132V148H1Q-6 117 38 103T28 89Z" fill="#95aada"/>
+      </g>
+      <rect x="26" y="6" width="30" height="7" rx="3.5" fill="#101932"/>
+      <rect x="27" y="128" width="28" height="4" rx="2" fill="#101932"/>
+    </g>
+  </g>
+  <g transform="translate(118 13) rotate(-7)">
+    <path d="M-9 0q11-9 23 0M-4 7q7-5 13 0" fill="none" stroke="#9cd8ff" stroke-width="4.3"/>
+  </g>
+</svg>

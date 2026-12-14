@@ -23,6 +23,9 @@ struct TouchContactTable {
         let downMask: UInt8
         /// 本次只是已按下的手指在移动（没有任何按下/抬起跳变）。
         let pureMove: Bool
+        /// 上一份报告得留着、不能拿这一份换掉：手机还没见过动的这根手指离开它按下的地方，上一份里它离得比
+        /// 这一份远（见 `apply` 的 `previousCanBeReplaced`）。
+        var keepsPrevious = false
     }
 
     /// 至今的账（只有数）：按下过几根手指；其中编号和派到的槽不一样的几根；没处放、被晾在一边的几根。
@@ -57,12 +60,34 @@ struct TouchContactTable {
 
     /// 两指的距离差在这么多像素以内的不算变了：手指按着不动时触控屏报的坐标也会抖几个像素。
     static let spanSlack = 8
+    /// 一根手指离它按下的地方（横竖各自量）不超过这么多像素算没离开过，道理同上。
+    static let homeSlack = 8
+
+    /// 一根按着的手指从哪里按下的，手机见没见过它离开那里。
+    ///
+    /// 事件通道写不动时排着的纯移动只留最新一份。一根手指按下、拖出去、又回到原地，都排在后面的话，留下的
+    /// 那一份是回到原地的：手机看到原地按下、原地抬起——点了一下。所以要分得清「换掉上一份会不会把它离开过
+    /// 原地这件事抹掉」。
+    private struct Press {
+        let x: UInt16
+        let y: UInt16
+        /// 最近一份报告里它离按下的地方多远。
+        var far = 0
+        /// 带着它离开过原地的报告已经有一份改不掉了（发出去了、后面排了别的、被留着不换）。
+        var shown = false
+
+        func distance(toX x: UInt16, y: UInt16) -> Int {
+            max(abs(Int(x) - Int(self.x)), abs(Int(y) - Int(self.y)))
+        }
+    }
 
     private var contacts: [CarPlayHID.TouchContact?]
     /// 哪根手指（宿给的编号）此刻占着哪个槽。
     private var seats: [Int: Int] = [:]
     /// 按下的时候槽都占着、没处放的手指：到它抬起为止都不理。
     private var turnedAway: Set<Int> = []
+    /// 各槽里按着的那根手指是从哪里按下的（见 `Press`）。
+    private var presses: [Int: Press] = [:]
     /// 正同时按着的这一回两指相距多远；没有两根同时按着时是 nil。
     private var span: Span?
     private(set) var tally = Tally()
@@ -73,15 +98,27 @@ struct TouchContactTable {
 
     /// 应用一次触控事件；`finger` 是宿给这根手指的编号。没东西可报时返回 nil：编号是负的；这根手指没处放
     /// （同时按着的已经占满了槽），包括它之后的移动和抬起。
-    mutating func apply(finger: Int, x: UInt16, y: UInt16, phase: TouchEvent.Phase) -> Update? {
+    ///
+    /// - Parameter previousCanBeReplaced: 上一份报告还排在队尾、是一份纯移动——这一份要也是纯移动，就会把它
+    ///   换掉。不是的话（发出去了、后面排了别的命令）上一份已经改不掉，它带着的位置手机算是见过了。
+    mutating func apply(
+        finger: Int, x: UInt16, y: UInt16, phase: TouchEvent.Phase, previousCanBeReplaced: Bool = false
+    ) -> Update? {
         guard finger >= 0 else { return nil }
+        if !previousCanBeReplaced { previousReportStays() }
         let down = phase == .began || phase == .moved
         var wasDown = false
         let wereTogether = downCount >= 2
         if let slot = seats[finger] {
             wasDown = contacts[slot]?.down ?? false
             contacts[slot] = CarPlayHID.TouchContact(slot: slot, x: x, y: y, down: down)
-            if !down { seats[finger] = nil }
+            if !down {
+                seats[finger] = nil
+                presses[slot] = nil
+            } else if phase == .began {
+                // 没等到抬起又按下（上一次的抬起没传到）：算新的一次按下。
+                presses[slot] = Press(x: x, y: y)
+            }
         } else if down {
             // 被晾着的那根在移动：照旧不理。它重新按下（上一次的抬起没传到）才再排一次。
             if phase == .moved, turnedAway.contains(finger) { return nil }
@@ -94,6 +131,7 @@ struct TouchContactTable {
             tally.fingers += 1
             if slot != finger { tally.reseated += 1 }
             contacts[slot] = CarPlayHID.TouchContact(slot: slot, x: x, y: y, down: true)
+            presses[slot] = Press(x: x, y: y)
         } else if turnedAway.remove(finger) != nil {
             // 被晾着的那根抬起了：手机从没见过它，没东西可报。
             return nil
@@ -106,11 +144,32 @@ struct TouchContactTable {
         } else {
             closeSpan()
         }
+        let pureMove = phase == .moved && wasDown
+        var keepsPrevious = false
+        if pureMove, let slot = seats[finger], let press = presses[slot] {
+            let distance = press.distance(toX: x, y: y)
+            // 手机还没见过它离开原地，上一份里它离得更远：换掉上一份，这件事就可能没了。上一份留着。
+            if previousCanBeReplaced, !press.shown, press.far > Self.homeSlack, distance < press.far {
+                keepsPrevious = true
+                previousReportStays()
+            }
+            presses[slot]?.far = distance
+        } else if !pureMove {
+            // 有跳变的报告换不掉上一份，是排在它后面：上一份从此改不掉。
+            previousReportStays()
+        }
         // 走到这里还没占着槽的，是「没见过按下就抬起」的手指（按下发生在换通道之前）：照样报一份各槽此刻的
         // 状态——手机那头万一还当它按着，这一份让它松开。
         return Update(
             report: CarPlayHID.touchReport(contacts.compactMap { $0 }),
-            downMask: downMask, pureMove: phase == .moved && wasDown)
+            downMask: downMask, pureMove: pureMove, keepsPrevious: keepsPrevious)
+    }
+
+    /// 上一份报告改不掉了：它带着哪几根手指离开了原地，手机算是见过了。
+    private mutating func previousReportStays() {
+        for slot in presses.keys where (presses[slot]?.far ?? 0) > Self.homeSlack {
+            presses[slot]?.shown = true
+        }
     }
 
     /// 此刻按着几根。
@@ -153,13 +212,30 @@ struct TouchContactTable {
         return contacts.indices.first { !taken.contains($0) }
     }
 
-    /// 通道换了、喊停了：手指都当没按着。账不清（它是这一次投屏的，见 `takeTally`）；两根正同时按着的
+    /// 通道没了、喊停了：手指都当没按着。账不清（它是这一次投屏的，见 `takeTally`）；两根正同时按着的
     /// 那一回到此为止，照样记进账里。
     mutating func reset() {
         closeSpan()
         contacts = Array(repeating: nil, count: contacts.count)
         seats = [:]
+        presses = [:]
         turnedAway = []
+    }
+
+    /// 还按着的手指到此作废（换了一条事件通道；它们按下的那一份等通道等得过期了）：从这一刻起当它们没按着，
+    /// 它们之后的移动、抬起都不理——到重新按下才再算。不这样的话，作废之后它接着一动，就被当成新按下的一指
+    /// 报给手机：一下凭空按在半路上的触摸。
+    ///
+    /// - Returns: 各槽都抬起的那一份报告，给手机明说一声（它那头万一还当它们按着）；本来就没有手指按着是 nil。
+    mutating func cancelAll() -> Data? {
+        closeSpan()
+        let held = seats.keys.filter { finger in seats[finger].map { contacts[$0]?.down == true } ?? false }
+        contacts = Array(repeating: nil, count: contacts.count)
+        seats = [:]
+        presses = [:]
+        guard !held.isEmpty else { return nil }
+        turnedAway.formUnion(held)
+        return CarPlayHID.touchReport([])
     }
 
     /// 取走至今的账，从头再记。
@@ -246,7 +322,10 @@ final class SentCommandLedger: @unchecked Sendable {
 ///
 /// **低延迟**：链路卡顿时写任务阻塞在发送上，新命令在队列里等。此时只是手指移动的触控报告
 /// 只保留最新一份（每份报告都是全量状态，中间位置没有价值），按下/抬起等跳变一条不丢；
-/// 链路恢复后手机直接拿到当前位置，而不是把过期轨迹重放一遍。
+/// 链路恢复后手机直接拿到当前位置，而不是把过期轨迹重放一遍。只有一种中间位置有价值：手机还没见过
+/// 一根手指离开它按下的地方，而排着的那一份里它离得比新的一份远——换掉它，「拖出去又回到原地」就成了
+/// 「原地按下、原地抬起」，一次拖动变成点一下。这时排着的那一份留着，新的一份排在它后面（一根手指按下
+/// 一次最多多留这么一份）。
 /// 高频流量（滑动、关键帧请求）都会被合并，队列里能累积的只有人手速率的离散操作，
 /// 所以不设条数上限；对端彻底不读的情况由会话级的判活去处理，而不是在这里按条数猜。
 ///
@@ -260,6 +339,8 @@ actor EventBox {
         case none
         /// 队尾恰是同 key 的命令时原地替换，只留最新（纯移动的触控报告、昼夜状态）。
         case replaceLast(String)
+        /// 排到队尾、带着 key：不换队尾那一条（它得留着），之后同 key 的可以把这一条换掉。
+        case startAnew(String)
         /// 队列里已有同 key 的命令时丢弃本条（幂等请求，如要关键帧）。
         case unique(String)
     }
@@ -290,6 +371,9 @@ actor EventBox {
     private var generation = 0
     private var cseq = 0
     private var touches = TouchContactTable()
+    /// 触控报告是报给手机上哪一个 HID 设备的（最近一次 `sendTouch` 说的）：换通道时替还按着的手指说「都抬起
+    /// 了」要用。
+    private var touchDevice: String?
     /// 这一次投屏触控的账（见 `TouchContactTable.Tally`）：喊停时记一笔用，读它不用等。
     nonisolated let touchTallies = TouchTallyBox()
     /// 发出去的命令各是哪一类（见 `SentCommandLedger`）：读应答的那一头拿 CSeq 来对，读它不用等。
@@ -361,10 +445,13 @@ actor EventBox {
             }
             newestArrival = arrival
         }
-        // 通道建好前排队的命令：先捕获，detach 会清空；建好后把未过期的按序补发。
+        // 两种挂法（见 `carriedOver`）：之前没有通道，排着队的命令是等这一条的，连同手指的账一起留着；
+        // 之前挂着一条，排着的是给它的，这一条只带走不挑通道的那几样。
         let buffered = pending
         let attachNow = clock?.now()
-        let previous = detach()
+        let replacing = self.transport != nil
+        // 手指的账这里先不动：留着（之前没有通道）还是作废（换通道），下面 `carriedOver` 定。
+        let previous = detach(keepingTouches: true)
         generation += 1
         let current = generation
         // 只需「有活可干」这一个信号，多次唤醒合并成一次。
@@ -398,19 +485,52 @@ actor EventBox {
         if mainAudioTaken, let body = try? BinaryPlist.serialize(CarPlayModes.takeMainAudio()) {
             pending.append(Pending(body: body, key: nil, queuedAt: attachNow, kind: "modes"))
         }
-        // 按序补发：过期的（排队超过 pendingLifetime）不回放；上一条通道没发完的昼夜不带过来（开场已经说了）。
-        for item in buffered where !item.saysNightMode {
-            if let attachNow, let queuedAt = item.queuedAt,
-                attachNow.nanos - queuedAt.nanos > Self.pendingLifetime.nanos
-            {
-                continue
-            }
-            pending.append(item)
-        }
+        pending.append(contentsOf: carriedOver(buffered, replacing: replacing, at: attachNow))
         if !pending.isEmpty { wake?.yield(()) }
         ReceiverInterleaving.at(.eventBoxSwapped)
         await previous?.close()
         return current
+    }
+
+    /// 新挂上的这条通道从排着队的命令里带走哪些（按序）。开场（昼夜、主声音）已经排在前面了。
+    ///
+    /// **之前没有通道**（头一次挂上；上一条摘掉之后又排了队的）：排着的都是等这一条的，没过期的原样补发；
+    /// 手指的账没清——那几份触控报告是照它出的，清了的话挂上之后只动一根手指，报告里就只剩它一根。有一份
+    /// 触控报告过期了的话（很久以前的操作不在连上那一刻回放），这一段触摸整个不算：排着的触控报告都不发，
+    /// 还按着的手指作废（`TouchContactTable.cancelAll`）——只补后半段，手机看到的是凭空按在半路上的一指。
+    ///
+    /// **换通道**（旧的那条还挂着、被这一条顶掉）：排着的是给旧连接的。
+    /// - 对手机请求的应答不带：手机在新通道里会收到一条它没问过的应答。
+    /// - 触控报告不带：迟到的触摸落在已经换了的画面上。换的那一刻还按着的手指作废，并在这条通道上明说一声
+    ///   「都抬起了」。
+    /// - 昼夜不带（开场说的就是最新的）。别的（要关键帧、按键、主声音）没过期的照带。
+    private func carriedOver(_ buffered: [Pending], replacing: Bool, at now: Instant?) -> [Pending] {
+        func expired(_ item: Pending) -> Bool {
+            guard let now, let queuedAt = item.queuedAt else { return false }
+            return now.nanos - queuedAt.nanos > Self.pendingLifetime.nanos
+        }
+        var carried = buffered.filter { !$0.saysNightMode && !$0.raw && !expired($0) }
+        let touchesAreStale = replacing || buffered.contains { $0.kind == Self.touchKind && expired($0) }
+        guard touchesAreStale else { return carried }
+        carried.removeAll { $0.kind == Self.touchKind }
+        let released = touches.cancelAll()
+        touchTallies.set(touches.tally)
+        // 手机在旧通道上见过它们按下：明说一声都抬起了，排在别的前面。等通道等过期的那一种手机从没见过，不说。
+        if replacing, let released, let device = touchDevice,
+            let body = try? BinaryPlist.serialize(Self.touchCommand(released, uuid: device))
+        {
+            carried.insert(Pending(body: body, key: nil, queuedAt: now, kind: Self.touchKind), at: 0)
+        }
+        return carried
+    }
+
+    /// 触控报告那一类命令在账里叫什么（`SentCommandLedger.kind(of:)`）。
+    private static let touchKind = "hid.touch"
+    /// 纯移动的触控报告排队时带的 key 的开头，后面跟着按着的槽位位图。
+    private static let touchMoveKey = "touch-move:"
+
+    private static func touchCommand(_ report: Data, uuid: String) -> BinaryPlist.Value {
+        .dict(["type": .string("hidSendReport"), "uuid": .string(uuid), "hidReport": .data(report)])
     }
 
     /// 第 `call` 通电话顶上来了（它的控制连接验证通过）：它之前各通的事件通道摘掉。
@@ -469,6 +589,8 @@ actor EventBox {
                 return
             }
             pending.append(Pending(body: body, key: key, queuedAt: now, kind: kind))
+        case .startAnew(let key):
+            pending.append(Pending(body: body, key: key, queuedAt: now, kind: kind))
         case .unique(let key):
             if pending.contains(where: { $0.key == key }) { return }
             pending.append(Pending(body: body, key: key, queuedAt: now, kind: kind))
@@ -516,18 +638,19 @@ actor EventBox {
     /// 触控事件 → 全槽位 HID 报告。`width`/`height` 是 iPhone 侧 CarPlay 画面的像素尺寸。
     func sendTouch(_ touch: TouchEvent, uuid: String, width: Int, height: Int) {
         guard !closed else { return }
+        touchDevice = uuid
         let x = CarPlayHID.coordinate(touch.point.x, extent: width)
         let y = CarPlayHID.coordinate(touch.point.y, extent: height)
-        let update = touches.apply(finger: touch.pointerID, x: x, y: y, phase: touch.phase)
+        // 队尾排着一份纯移动的话，这一份要也是纯移动就会换掉它：换不换得，手指的账说了算。
+        let tailIsAMove = pending.last?.key?.hasPrefix(Self.touchMoveKey) ?? false
+        let update = touches.apply(
+            finger: touch.pointerID, x: x, y: y, phase: touch.phase, previousCanBeReplaced: tailIsAMove)
         touchTallies.set(touches.tally)
         guard let update else { return }
-        sendCommand(
-            .dict([
-                "type": .string("hidSendReport"),
-                "uuid": .string(uuid),
-                "hidReport": .data(update.report),
-            ]),
-            coalescing: update.pureMove ? .replaceLast("touch-move:\(update.downMask)") : .none)
+        let key = "\(Self.touchMoveKey)\(update.downMask)"
+        let coalescing: Coalescing =
+            !update.pureMove ? .none : update.keepsPrevious ? .startAnew(key) : .replaceLast(key)
+        sendCommand(Self.touchCommand(update.report, uuid: uuid), coalescing: coalescing)
     }
 
     /// 喊停：关掉通道。之后到下一次 `open()` 之前，再来的连接当场关掉、再来的命令丢掉。
@@ -570,13 +693,15 @@ actor EventBox {
 
     /// 同步摘除当前通道的全部状态（不跨 await，避免 actor 重入时新旧状态交错），
     /// 返回待关闭的旧连接。
-    private func detach() -> (any Transport)? {
+    ///
+    /// - Parameter keepingTouches: 手指的账留着不清（`attach` 这样叫：留还是作废由 `carriedOver` 定）。
+    private func detach(keepingTouches: Bool = false) -> (any Transport)? {
         wake?.finish()
         wake = nil
         writer?.cancel()
         writer = nil
         pending.removeAll()
-        touches.reset()
+        if !keepingTouches { touches.reset() }
         // 两指正同时按着的那一回到这里算完了（见 `TouchContactTable.reset`）：账变了，抄一份出去。
         touchTallies.set(touches.tally)
         defer { transport = nil }

@@ -292,7 +292,11 @@ Tools/xcode/build-ios.sh        # 针对 iOS 构建应用，不签名
 
 用于分发的安装包应使用 `Tools/xcode/build-ios.sh` 构建（不签名、不含证书）。脚本最后输出一行结果摘要，
 退出码为 0 表示构建成功；产物位于 `.build/xcode/DerivedData/Build/Products/`。分发前运行
-`Tools/xcode/check-release-package.sh <CastLink.app 的路径>`，安装包内含配件证书或签名描述文件时该脚本返回 1。
+`Tools/xcode/check-release-package.sh <CastLink.app 或安装包归档的路径>`，安装包内含配件证书或签名描述文件时该脚本返回 1。
+
+该脚本同时检查安装包内的权限：`CastLink.app` 目录及其中的文件须对其他用户可读（目录还须可进入），否则同样返回 1。
+在 `umask 077` 下构建时 `CastLink.app` 为 `0700`、其中的文件为 `0600`；按包内权限安装的方式（如 TrollStore）安装后，
+应用无法读取自己的安装包，在 iOS 16.6 上启动即闪退。打包前执行 `chmod -R u+rwX,go+rX CastLink.app` 可修正。
 
 仅开发界面时，可在 Xcode 的 iOS 模拟器中运行（打开 `App/CastLink.xcodeproj`，选择 scheme `CastLink`），无需证书；
 模拟器不支持投射车载界面。
@@ -422,7 +426,11 @@ Tools/xcode/build-ios.sh        # 针对 iOS 构建应用，不签名
   名称与密码、诊断记录、摘要盐）。键值存储中仅清除 `AppDataSchema.ownedPrefixes` 前缀下的键，`keptKeys` 中的键保留。
   清除后写入新的格式版本，并记录 `app.data_reset from= to= cleared=`。
 - 某类数据清除失败时，记入 `AppDataSchema.pendingRetryKey`，此后每次启动仅重试这些类别。
-- 格式版本一致且无待重试项时，不执行任何操作。
+- 钥匙串中的车机热点不记入待重试项，改用分代：每次全清更换一个代号（`AppDataSchema.carWiFiGenerationKey`），
+  钥匙串中的记录带有写入时的代号，代号不符的记录读取时视为空（`CarWiFiVault.use(generation:)`）。全清时钥匙串
+  那一项删除失败的，记录中带 `left=carWiFi`；此后保存时直接覆盖，或在之后的启动中删除（只删代号不符的）。
+  这样全清之后新保存的热点不会被后续的重试删掉。
+- 格式版本一致且无待重试项时，只向热点库告知当前代号，不清除任何数据。
 - 用户导入的 MFi 证书不受影响。
 
 新增按车机或全局持久化的存储项时，须分别接入 `CarDataRegistry.Slot` 与 `AppDataSchema.Category`，

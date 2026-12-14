@@ -151,7 +151,7 @@ final class BrowserWireTests: XCTestCase {
                 var fields = ["\"type\":\"report\""]
                 for key in [
                     "viewer", "decoder", "secure", "codec", "width", "height", "framesIn", "framesShown",
-                    "framesFit", "audio",
+                    "framesFit", "framesDrawn", "framesPresented", "audio",
                     "audioPlayed", "errors", "lastError", "viewW", "viewH", "dpr",
                 ] where Int.random(in: 0..<6, using: &rng) != 0 {
                     fields.append("\"\(key)\":\(scalar())")
@@ -179,6 +179,7 @@ final class BrowserWireTests: XCTestCase {
                 for value in [
                     report.width, report.height, report.framesReceived, report.framesShown,
                     report.audioPacketsPlayed, report.errorCount, report.framesFit ?? 0,
+                    report.framesDrawn ?? 0, report.framesPresented ?? 0,
                 ] {
                     XCTAssertTrue((0...1_000_000_000_000).contains(value), json)
                 }
@@ -231,6 +232,29 @@ final class BrowserWireTests: XCTestCase {
         XCTAssertNil(try fit(""), "老页面不报：不知道")
         XCTAssertNil(try fit(#","framesFit":"298""#), "不是数：不知道")
         XCTAssertNil(try fit(#","framesFit":null"#))
+    }
+
+    /// 「画了几帧」（解码出来、画上去的）和「上屏了几帧」（真的赶上了一次屏幕刷新的）分开报：解码器一口气
+    /// 吐出来的两帧画在同一个刷新周期里，上屏的只有后一帧。报了才有；老页面不报、报的不是数，是「不知道」。
+    func testViewerReportFramesDrawnAndPresented() throws {
+        func report(_ fields: String) throws -> BrowserWire.ViewerReport {
+            guard
+                case .report(let report) = try BrowserWire.decodeControl(
+                    Data(#"{"type":"report","framesIn":300,"framesShown":265\#(fields)}"#.utf8))
+            else { throw ProtocolError.malformed("应解析为 report") }
+            return report
+        }
+        let both = try report(#","framesDrawn":265,"framesPresented":249"#)
+        XCTAssertEqual(both.framesDrawn, 265)
+        XCTAssertEqual(both.framesPresented, 249)
+        XCTAssertEqual(both.framesShown, 265, "原来那一项照旧")
+        let old = try report("")
+        XCTAssertNil(old.framesDrawn, "老页面不报：不知道")
+        XCTAssertNil(old.framesPresented)
+        let odd = try report(#","framesDrawn":-3,"framesPresented":"249""#)
+        XCTAssertEqual(odd.framesDrawn, 0, "负数按 0 算")
+        XCTAssertNil(odd.framesPresented, "不是数：不知道")
+        XCTAssertEqual(try report(#","framesDrawn":1e300"#).framesDrawn, 1_000_000_000_000, "过大封顶")
     }
 
     /// 窗口的屏幕像素数 = CSS 像素 × 设备像素比。老页面不报窗口大小：未知，不是「0×0 的窗口」。

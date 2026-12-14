@@ -122,10 +122,21 @@ final class HeldSink: ProjectionSink, @unchecked Sendable {
 
     func peerEvents(env: RuntimeEnv) -> AsyncThrowingStream<PeerEvent, any Error> {
         AsyncThrowingStream { continuation in
-            lock.withLock { listeners.append(continuation) }
+            let away = lock.withLock { () -> Bool in
+                listeners.append(continuation)
+                return leftTheNetwork
+            }
             continuation.onTermination = { [weak self] _ in self?.lock.withLock { self?.stopped += 1 } }
-            continuation.yield(.appeared(announced))
+            if !away { continuation.yield(.appeared(announced)) }
         }
+    }
+
+    private var leftTheNetwork = false
+
+    /// 这台接收端下线了，而且之后重新开始找也不报它（平常每重新找一遍它都报到一次），直到 `comeOnline()`。
+    func leaveTheNetwork() {
+        lock.withLock { leftTheNetwork = true }
+        goOffline()
     }
 
     /// 找接收端的那几回里已经被停掉（不再听）的有几回。
@@ -138,7 +149,36 @@ final class HeldSink: ProjectionSink, @unchecked Sendable {
 
     /// 这台接收端又在发现里出现了。
     func comeOnline() {
-        for listener in lock.withLock({ listeners }) { listener.yield(.appeared(announced)) }
+        let listening = lock.withLock { () -> [AsyncThrowingStream<PeerEvent, any Error>.Continuation] in
+            leftTheNetwork = false
+            return listeners
+        }
+        for listener in listening { listener.yield(.appeared(announced)) }
+    }
+
+    /// 发现里报一件事（别的接收端出现、同一个地址上换了一台……）。
+    func report(_ event: PeerEvent) {
+        for listener in lock.withLock({ listeners }) { listener.yield(event) }
+    }
+
+    private var targets: [DiscoveredPeer] = []
+    private var identity: String?
+    private var sessionsMade: [(target: DiscoveredPeer, identity: String?)] = []
+
+    /// 第 `session` 条会话（从 1 数）连的是哪一台、握手里它报的编号是什么。
+    func made(session: Int) -> (target: DiscoveredPeer, identity: String?)? {
+        lock.withLock { sessionsMade.indices.contains(session - 1) ? sessionsMade[session - 1] : nil }
+    }
+
+    /// 每一次连接连的是哪一台（开始过的都算，卡着的、没连成的也在里面），按先后。
+    var connectTargets: [DiscoveredPeer] { lock.withLock { targets } }
+    /// 之后建好的会话上，接收端在握手里报的编号；nil 是不报。
+    func sayIdentity(_ identity: String?) { lock.withLock { self.identity = identity } }
+
+    private var identityAt: [String: String] = [:]
+    /// 连到这个地址上的会话报这个编号（别的地址照 `sayIdentity` 给的）：两个地址上是两台不同的车机时用。
+    func sayIdentity(_ identity: String, at address: String) {
+        lock.withLock { identityAt[address] = identity }
     }
 
     /// 现在这条会话的对端没了（会话自己判了掉线：`closed()` 返回）。
@@ -147,6 +187,7 @@ final class HeldSink: ProjectionSink, @unchecked Sendable {
     func connect(to peer: DiscoveredPeer, env: RuntimeEnv) async throws -> any SinkSession {
         let ticket = lock.withLock { () -> Int in
             begun += 1
+            targets.append(peer)
             return begun
         }
         await waitAtTheGate(ticket)
@@ -163,14 +204,16 @@ final class HeldSink: ProjectionSink, @unchecked Sendable {
         if let failure { throw failure }
         let (alive, lifeline) = AsyncStream<Never>.makeStream()
         let (audioOutputChanges, audioOutput) = AsyncStream<SinkAudioOutput>.makeStream()
-        let microphone = lock.withLock { () -> Bool? in
+        let (microphone, identity) = lock.withLock { () -> (Bool?, String?) in
             lifelines.append(lifeline)
             audioOutputs.append(audioOutput)
-            return self.microphone
+            let said = identityAt[peer.id] ?? self.identity
+            sessionsMade.append((peer, said))
+            return (self.microphone, said)
         }
         return Session(
             owner: self, number: session, negotiated: format, alive: alive, receiverHasMicrophone: microphone,
-            audioOutputChanges: audioOutputChanges)
+            receiverIdentity: identity, audioOutputChanges: audioOutputChanges)
     }
 
     /// 卡着的时候等放行；等的那个任务被取消也放它走。
@@ -222,6 +265,7 @@ final class HeldSink: ProjectionSink, @unchecked Sendable {
         let negotiated: NegotiatedFormat
         let alive: AsyncStream<Never>
         let receiverHasMicrophone: Bool?
+        let receiverIdentity: String?
         let audioOutputChanges: AsyncStream<SinkAudioOutput>
         let inputEvents = AsyncStream<InputEvent> { _ in }
 

@@ -221,8 +221,19 @@ final class CarLifeFaultScenarioTests: XCTestCase {
         for step in 1..<10 { await car.sendTouch(action: 2, contacts: [(0, 100 + step * 10, 240)]) }
         await car.sendTouch(action: 1, contacts: [(0, 190, 240)])
         let source = running.source
-        try await waitUntil("11 条触控全部回注", timeoutSeconds: 60) { source.touchPhases.count == 11 }
-        XCTAssertEqual(source.touchPhases, ["began:0"] + Array(repeating: "moved:0", count: 9) + ["ended:0"])
+        try await waitUntil("抬起回注到了", timeoutSeconds: 60) { source.touchPhases.last == "ended:0" }
+        // 按下、抬起一条不少；中间的移动照先后到，内容源来不及取的那几下并成最新的一条（`InputBacklog`），
+        // 所以是 1 到 9 条，最后一条是手指最后到的地方（和抬起在同一处）。
+        let positions = source.inputs.compactMap { event -> Double? in
+            guard case .touch(let touch) = event else { return nil }
+            return touch.point.x
+        }
+        let moves = positions.count - 2
+        XCTAssertEqual(
+            source.touchPhases, ["began:0"] + Array(repeating: "moved:0", count: max(0, moves)) + ["ended:0"])
+        XCTAssertTrue((1...9).contains(moves), "移动 \(moves) 条")
+        XCTAssertEqual(positions, positions.sorted(), "触控位置照发出的先后到")
+        XCTAssertEqual(positions.dropLast().last, positions.last, "最后一条移动是最新的位置")
         let frames = try XCTUnwrap(car.latestFrames)
         XCTAssertTrue(frames.firstIsKeyframe && frames.isClean, "慢而碎的链路上：\(frames.summary)")
         try await FaultScenarios.stop(running)

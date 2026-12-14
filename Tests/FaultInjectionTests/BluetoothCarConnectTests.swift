@@ -1431,7 +1431,14 @@ final class BluetoothCarConnectTests: XCTestCase {
         let home = try text("Sources/AppUI/Views/HomeView.swift")
         for wired in [
             "let cars = model.carsAtHome(home)",
-            "BluetoothCarSection(model: model, card: card)",
+            "let deck = model.presentation.homeDeck(",
+            "home, cars: cars, snapshot: model.snapshot, savedWiFi: model.carWiFiSummaries)",
+            "if let card = deck.featured {",
+            "model: model, card: card, featured: true",
+            "ForEach(deck.others) { card in",
+            "HomeCarCard(model: model, card: card)",
+            "if case .below(let line) = cars.bluetoothPermission",
+            "if cars.bluetoothPermission == .onTheSearchingLine",
             "Text(cars.searchingLine ?? copy.cardSearching)",
         ] {
             XCTAssertTrue(home.contains(wired), "HomeView.swift 里没有 \(wired)")
@@ -2890,14 +2897,18 @@ final class BluetoothCarConnectTests: XCTestCase {
         ] {
             XCTAssertTrue(viewModel.contains(wired), "CastViewModel.swift 里没有 \(wired)")
         }
-        let homeView = try text("Sources/AppUI/Views/HomeView.swift")
+        let homeCard = try text("Sources/AppUI/Views/HomeCarCard.swift")
         // 存好接着投谁：首页那张车机表里的一组照表里的入口投那一台，别的时候投清单里那一行。
         for wired in [
-            "if let receiver = card.fillsHotspotFor {\n                button(copy.fillInHotspot) {\n",
-            "model.showWiFiEditor(for: receiver.peer, thenCastCar: car)",
-            "model.showWiFiEditor(for: receiver.peer, thenCast: receiver)",
+            "return card.fillsHotspotFor != nil",
+            "if card.hasForm {",
+            "Button(model.copy.fillInHotspot) { model.fillHotspot(for: card) }",
+            "case .card(let card) = item.group.body, let receiver = card.fillsHotspotFor",
+            "if let car = item.group.carID {",
+            "showWiFiEditor(for: receiver.peer, thenCastCar: car)",
+            "showWiFiEditor(for: receiver.peer, thenCast: receiver)",
         ] {
-            XCTAssertTrue(homeView.contains(wired), "HomeView.swift 里没有 \(wired)")
+            XCTAssertTrue(homeCard.contains(wired), "HomeCarCard.swift 里没有 \(wired)")
         }
         // 一轮到此为止、之后不会自己再听，要告诉它的只有一处：一段听满了回来问下一段时 App 不在前台活动状态
         // （一轮没有时间上限，「听满了」的那几处没有了）。

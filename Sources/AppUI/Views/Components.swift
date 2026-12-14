@@ -96,12 +96,13 @@ struct HomeLargeTitle: View {
     let title: String
     let isSearching: Bool
     let spoken: String
-    @ScaledMetric(relativeTo: .largeTitle) private var markSide: CGFloat = 28
+    @ScaledMetric(relativeTo: .largeTitle) private var markSide: CGFloat = 24
 
     var body: some View {
         HStack(alignment: .center, spacing: 9) {
             Text(title)
-                .font(.largeTitle.bold())
+                .castFont(33, weight: .bold)
+                .tracking(-0.8)
                 .lineLimit(1)
                 .minimumScaleFactor(0.6)
                 .accessibilityAddTraits(.isHeader)
@@ -110,8 +111,7 @@ struct HomeLargeTitle: View {
             }
             Spacer(minLength: 0)
         }
-        .padding(.top, 2)
-        .padding(.bottom, 4)
+        .frame(minHeight: 44)
     }
 }
 

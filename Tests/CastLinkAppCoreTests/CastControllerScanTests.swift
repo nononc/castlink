@@ -831,18 +831,17 @@ final class CastControllerScanTests: XCTestCase {
             try String(contentsOf: repository.appendingPathComponent(file), encoding: .utf8)
         }
         let home = try text("Sources/AppUI/Views/HomeView.swift")
+            .split(whereSeparator: \.isWhitespace).joined(separator: " ")
         for wired in [
             "if let scan = cars.scan {",
-            "if let progress = scan.progress {\n                    HStack(spacing: 12) {\n"
-                + "                        ProgressView()\n"
-                + "                        Text(progress).foregroundStyle(.secondary)",
-            "if let title = scan.button, let tap = scan.tap {\n                    Button {\n"
-                + "                        switch tap {\n"
-                + "                        case .scan: model.scanForCars()\n"
-                + "                        case .stop: model.stopScanningForCars()\n",
-            "case .scan: Label(title, systemImage: \"magnifyingglass\")",
-            "case .stop: Text(title).frame(maxWidth: .infinity)",
-            "if let footer = scan.footer {\n                    Text(footer)",
+            "if let progress = scan.progress { HStack(spacing: 12) { ProgressView() "
+                + "Text(progress).foregroundStyle(.secondary)",
+            "if let title = scan.button, let tap = scan.tap { switch tap { "
+                + "case .scan: entry(title, symbol: \"magnifyingglass\") { model.scanForCars() } "
+                + "case .stop: RowButton(title: title) { model.stopScanningForCars() }",
+            "private func entry(_ title: String, symbol: String, action: @escaping () -> Void) -> some View { "
+                + "Button(action: action)",
+            "if let footer = cars.scan?.footer { Text(footer) }",
         ] {
             XCTAssertTrue(home.contains(wired), "HomeView.swift 里没有 \(wired)")
         }
@@ -862,6 +861,7 @@ final class CastControllerScanTests: XCTestCase {
         }
         let appUI = [
             "Sources/AppUI/Views/HomeView.swift", "Sources/AppUI/CastViewModel.swift",
+            "Sources/AppUI/Views/HomeCarCard.swift", "Sources/AppUI/Views/ConnectionHelpView.swift",
             "Sources/AppUI/Views/CastDetailView.swift", "Sources/AppUI/Views/CastLinkRootView.swift",
             "App/CastLinkApp/CastLinkApp.swift", "App/CastLinkApp/LiveEnvironment.swift",
         ]

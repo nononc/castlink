@@ -357,10 +357,10 @@ public final class BrowserMultiViewerSession: SinkSession, @unchecked Sendable {
 
     /// 给人看的实时数（`SinkLiveStats`）。这一种接收端可以同时有好几位观众，发没发、丢没丢是各位
     /// 各算各的，所以三个累计数是**各位合起来的**（走了的观众留下的也在内）：
-    /// - `videoFramesSent`：交给网络去发的画面幅数。两位观众各收到同一幅，算两幅；晚来的观众从留着的那一段
-    ///   接上时拿到的那几幅（`BrowserJoinBacklog`）也算给它；
-    /// - `videoFramesDropped`：我们自己决定不给的——哪一位收不动时没放进它队列的、放进了又清掉的，和它缓过来
-    ///   之后等关键帧的那一段里没给的；
+    /// - `videoFramesSent`：写成了的画面幅数（交给网络的那一下返回了才算，见 `BrowserOutbox.Flow`）。两位观众
+    ///   各收到同一幅，算两幅；晚来的观众从留着的那一段接上时拿到的那几幅（`BrowserJoinBacklog`）也算给它；
+    /// - `videoFramesDropped`：没给到的——哪一位收不动时没放进它队列的、放进了又清掉的，它缓过来之后等关键帧
+    ///   的那一段里没给的，和往它的连接上写失败的那一幅；
     /// - `queueClears`：因为哪一位收不动，把它排着的整队清掉的次数。
     /// `backlog` 是此刻积得最多的那一位还没发出去的字节数（一位观众都没有时说不出，为 nil）；`viewers` 是此刻
     /// 几位。读它只拿几把很短的锁、不等人；会话收尾之后照样读得出最后的累计。
@@ -642,6 +642,8 @@ public final class BrowserMultiViewerSession: SinkSession, @unchecked Sendable {
         if let latest = leaving.latest {
             note.fields += [.init("received", "\(latest.received)"), .init("shown", "\(latest.shown)")]
             if let fit = latest.fit { note.fields.append(.init("fit", "\(fit)")) }
+            if let drawn = latest.drawn { note.fields.append(.init("drawn", "\(drawn)")) }
+            if let presented = latest.presented { note.fields.append(.init("presented", "\(presented)")) }
             note.fields.append(.init("decoder", latest.decoder))
         }
         // 它最近一次报的窗口，按屏幕像素（页面报的窗口 × 设备像素比，收的时候夹过范围）。一次都没报过的

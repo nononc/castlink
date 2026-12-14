@@ -757,6 +757,17 @@ final class EasyConnReverseEdgeTests: XCTestCase {
     func testDefaultDepthIsASafetyBoundNotAPolicy() async throws {
         XCTAssertEqual(EasyConnReverseSink.defaultPrefetch, 4)
         XCTAssertEqual(EasyConnReverseSink.defaultMaxDepth, 64)
+        let requests = try await keyframeRequestsAtDefaultDepth(overflow: true)
+        XCTAssertEqual(requests, 1, "第 69 帧才清队，而且只清这一次")
+    }
+
+    /// 只发到第 68 帧（队里正好 64 帧）就收场：不请求关键帧。
+    func testDefaultQueueDoesNotClearOnABacklogBelowTheBound() async throws {
+        let requests = try await keyframeRequestsAtDefaultDepth(overflow: false)
+        XCTAssertEqual(requests, 0, "正好排满，不清队")
+    }
+
+    private func keyframeRequestsAtDefaultDepth(overflow: Bool) async throws -> Int {
         let fabric = InMemoryFabric()
         let env = RuntimeEnv(clock: VirtualClock(), random: DeterministicRandom(), fabric: fabric)
         let frozenConfig = EasyConnCapture.encode(EasyConnCapture.Config(width: 2016, height: 756))
@@ -779,51 +790,36 @@ final class EasyConnReverseEdgeTests: XCTestCase {
             }
         }
 
-        // 68 帧（第一帧是关键帧——在它之前的增量帧宿不发）：4 帧预取送走，64 帧在队里，
-        // 正好到上限但还没溢出。
-        try await session.send(
-            .video(
-                VideoFrame(codec: .h264, annexB: Data([0, 0, 0, 1, 0x65, 0x88]), ptsNanos: 0, keyframe: true))
-        )
-        try await sendDeltas(67)
-        // 第 69 帧入队：溢出，清队并要关键帧。
-        try await sendDeltas(1)
+        do {
+            // send 只等入队，真正写出是另一个任务。先等 4 帧预取写成，否则连续交 68 帧
+            // 有可能第 65 帧就塞满队，测到的只是写任务有没有轮到。
+            try await session.send(
+                .video(
+                    VideoFrame(
+                        codec: .h264, annexB: Data([0, 0, 0, 1, 0x65, 0x88]), ptsNanos: 0, keyframe: true)))
+            try await sendDeltas(3)
+            try await waitUntil("4 帧预取都已写成", timeoutSeconds: 10) {
+                session.liveStats?.videoFramesSent == 4
+            }
+            try await sendDeltas(64)
+            let full = try XCTUnwrap(session.liveStats)
+            XCTAssertEqual(full.videoFramesSent, 4)
+            XCTAssertEqual(full.queueClears, 0)
+            XCTAssertEqual(full.videoFramesDropped, 0)
+            if overflow {
+                try await sendDeltas(1)
+                let cleared = try XCTUnwrap(session.liveStats)
+                XCTAssertEqual(cleared.queueClears, 1)
+                XCTAssertEqual(cleared.videoFramesDropped, 65, "排队的 64 帧和刚到的增量帧都已不可用")
+            }
+        } catch {
+            await session.teardown()
+            throw error
+        }
         await session.teardown()  // 结束事件流，下面把发生过的事件全部读出来
         var keyframeRequests = 0
         for await event in session.inputEvents where event == .keyframeRequest { keyframeRequests += 1 }
-        XCTAssertEqual(keyframeRequests, 1, "积到队深上限才清队，而且只清这一次")
-    }
-
-    /// 上一条的另一半：只积压 68 帧（没到上限）时，一次关键帧请求都没有。
-    func testDefaultQueueDoesNotClearOnABacklogBelowTheBound() async throws {
-        let fabric = InMemoryFabric()
-        let env = RuntimeEnv(clock: VirtualClock(), random: DeterministicRandom(), fabric: fabric)
-        let frozenConfig = EasyConnCapture.encode(EasyConnCapture.Config(width: 2016, height: 756))
-        fabric.serve(TransportEndpoint("car:10930")) { invite in
-            Task {
-                guard let ch = await Self.bringUpCar(fabric, invite) else { return }
-                _ = ch.media  // 永不拉帧
-                try? await ch.ctrl.send(EasyConnFraming.control(0x10, frozenConfig))
-            }
-        }
-        let sink = EasyConnReverseSink()
-        var peers: [DiscoveredPeer] = []
-        for await p in sink.discover(env: env) { peers.append(p) }
-        let session = try await sink.connect(to: try XCTUnwrap(peers.first), env: env)
-        // 第一帧是关键帧（在它之前的增量帧宿不发），后面 67 帧增量。
-        try await session.send(
-            .video(
-                VideoFrame(codec: .h264, annexB: Data([0, 0, 0, 1, 0x65, 0x88]), ptsNanos: 0, keyframe: true))
-        )
-        let delta = Data([0, 0, 0, 1, 0x41, 0x9A])
-        for _ in 0..<67 {
-            try await session.send(
-                .video(VideoFrame(codec: .h264, annexB: delta, ptsNanos: 0, keyframe: false)))
-        }
-        await session.teardown()
-        var keyframeRequests = 0
-        for await event in session.inputEvents where event == .keyframeRequest { keyframeRequests += 1 }
-        XCTAssertEqual(keyframeRequests, 0, "68 帧没到队深上限：不清队")
+        return keyframeRequests
     }
 
     /// 超龄丢弃整链：车机先拉走关键帧，之后停拉一阵（虚拟钟推进过阈值），再恢复拉帧；

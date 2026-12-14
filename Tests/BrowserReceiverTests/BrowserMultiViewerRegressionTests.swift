@@ -98,6 +98,17 @@ final class BrowserMultiViewerRegressionTests: XCTestCase {
         return channel
     }
 
+    /// 给在场的各位观众一个关键帧：屏上有了画面，它们的触摸才转给内容源（见
+    /// `BrowserTouchesNeedAFreshPictureTests`）。
+    private func showPicture(
+        _ rig: Rig, to viewers: [GatedBrowserChannel], file: StaticString = #filePath, line: UInt = #line
+    ) async throws {
+        try await rig.sink.send(ReviewFrames.key(100))
+        try await eventually("关键帧到了各位观众", file: file, line: line) {
+            viewers.allSatisfy { $0.deliveredVideoKinds.contains("key") }
+        }
+    }
+
     // MARK: - 互不拖累与任务句柄不累积
 
     func testViewerThatStoppedReadingDoesNotHoldUpTheOthers() async throws {
@@ -191,6 +202,7 @@ final class BrowserMultiViewerRegressionTests: XCTestCase {
         let rig = makeRig()
         let first = try await join(rig)
         let second = try await join(rig)
+        try await showPicture(rig, to: [first, second])
 
         first.push(#"{"type":"touches","points":[{"id":1,"x":0.125,"y":0.5}]}"#)
         try await eventually("第一位按下") { rig.inputs.touches == ["began:0@0.125"] }
@@ -222,6 +234,7 @@ final class BrowserMultiViewerRegressionTests: XCTestCase {
         let rig = makeRig()
         let first = try await join(rig)
         let second = try await join(rig)
+        try await showPicture(rig, to: [first, second])
 
         first.push(#"{"type":"touches","points":[{"id":1,"x":0.125,"y":0.5}]}"#)
         try await eventually("第一位按下") { rig.inputs.touches == ["began:0@0.125"] }
@@ -239,6 +252,7 @@ final class BrowserMultiViewerRegressionTests: XCTestCase {
         let rig = makeRig()
         let first = try await join(rig)
         let second = try await join(rig)
+        try await showPicture(rig, to: [first, second])
         XCTAssertTrue(rig.sink.touchArbiterIsIdle)
 
         first.push(#"{"type":"touches","points":[{"id":1,"x":0.125,"y":0.5}]}"#)

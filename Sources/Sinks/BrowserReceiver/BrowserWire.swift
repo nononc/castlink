@@ -171,6 +171,11 @@ public enum BrowserWire {
         /// 按帧到的间隔算，屏上最多画得下几帧（按每秒刷新 60 次；一帧离上一帧不到一个刷新周期的，按隔了几成算）。
         /// 拿它和 `framesShown` 比，分得出「本来就画不下」和「浏览器收到了没画」。老页面不报，为 nil。
         public var framesFit: Int?
+        /// 画了几帧（解码出来、画上去的）和其中上屏了几帧（赶上了一次屏幕刷新的）。解码器一口气吐出来的两帧画在
+        /// 同一个刷新周期里，上屏的只有后一帧，所以后一个不比前一个多。`framesShown` 在 WebCodecs 上数的是前
+        /// 一个、在 MSE 上数的是后一个；这两项是分开数的。老页面不报，为 nil。
+        public var framesDrawn: Int?
+        public var framesPresented: Int?
         /// 声音状态：`running` / `suspended`（等用户点一下）/ `none`（没有声音）。
         public var audio: String
         public var audioPacketsPlayed: Int
@@ -198,7 +203,8 @@ public enum BrowserWire {
             width: Int = 0, height: Int = 0, framesReceived: Int = 0, framesShown: Int = 0,
             framesFit: Int? = nil, audio: String = "none", audioPacketsPlayed: Int = 0, errorCount: Int = 0,
             lastError: String = "",
-            status: String = "", viewWidth: Int = 0, viewHeight: Int = 0, pixelRatio: Double = 1
+            status: String = "", viewWidth: Int = 0, viewHeight: Int = 0, pixelRatio: Double = 1,
+            framesDrawn: Int? = nil, framesPresented: Int? = nil
         ) {
             self.viewer = viewer
             self.decoder = decoder
@@ -210,6 +216,8 @@ public enum BrowserWire {
             self.framesReceived = framesReceived
             self.framesShown = framesShown
             self.framesFit = framesFit
+            self.framesDrawn = framesDrawn
+            self.framesPresented = framesPresented
             self.audio = audio
             self.audioPacketsPlayed = audioPacketsPlayed
             self.errorCount = errorCount
@@ -303,7 +311,10 @@ public enum BrowserWire {
                     status: text(dict["status"], limit: 120),
                     viewWidth: min(count(dict["viewW"]), maxViewSide),
                     viewHeight: min(count(dict["viewH"]), maxViewSide),
-                    pixelRatio: pixelRatio(dict["dpr"])))
+                    pixelRatio: pixelRatio(dict["dpr"]),
+                    framesDrawn: numeric(dict["framesDrawn"]) == nil ? nil : count(dict["framesDrawn"]),
+                    framesPresented: numeric(dict["framesPresented"]) == nil
+                        ? nil : count(dict["framesPresented"])))
         case "keyframe":
             return .keyframe
         default:

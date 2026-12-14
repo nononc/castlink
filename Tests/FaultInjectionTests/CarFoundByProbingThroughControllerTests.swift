@@ -118,6 +118,7 @@ final class CarFoundByProbingThroughControllerTests: XCTestCase {
         let addresses = VirtualLocalAddresses([])
         let wall = Box(Date(timeIntervalSince1970: 1_800_000_000))
         let source = ScriptedSource()
+        let firstCarFrames = FrameRecorder()
         let keepAlive = KeepAlive()
         let monitor: LocalLinkMonitor
         let vault: CarWiFiVault
@@ -145,7 +146,8 @@ final class CarFoundByProbingThroughControllerTests: XCTestCase {
                 let random = DeterministicRandom(seed: 2 + UInt64(index))
                 VirtualEasyConnCar(
                     inviteEndpoint: invite, width: 1280, height: 720, pullCount: 1_000_000,
-                    reconnectable: true, reportedHUID: car.identity.serial
+                    reconnectable: true, reportedHUID: car.identity.serial,
+                    recorder: index == 0 ? firstCarFrames : FrameRecorder()
                 ).start(env: RuntimeEnv(clock: clock, random: random, fabric: wire))
             }
             let runtime = RuntimeEnv(
@@ -1325,6 +1327,7 @@ final class CarFoundByProbingThroughControllerTests: XCTestCase {
         let inFront = await controller.castForShortcut()
         XCTAssertEqual(inFront, .searching)
         XCTAssertEqual(chain.linkCount, linksBefore + 1)
+        let probeMark = chain.clock.scheduledCount
         let inBackground = await controller.castInBackgroundForShortcut()
         XCTAssertEqual(inBackground, .searching, "已经在找了：不另起一遍")
         await chain.theAppComesBackToTheFront()
@@ -1333,19 +1336,37 @@ final class CarFoundByProbingThroughControllerTests: XCTestCase {
             chain.notes.notes(about: "ble.connect").contains { $0["state"] == "cancelled" },
             "后一个操作、到前台的那一下都不收正办着的那一回")
 
+        try await waitUntil("保活那一头已经就绪") {
+            chain.notes.notes(about: "shortcut.probe").last?["state"] == "ready"
+        }
+        let tick = CastController.shortcutProbeTick
+        let armed = await chain.clock.newTimer(since: probeMark, lasting: tick)
+        XCTAssertTrue(armed, "后台操作已点起保活，第一格已经排上")
+        let firstTick = chain.clock.now().nanos + tick.nanos
         try await chain.theNewestLinkOpensAndTheCarGivesItsHotspot(since: mark)
         try await chain.thePhoneJoinsAndTheSilentCarIsProbed()
         try await chain.untilThePicture("投上了")
+        let casting = await controller.snapshot.session
+        let number = try XCTUnwrap(casting?.castNumber)
+        // 保活每 10 秒检查一次，连接静默 6 秒就可能被判掉线。不能在投着时一口气空走
+        // 10 秒再赌哪一边先被调度。每一步都让车机确实收到新帧，只走到保活的第一格。
+        while chain.clock.now().nanos < firstTick {
+            let sequence = try XCTUnwrap(chain.source.emitVideo())
+            try await waitUntil("车机收到了第 \(sequence) 帧") {
+                guard case .video(let video)? = await chain.firstCarFrames.frames.last else { return false }
+                return ScriptedFrames.read(video.annexB)?.sequence == sequence
+            }
+            chain.idle(seconds: 1)
+        }
+        try await waitUntil("先点起来的那一段保活让给了这一次投屏") {
+            chain.notes.notes(about: "shortcut.probe").last?["state"] == "yielded"
+        }
+        let after = await controller.snapshot.session
+        XCTAssertEqual(after?.castNumber, number)
+        XCTAssertEqual(after?.reconnects, 0)
         XCTAssertEqual(chain.starts.count, startsBefore + 1, "只投一次")
-        let probes: @Sendable () -> [String?] = {
-            chain.notes.notes(about: "shortcut.probe").map { $0["state"] }
-        }
-        for _ in 0..<3 where probes().last != "yielded" {
-            chain.idle(seconds: 10)
-            for _ in 0..<100 { await Task.yield() }
-        }
-        try await waitUntil("先点起来的那一段保活让给了这一次投屏") { probes().last == "yielded" }
-        if case .streaming? = await controller.snapshot.session?.phase {} else { XCTFail("还投着") }
+        XCTAssertEqual(chain.linkCount, linksBefore + 1, "只建一条蓝牙通道")
+        if case .streaming? = after?.phase {} else { XCTFail("交接后仍应投着：\(String(describing: after?.phase))") }
         await controller.stopCasting()
     }
 

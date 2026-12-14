@@ -45,9 +45,11 @@ final class BrowserOutbox: @unchecked Sendable {
     }
 
     /// 给人看的实时数里这位观众名下的三样（`SinkLiveStats`）：
-    /// - `picturesSent`：交给网络去发的画面幅数（发送任务取走的那一刻算；还排着的不算）；
-    /// - `picturesDropped`：我们自己决定不给它的画面幅数——它收不动时没放进队列的、放进了队列又清掉的，和它
-    ///   缓过来之后等关键帧的那一段里没给的（为了不连累别的观众，这一段可以有好几秒）；
+    /// - `picturesSent`：写成了的画面幅数——发送任务把它交给网络、那一下返回了才算（回来取下一条的时候记）。
+    ///   还排着的、正写着的不算；写失败的不算（原来是取走的那一刻就算，往坏了的连接上写的那一幅也成了
+    ///   「已发送」）。
+    /// - `picturesDropped`：没给到它的画面幅数——它收不动时没放进队列的、放进了队列又清掉的，它缓过来之后等
+    ///   关键帧的那一段里没给的（为了不连累别的观众，这一段可以有好几秒），和写失败的那一幅；
     /// - `clears`：因为它收不动，把排着的整队清掉过几次。
     /// 它没说准备好之前、刚连上等头一个关键帧时跳过去的增量帧、它播不了的编码，都不在里面：那不是「丢」。
     struct Flow: Sendable, Equatable {
@@ -70,6 +72,8 @@ final class BrowserOutbox: @unchecked Sendable {
     /// 已被发送任务取走、还在等网络写完的那一条。
     private var inFlightBytes = 0
     private var inFlight = false
+    /// 正在发的那一条是不是一幅画面：写成了记「已发送」，写失败记「没给到」。
+    private var inFlightPicture = false
     private var completed = 0
     private var waiter: CheckedContinuation<Void, Never>?
     /// 在等「队列发空」的那一个（收场时的告别消息用），见 `idle()`。
@@ -142,6 +146,8 @@ final class BrowserOutbox: @unchecked Sendable {
                     inFlight = false
                     inFlightBytes = 0
                     completed += 1
+                    if inFlightPicture { tally.picturesSent += 1 }
+                    inFlightPicture = false
                 }
                 if closed { return (nil, true, nil) }
                 guard head < items.count else {
@@ -158,7 +164,7 @@ final class BrowserOutbox: @unchecked Sendable {
                 }
                 queuedBytes -= item.message.byteCount
                 if !item.droppable { queuedControl -= item.message.byteCount }
-                if item.picture { tally.picturesSent += 1 }
+                inFlightPicture = item.picture
                 inFlightBytes = item.message.byteCount
                 inFlight = true
                 return (item.message, true, nil)
@@ -202,6 +208,17 @@ final class BrowserOutbox: @unchecked Sendable {
         parked?.resume()
     }
 
+    /// 发送任务取走的那一条没写成（连接坏了）：是一幅画面的话记进「没给到它的」，不算已发送。
+    func sendFailed() {
+        lock.withLock {
+            guard inFlight else { return }
+            if inFlightPicture { tally.picturesDropped += 1 }
+            inFlight = false
+            inFlightPicture = false
+            inFlightBytes = 0
+        }
+    }
+
     /// 关闭：丢弃全部积压，唤醒发送任务让它结束。此后入队无效、积压恒为 0。
     func close() {
         let parked = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
@@ -211,7 +228,9 @@ final class BrowserOutbox: @unchecked Sendable {
             queuedBytes = 0
             queuedControl = 0
             inFlightBytes = 0
+            // 正写着的那一条写没写成说不准（这一次投屏收场了、这位观众走了）：两边都不算。
             inFlight = false
+            inFlightPicture = false
             let parked = [waiter, idleWaiter].compactMap { $0 }
             waiter = nil
             idleWaiter = nil

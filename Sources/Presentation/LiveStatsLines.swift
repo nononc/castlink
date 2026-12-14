@@ -96,8 +96,10 @@ extension CastPresentation {
 
     /// 码率和这一秒实际的帧数；尺寸那一行状态里已经有，不重复。还没谈成格式时「—」。
     private func videoLine(_ stats: LiveStats) -> [LiveStatsLines.Part] {
-        guard stats.video.width != nil else { return [LiveStatsLines.Part(Self.missingValue)] }
-        let fps = String(Int(stats.video.framesPerSecond.rounded()))
+        guard stats.video.width != nil, stats.video.bitsPerSecond.isFinite,
+            let rate = Int(exactly: stats.video.framesPerSecond.rounded()), rate >= 0
+        else { return [LiveStatsLines.Part(Self.missingValue)] }
+        let fps = String(rate)
         return [
             LiveStatsLines.Part(Self.bitrateText(stats.video.bitsPerSecond)),
             LiveStatsLines.Part(copy.framesPerSecond(fps)),
@@ -136,7 +138,7 @@ extension CastPresentation {
     static func backlogIsHigh(_ transport: LiveStats.Transport) -> Bool {
         switch (transport.backlog, transport.backlogClearsAt) {
         case (.milliseconds(let now)?, .milliseconds(let line)?), (.bytes(let now)?, .bytes(let line)?):
-            return line > 0 && now * 2 >= line
+            return line > 0 && now >= line / 2 + line % 2
         default:
             return false
         }
@@ -148,7 +150,7 @@ extension CastPresentation {
     ///
     /// 颜色：只有一路、这一秒有声时，「有声」那一段标成好的（画成绿的）。无声是平常的事，不标；两路以上时
     /// 一段里是「名字 采样率 有没有声」连着的，整段上色太重，不标。
-    private func audioLine(_ audio: LiveStats.Audio) -> [LiveStatsLines.Part] {
+    func audioLine(_ audio: LiveStats.Audio) -> [LiveStatsLines.Part] {
         var parts = [LiveStatsLines.Part(copy.audioState(audio.state))]
         switch audio.state {
         case .playing, .idle:

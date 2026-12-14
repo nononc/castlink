@@ -394,4 +394,49 @@ final class SessionProgressTests: XCTestCase {
         }
         XCTAssertEqual(connecting.phase, .connecting, "阶段不受影响")
     }
+
+    // MARK: 重连去试的那一行没有编号
+
+    /// 这一次投屏认定了是哪一台（它自己宣告的，或者试连到之后照握手里报的认下的）；重连时去试的是它原来那个
+    /// 地址，报上来的是没有编号的那一行。认定的那一台不因此变回一行没名没姓的地址：编号、名字留着，地址照
+    /// 去试的那一个。带着编号来的（它换了地址宣告出来、别的协议的）照来的算。
+    func testReconnectingToARowWithoutAnIdentityKeepsWhoTheCastIsFor() {
+        let row = DiscoveredPeer(
+            id: "192.168.43.1:10930", name: "192.168.43.1", sinkID: sink, origin: .probed)
+        var probed = SessionProgress(peer: row)
+        probed.apply(.connecting(peer: row, attempt: 0))
+        probed.identified(as: "HU-MINE", name: "我的车")
+        probed.apply(.connected(format))
+        probed.apply(.streaming)
+        XCTAssertEqual(probed.peer.identity, "HU-MINE")
+
+        probed.apply(.interrupted(TransportError.closed))
+        probed.apply(.connecting(peer: row, attempt: 1))
+        XCTAssertEqual(probed.peer.identity, "HU-MINE", "重连的当中还是认定的那一台")
+        XCTAssertEqual(probed.peer.name, "我的车")
+        XCTAssertEqual(probed.peer.id, row.id)
+        if case .reconnecting = probed.phase {} else { XCTFail("阶段照常：正在重连，是 \(probed.phase)") }
+
+        // 它自己宣告的那一台，重连时清单里它那儿是一行没有编号的：同样留着。
+        var announced = streaming()
+        announced.apply(.interrupted(TransportError.closed))
+        let unnamedAtItsAddress = DiscoveredPeer(
+            id: car().id, name: "192.168.43.77", sinkID: sink, origin: .probed)
+        announced.apply(.connecting(peer: unnamedAtItsAddress, attempt: 1))
+        XCTAssertEqual(announced.peer.identity, "HU-1")
+        XCTAssertEqual(announced.peer.name, "车机")
+
+        // 带着编号来的照来的算：换了地址的同一台、编号不同的另一台都是。
+        let moved = car("192.168.43.91")
+        announced.apply(.connecting(peer: moved, attempt: 2))
+        XCTAssertEqual(announced.peer, moved)
+        let other = DiscoveredPeer(id: car().id, name: "另一台", sinkID: sink, identity: "HU-2")
+        announced.apply(.connecting(peer: other, attempt: 3))
+        XCTAssertEqual(announced.peer, other)
+
+        // 头一次连接、还没认定是谁的照旧：来的是什么就是什么。
+        var fresh = SessionProgress(peer: row)
+        fresh.apply(.connecting(peer: row, attempt: 0))
+        XCTAssertEqual(fresh.peer, row)
+    }
 }

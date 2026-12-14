@@ -7,17 +7,20 @@ import XCTest
 
 /// 一次发送卡在半路时（链路断在一帧中间、车机不收了），喊停、热点掉线、会话判死各要等多久。
 ///
-/// 亿连往外写的地方有三处，卡住的那次写在谁的任务里，三种都摆成确定的：
-/// - 画面，源来了一帧而车机给的额度还有：在编排器的发帧任务里写（产品默认领先车机 4 帧，绝大多数帧走这里）；
-/// - 画面，车机来了拉帧请求而队里有帧：在读视频通道的任务里写；
-/// - 声音：在声音自己的发送任务里写（业务通道）。收尾时还要在同一条连接上补一个「停止声音」。
+/// 亿连往外写的地方两处，各有自己的写任务：画面在视频通道的写任务里写（`MediaChannel.startWriter`），声音在
+/// 声音的发送任务里写（业务通道；收尾时还要在同一条连接上补一个「停止声音」）。卡住的那次写是怎么起的头，
+/// 三种都摆成确定的：
+/// - 画面，源来了一帧而车机给的额度还有：这一帧一入队就发（产品默认领先车机 4 帧，绝大多数帧是这样发的）。
+///   原来这一下是在编排器的发帧任务里写的，卡住时编排器跟着卡；
+/// - 画面，车机来了拉帧请求而队里有帧：车机来拉时发。原来这一下是在读视频通道的任务里写的；
+/// - 声音。
 ///
 /// 传输的停滞时限给 30 秒，会话的判活时限也给 30 秒（判死那一条除外），
 /// 所以「一秒内有反应」只可能是这个反应没有去等那次卡住的发送。
 final class StuckSendTests: XCTestCase {
     enum Holder: String, CaseIterable {
-        case coordinator = "画面卡在编排器的发帧任务里"
-        case reader = "画面卡在读视频通道的任务里"
+        case coordinator = "画面卡住的那一帧是源交来时发的"
+        case reader = "画面卡住的那一帧是车机来拉时发的"
         case audioWriter = "声音卡在它的发送任务里"
     }
 
@@ -39,6 +42,8 @@ final class StuckSendTests: XCTestCase {
         let source: ScriptedSource
         let log: SessionLog
         let run: Outcome<Void>
+        /// 手机最多领先车机几帧（`EasyConnReverseSink` 的 `prefetch`）。
+        let prefetch: Int
         /// 视频通道（手机这头）。
         let media: FaultyLink
         /// 手机往车机发的那条业务通道：声音走它。
@@ -47,8 +52,16 @@ final class StuckSendTests: XCTestCase {
         let sessions: CaughtSessions
     }
 
+    /// 视频这一路照哪一套数摆。
+    enum Pacing: String, CaseIterable {
+        /// 只领先车机一帧、队里的帧不按年龄清：好把「谁起的头」摆成确定的。
+        case oneAhead = "领先 1 帧、不按年龄清"
+        /// 产品默认的那一套（`EasyConnReverseSink.defaultPrefetch` / `defaultMaximumFrameAge`）。
+        case product = "产品默认（领先 4 帧、500 毫秒清）"
+    }
+
     /// 一条在推流的亿连会话，出帧由用例一帧一帧给。
-    private func startCast(seed: UInt64, liveness: TimeSpan) async throws -> Rig {
+    private func startCast(seed: UInt64, liveness: TimeSpan, pacing: Pacing = .oneAhead) async throws -> Rig {
         var faults = LinkFaults()
         faults.sendStallLimit = .seconds(30)
         faults.blackholeBufferBytes = 10
@@ -60,8 +73,11 @@ final class StuckSendTests: XCTestCase {
         // 只领先车机一帧，好把「谁在写」摆成确定的；保活空帧 30 秒才发，不让它掺进来抢着写；
         // 队里的帧不按年龄清；起播前垫的那段静音关掉（这里按包数核车机收到的声音）；判了失败的会话收尾时
         // 连接当场关，不留着晚点关（这里收尾之后要数「什么都不剩」，留着的那一套在 `EasyConnLateCloseTests`）。
+        let prefetch = pacing == .product ? EasyConnReverseSink.defaultPrefetch : 1
         let sink = EasyConnReverseSink(
-            handshakeTimeoutNanos: 2_000_000_000, maximumFrameAge: nil, prefetch: 1,
+            handshakeTimeoutNanos: 2_000_000_000,
+            maximumFrameAge: pacing == .product ? EasyConnReverseSink.defaultMaximumFrameAge : nil,
+            prefetch: prefetch,
             pullHoldNanos: 30_000_000_000, audioCushion: nil, livenessTimeout: liveness,
             inviteCooldown: .milliseconds(5), lateCloseLimit: nil)
         let peer = DiscoveredPeer(id: "car:10930", name: "scripted", sinkID: sink.id)
@@ -78,8 +94,8 @@ final class StuckSendTests: XCTestCase {
         let media = try XCTUnwrap(world.faults.links(.accepted("phone:10710", ordinal: 0)).first)
         let downlink = try XCTUnwrap(world.faults.links(.accepted("phone:10922", ordinal: 1)).first)
         return Rig(
-            world: world, car: car, source: source, log: log, run: run, media: media, downlink: downlink,
-            sessions: catching.caught)
+            world: world, car: car, source: source, log: log, run: run, prefetch: prefetch, media: media,
+            downlink: downlink, sessions: catching.caught)
     }
 
     private func emitAndWaitForArrival(_ rig: Rig, count: Int, _ what: String) async throws {
@@ -97,7 +113,7 @@ final class StuckSendTests: XCTestCase {
 
         switch holder {
         case .coordinator:
-            // 此刻没有哪一轮在写，车机给的额度还有：下一帧一到，就在编排器的发帧任务里写。
+            // 此刻没有哪一帧在写，车机给的额度还有：下一帧一到就发。
             // 「额度还有」要等出来：车机收到第 3 帧不等于它跟着发的那次拉帧请求手机已经处理了——第 3 帧要是
             // 预先发出去的，请求没处理到之前手机一幅都不能再发；这时把链路弄坏，请求就再也到不了，下一帧留在
             // 队里、没有哪一次发送会卡住（快等模式下挤着跑撞到过，等「一次发送卡住」等满 5 秒）。
@@ -105,18 +121,20 @@ final class StuckSendTests: XCTestCase {
             await applyStall(rig, stall, on: media)
             rig.source.emitVideo()
         case .reader:
-            // 先让车机拉到第 4 帧为止：手机照规矩领先一帧，再往后的留在队里。
+            // 先让车机拉到第 4 帧为止：手机照规矩领先它几帧（`prefetch`），再往后的留在队里。
             // （按帧数定，不用 `holdPulls(true)`：那个落在车机「收下第 3 帧、还没要第 4 帧」之间的话，第 4 帧它就不读了。）
             car.holdPulls(afterFrames: 4)
             try await emitAndWaitForArrival(rig, count: 4, what)
-            let before = media.summary.bytesSent
-            rig.source.emitVideo()
-            try await waitUntil("\(what)：领先的那一帧已经写出去") { media.summary.bytesSent > before }
+            for _ in 0..<rig.prefetch {
+                let before = media.summary.bytesSent
+                rig.source.emitVideo()
+                try await waitUntil("\(what)：领先的那一帧已经写出去") { media.summary.bytesSent > before }
+            }
             let ahead = media.summary.bytesSent
             rig.source.emitVideo()
             try await Task.sleep(nanoseconds: 30_000_000)
             XCTAssertEqual(media.summary.bytesSent, ahead, "\(what)：再往后的帧应当留在队里")
-            // 链路出故障，然后车机来拉：队里那一帧在读视频通道的任务里写。
+            // 链路出故障，然后车机来拉：队里那一帧这时发。
             await applyStall(rig, stall, on: media)
             car.holdPulls(false)
         case .audioWriter:
@@ -222,34 +240,37 @@ final class StuckSendTests: XCTestCase {
         print("\(trigger.rawValue)（停滞时限 30 秒，每格 \(rounds) 次取最慢）：\n  " + lines.joined(separator: "\n  "))
     }
 
-    /// 画面卡住的时候，声音过不过得去（量现状，给弱网设计用）。
+    /// 画面卡住的时候，声音照走。
     ///
-    /// 编排器一帧一帧地送。画面那一帧卡在发送里、而这次发送又是在编排器的发帧任务里做的，后面的声音就排在
-    /// 它后面，一包也过不去；卡住的那次发送在读视频通道的任务里时，编排器是空着的，声音照走。
-    /// 产品默认领先车机 4 帧，绝大多数画面是在编排器的发帧任务里写的，所以弱网下画面写得慢、声音跟着卡。
-    ///
-    /// 断言的只有现在和改了之后都该成立的部分：链路恢复之后声音一包不少、次序不乱。
-    /// 「画面卡住期间过去了几包」只打出来；把视频的发送循环从调用方身上挪走之后，两种情形都应当是 5 / 5，
-    /// 那时把它改成断言。
-    func testAudioBehindAStuckVideoFrame() async throws {
+    /// 编排器一帧一帧地送。往视频口上写原来是「谁碰上谁写」：画面那一帧卡在发送里、而这次发送又是在编排器的
+    /// 发帧任务里做的，后面的声音就排在它后面，一包也过不去（产品默认领先车机 4 帧，绝大多数画面是这样写的，
+    /// 所以弱网下画面写得慢、声音跟着卡）；卡住的那次发送是车机来拉时起的，编排器空着，声音才照走。现在
+    /// 往视频口上写的是视频通道自己的写任务（`MediaChannel.startWriter`），入队即返回——两种起头、两套数
+    /// （只领先一帧的、产品默认的）都一样：画面卡住的 0.3 秒里 5 包声音都过去，次序不乱；画面恢复之后不再
+    /// 有补到的（没有积压要还）。
+    func testAudioIsNotHeldBehindAStuckVideoFrame() async throws {
         var lines: [String] = []
-        for holder in [Holder.coordinator, .reader] {
-            let what = "\(holder.rawValue)，这时来了 5 包声音"
-            let rig = try await startCast(seed: 1, liveness: .seconds(30))
-            try await jam(rig, holder: holder, stall: .beforeAnyByte, what)
-            let car = rig.car
-            XCTAssertEqual(car.latest?.audioPackets.count, 0)
-            for _ in 0..<5 { rig.source.emitAudio() }
-            try await Task.sleep(nanoseconds: 300_000_000)
-            let during = car.latest?.audioPackets.count ?? 0
-            lines.append("\(holder.rawValue)：画面卡住的 0.3 秒里，5 包声音过去了 \(during) 包")
+        for pacing in Pacing.allCases {
+            for holder in [Holder.coordinator, .reader] {
+                let what = "\(pacing.rawValue)，\(holder.rawValue)，这时来了 5 包声音"
+                let rig = try await startCast(seed: 1, liveness: .seconds(30), pacing: pacing)
+                try await jam(rig, holder: holder, stall: .beforeAnyByte, what)
+                let car = rig.car
+                XCTAssertEqual(car.latest?.audioPackets.count, 0)
+                for _ in 0..<5 { rig.source.emitAudio() }
+                try await Task.sleep(nanoseconds: 300_000_000)
+                let during = car.latest?.audioPackets.count ?? 0
+                lines.append("\(what)：画面卡住的 0.3 秒里过去了 \(during) 包")
+                XCTAssertEqual(during, 5, "\(what)：画面卡住的时候声音不该等它")
 
-            rig.media.resumeSends()
-            try await waitUntil("\(what)：画面恢复之后声音都到") { car.latest?.audioPackets.count == 5 }
-            XCTAssertEqual(
-                car.latest?.audioPackets, (0..<5).map(ScriptedSource.audioPayload), "\(what)：声音一包不少、次序不乱")
-            XCTAssertEqual(car.latest?.audioStarts, 1)
-            try await cleanUp(rig, what)
+                rig.media.resumeSends()
+                try await waitUntil("\(what)：画面恢复之后声音都在") { car.latest?.audioPackets.count == 5 }
+                XCTAssertEqual(
+                    car.latest?.audioPackets, (0..<5).map(ScriptedSource.audioPayload),
+                    "\(what)：声音一包不少、次序不乱")
+                XCTAssertEqual(car.latest?.audioStarts, 1)
+                try await cleanUp(rig, what)
+            }
         }
         print("画面卡住时的声音：\n  " + lines.joined(separator: "\n  "))
     }

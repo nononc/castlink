@@ -136,9 +136,10 @@ final class HomeSearchingInTitleTests: XCTestCase {
         let home = try text("Sources/AppUI/Views/HomeView.swift")
         for wired in [
             "let searching = model.presentation.showsSearchingInTitle(model.bluetoothCarConnection, home: home)",
-            "title: wide || !HomeTitleStyle.drawsOwnTitle ? nil : (model.copy.homeTitle, searching)",
-            "HomeLargeTitle(\n                        title: title.text, isSearching: title.isSearching, "
-                + "spoken: model.copy.cardSearching\n                    )",
+            "let ownTitle = !wide && HomeTitleStyle.drawsOwnTitle",
+            "title: ownTitle ? (model.copy.homeTitle, searching) : nil",
+            "HomeLargeTitle( title: title.text, isSearching: title.isSearching, "
+                + "spoken: model.copy.cardSearching) shortcuts(deck)",
             ".navigationTitle(model.copy.homeTitle)\n        .homeTitleBar(\n            model.copy.homeTitle, "
                 + "isSearching: searching, spoken: model.copy.cardSearching,\n"
                 + "            showsSmallTitle: HomeTitleLayout.showsSmallTitle(\n"
@@ -159,14 +160,17 @@ final class HomeSearchingInTitleTests: XCTestCase {
                 + "if nowWide { largeTitleRow = largeTitleRow.afterTurningSideways() }\n        }\n"
                 + "        .onAppear {\n            "
                 + "if wide { largeTitleRow = largeTitleRow.afterTurningSideways() }\n        }",
-            ".startsRightBelowTheBar(hasLargeTitle)",
+            ".startsRightBelowTheBar(hasLargeTitle || arrangesWide)",
             "ScrolledPastTop(\n                distance: CGFloat(\n                    "
                 + "HomeTitleLayout.largeTitleHidesAfterScrolling(\n                        "
                 + "rowHeight: largeTitleHeight.map(Double.init))),\n                "
                 + "isPast: $hasScrolledPastLargeTitle))",
             "value: proxy.frame(in: .global).minY + proxy.safeAreaInsets.top)",
         ] {
-            XCTAssertTrue(home.contains(wired), "HomeView.swift 里没有 \(wired)")
+            // 标题右边还有添加、记录入口；不把容器多一层缩进当成接线变化。
+            let native = home.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            let required = wired.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            XCTAssertTrue(native.contains(required), "HomeView.swift 里没有 \(wired)")
         }
         XCTAssertFalse(home.contains("if let measured"), "那一行没有人报了不许「不动」")
 

@@ -48,7 +48,19 @@ public struct SessionProgress: Sendable, Equatable {
     public mutating func apply(_ event: SessionEvent) {
         switch event {
         case .connecting(let target, let attempt):
-            peer = target
+            // 这一次投屏已经认定是哪一台了（它自己宣告的，或者试连到之后照握手里报的认下的，`identified`），而去连的
+            // 是一行没有编号的——重连时去试它原来那个地址，报上来的就是这样一行。认定的那一台不变：编号、名字
+            // 留着，地址照去连的那一个。不留的话重连的当中这一次投屏成了一行没名没姓的地址：收场记不到它名下；
+            // 上层拿不出它的编号去看那个地址上现在是不是别人（`CastController.reconnectTarget`），那个地址上
+            // 宣告出来的另一台会被当成它一遍一遍去连（出过：半分钟里连了 9 回，这一次投屏还被认成了那一台的）。
+            // 带着编号来的（它换了地址宣告出来的）照来的算。
+            if let identity = peer.identity, target.identity == nil, target.sinkID == peer.sinkID {
+                peer = DiscoveredPeer(
+                    id: target.id, name: peer.name, sinkID: peer.sinkID, identity: identity,
+                    origin: peer.origin)
+            } else {
+                peer = target
+            }
             isConnected = false
             if let lastCause, hasStreamed || attempt > 0 {
                 phase = .reconnecting(attempt: max(1, attempt), cause: lastCause)

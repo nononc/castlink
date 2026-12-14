@@ -51,9 +51,45 @@ public final class CarWiFiVault: CarWiFiStore, @unchecked Sendable {
     private let notes: (any DiagnosticNotes)?
     private let lock = NSLock()
 
+    /// 这个库认哪一代的记录（`use(generation:)`）。
+    private enum Generation {
+        /// 还没人说过：存着的不管是哪一代都认，存的时候记号照旧。
+        case any
+        /// 只认记号是这个的（nil 是没有记号的那一代）。
+        case only(String?)
+    }
+
+    /// 要在锁里读写。
+    private var generation = Generation.any
+
     public init(storage: CarWiFiSecretStorage, notes: (any DiagnosticNotes)? = nil) {
         self.storage = storage
         self.notes = notes
+    }
+
+    /// 启动时核对数据格式的那一步（`AppDataSchema`）说的：现在是这一代。存着的那一块带着存它时的记号，
+    /// 记号不是这一个的读出来当空——全清换一代之后，钥匙串里那一块哪怕当时没删掉，也读不到了；之后存的带着新的
+    /// 记号，从头存、把那一块盖掉。nil 是「还没有过记号」的那一代（加这个记号之前存下的都是）。
+    ///
+    /// 没人说过是哪一代的库（组合根没走那一步、用例直接建的）不挑：存着的都认。宁可认多了，不能一样都读不到。
+    public func use(generation token: String?) {
+        lock.withLock { generation = .only(token) }
+    }
+
+    /// 存着的那一块不是这一代的：整项删掉（它已经读不到了，留在钥匙串里只是占着）。本来就没有、就是这一代的、
+    /// 不是这里写的样子的不动。
+    public func discardOtherGenerations() throws {
+        try lock.withLock {
+            guard let data = try storage.read(), let record = Record(data), isOfAnotherGeneration(record)
+            else { return }
+            try storage.delete()
+        }
+    }
+
+    /// 要在锁里叫。
+    private func isOfAnotherGeneration(_ record: Record) -> Bool {
+        guard case .only(let token) = generation else { return false }
+        return record.generation != token
     }
 
     public func summaries() -> [String: CarWiFiSummary] {
@@ -89,6 +125,7 @@ public final class CarWiFiVault: CarWiFiStore, @unchecked Sendable {
             } catch CarWiFiVaultError.unreadableRecord where password != nil {
                 record = Record()
             }
+            if case .only(let token) = generation { record.generation = token }
             let existing = record.receivers.first { $0.receiver == receiver }
             let password = password ?? existing?.password ?? ""
             guard Self.isValid(receiver: receiver) else { throw CarWiFiVaultError.invalidReceiver }
@@ -122,6 +159,11 @@ public final class CarWiFiVault: CarWiFiStore, @unchecked Sendable {
                 cleared = true
                 return
             }
+            // 存着的那一块不是这一代的（读出来当空）：顺手整项删掉，不算清掉了这一台的。
+            if record.isEmpty, try storage.read() != nil {
+                try storage.delete()
+                return
+            }
             guard record.receivers.contains(where: { $0.receiver == receiver }) else { return }
             record.receivers.removeAll { $0.receiver == receiver }
             if record.isEmpty { try storage.delete() } else { try storage.write(record.encoded()) }
@@ -140,11 +182,11 @@ public final class CarWiFiVault: CarWiFiStore, @unchecked Sendable {
         try lock.withLock { try load() }
     }
 
-    /// 存着的全部；没存过是空的。要在锁里叫。
+    /// 存着的全部；没存过、存着的不是这一代的（`use(generation:)`）是空的。要在锁里叫。
     private func load() throws -> Record {
         guard let data = try storage.read() else { return Record() }
         guard let record = Record(data) else { throw CarWiFiVaultError.unreadableRecord }
-        return record
+        return isOfAnotherGeneration(record) ? Record() : record
     }
 
     static func isValid(networkName: String) -> Bool {
@@ -175,6 +217,8 @@ public final class CarWiFiVault: CarWiFiStore, @unchecked Sendable {
         }
 
         var version = Record.currentVersion
+        /// 存它的时候是哪一代（`CarWiFiVault.use(generation:)`）；加这个记号之前存下的没有。
+        var generation: String?
         /// 最近存的排前面。
         var receivers: [Entry] = []
 

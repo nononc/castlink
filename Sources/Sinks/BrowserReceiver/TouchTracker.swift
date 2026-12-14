@@ -60,6 +60,15 @@ public struct TouchTracker: Sendable {
         return core.reset()
     }
 
+    /// 这位观众屏上的画面没了（换了解码器、收不动之后在等关键帧）：还按着的手指各补一个 cancelled（按槽位
+    /// 升序）。不是 ended——抬起会被内容源当成「点完了一下」，而人按着的那幅画面已经不是此刻的了。
+    public mutating func cancel() -> [InputEvent] {
+        reset().map { event in
+            guard case .touch(let touch) = event else { return event }
+            return .touch(TouchEvent(phase: .cancelled, point: touch.point, pointerID: touch.pointerID))
+        }
+    }
+
     private func lowestFreeSlot() -> Int? {
         let used = Set(slots.values)
         return (0..<Self.maxContacts).first { !used.contains($0) }

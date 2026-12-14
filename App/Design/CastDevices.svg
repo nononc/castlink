@@ -1,0 +1,182 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="560" height="198" viewBox="0 0 560 198" role="img" aria-label="手机无线投屏到车机">
+  <title>CastLink · 软瓷玩具</title>
+  <g transform="translate(0 0) scale(1)" stroke-linecap="round" stroke-linejoin="round">
+    <defs>
+      <linearGradient id="porcelainSide" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0" stop-color="#e2f5ff"/>
+        <stop offset="0.3333" stop-color="#bed5ff"/>
+        <stop offset="0.6667" stop-color="#9db5ed"/>
+        <stop offset="1" stop-color="#758fd5"/>
+      </linearGradient>
+      <linearGradient id="porcelainTop" x1="0.2" y1="0" x2="0.85" y2="1">
+        <stop offset="0" stop-color="#fff"/>
+        <stop offset="0.5" stop-color="#f5fbff"/>
+        <stop offset="1" stop-color="#cfdeff"/>
+      </linearGradient>
+      <linearGradient id="caseSide" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0" stop-color="#9db7ff"/>
+        <stop offset="0.3333" stop-color="#584bda"/>
+        <stop offset="0.6667" stop-color="#3731af"/>
+        <stop offset="1" stop-color="#6456eb"/>
+      </linearGradient>
+      <radialGradient id="caseFront" cx=".16" cy=".07" r="1.04">
+        <stop offset="0" stop-color="#abdfff"/>
+        <stop offset="0.3333" stop-color="#63a6fc"/>
+        <stop offset="0.6667" stop-color="#5d6af6"/>
+        <stop offset="1" stop-color="#4a41d2"/>
+      </radialGradient>
+      <radialGradient id="cobalt" cx=".18" cy=".05" r="1.05">
+        <stop offset="0" stop-color="#83d5ff"/>
+        <stop offset="0.5" stop-color="#448efd"/>
+        <stop offset="1" stop-color="#385aec"/>
+      </radialGradient>
+      <linearGradient id="indent" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0" stop-color="#7499d4"/>
+        <stop offset="0.5" stop-color="#a6caee"/>
+        <stop offset="1" stop-color="#feffff"/>
+      </linearGradient>
+      <radialGradient id="turquoise" cx=".46" cy=".56" r=".77">
+        <stop offset="0" stop-color="#e0ffff"/>
+        <stop offset="0.5" stop-color="#9deafa"/>
+        <stop offset="1" stop-color="#6fbbec"/>
+      </radialGradient>
+      <radialGradient id="roof" cx=".3" cy=".08" r=".84">
+        <stop offset="0" stop-color="#fff69d"/>
+        <stop offset="0.3333" stop-color="#ffe768"/>
+        <stop offset="0.6667" stop-color="#ffb326"/>
+        <stop offset="1" stop-color="#df5d19"/>
+      </radialGradient>
+      <radialGradient id="bumper" cx=".4" cy=".28" r=".74">
+        <stop offset="0" stop-color="#fff08f"/>
+        <stop offset="0.3333" stop-color="#ffdb4d"/>
+        <stop offset="0.6667" stop-color="#ffac18"/>
+        <stop offset="1" stop-color="#f7811e"/>
+      </radialGradient>
+      <linearGradient id="candyglass" x1="0" y1="0" x2="0.35" y2="1">
+        <stop offset="0" stop-color="#73ceec"/>
+        <stop offset="0.5" stop-color="#356ba7"/>
+        <stop offset="1" stop-color="#22336c"/>
+      </linearGradient>
+      <linearGradient id="ring" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0" stop-color="#d36929"/>
+        <stop offset="0.5" stop-color="#f19039"/>
+        <stop offset="1" stop-color="#fff4a1"/>
+      </linearGradient>
+      <radialGradient id="lamp" cx=".4" cy=".32" r=".75">
+        <stop offset="0" stop-color="#fff"/>
+        <stop offset="0.5" stop-color="#fffdd7"/>
+        <stop offset="1" stop-color="#ffdda3"/>
+      </radialGradient>
+      <radialGradient id="rubber" cx=".4" cy=".32" r=".75">
+        <stop offset="0" stop-color="#59608f"/>
+        <stop offset="0.5" stop-color="#313458"/>
+        <stop offset="1" stop-color="#1e2742"/>
+      </radialGradient>
+      <linearGradient id="puffSide" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0" stop-color="#5cb1f9"/>
+        <stop offset="0.5" stop-color="#308cf2"/>
+        <stop offset="1" stop-color="#4941d1"/>
+      </linearGradient>
+      <linearGradient id="puff" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0" stop-color="#c9ffff"/>
+        <stop offset="0.3333" stop-color="#56cfff"/>
+        <stop offset="0.6667" stop-color="#438afc"/>
+        <stop offset="1" stop-color="#7361f9"/>
+      </linearGradient>
+      <radialGradient id="pillow" cx=".5" cy=".5" r=".5">
+        <stop offset="0" stop-color="#4a62b1" stop-opacity="0.48"/>
+        <stop offset="1" stop-color="#274dba" stop-opacity="0"/>
+      </radialGradient>
+      <filter id="lift" color-interpolation-filters="sRGB" x="-60%" y="-65%" width="220%" height="245%">
+        <feDropShadow dx="1" dy="5" stdDeviation="4" flood-color="#344eac" flood-opacity="0.26"/>
+      </filter>
+      <filter id="stamp" color-interpolation-filters="sRGB" x="-60%" y="-65%" width="220%" height="245%">
+        <feDropShadow dx="1" dy="3" stdDeviation="2.4" flood-color="#382170" flood-opacity="0.24"/>
+      </filter>
+    </defs>
+    <ellipse cx="378" cy="178" rx="132" ry="12" fill="url(#pillow)" opacity="0.53"/>
+    <ellipse cx="102" cy="179" rx="62" ry="12" fill="url(#pillow)" opacity="0.48"/>
+    <g filter="url(#lift)">
+      <g transform="translate(381 96) rotate(3)">
+        <rect x="-118" y="-64" width="240" height="140" rx="32" fill="url(#porcelainSide)"/>
+        <rect x="-122" y="-70" width="240" height="139" rx="32" fill="url(#porcelainTop)" stroke="#c6ddff" stroke-width="1.7"/>
+        <path d="M-119-7v-30q0-30 31-30H81q22 0 30 15" fill="none" stroke="#fff" stroke-width="3.1" opacity="0.85"/>
+        <rect x="-108" y="-57" width="212" height="114" rx="22" fill="url(#indent)"/>
+        <rect x="-105" y="-53.5" width="207" height="109" rx="20" fill="url(#turquoise)"/>
+        <ellipse cx="-1" cy="39" rx="85" ry="16" fill="url(#pillow)"/>
+        <g filter="url(#stamp)">
+          <g transform="translate(-2 -1)">
+            <g class="unit-mark">
+              <rect x="-54" y="18" width="22" height="29" rx="9" fill="url(#rubber)"/>
+              <rect x="32" y="18" width="22" height="29" rx="9" fill="url(#rubber)"/>
+              <rect x="-68" y="-11" width="21" height="13" rx="6.5" fill="url(#roof)"/>
+              <rect x="47" y="-11" width="21" height="13" rx="6.5" fill="url(#roof)"/>
+              <path d="M-59 30Q-65 1-52-8L-41-34Q-38-42-26-43Q0-45 26-43Q38-42 41-34L52-8Q65 1 59 30Z" fill="url(#roof)"/>
+              <path d="M-44-9l9-21q2-5 9-6 25-2 52 0 7 1 9 6l9 21Q0-12-44-9Z" fill="url(#candyglass)" stroke="#d88826" stroke-width="2.8"/>
+              <path d="M-34-21l3-7q1-3 9-3h11" fill="none" stroke="#e5ffff" stroke-width="3.4" opacity="0.59"/>
+              <path d="M-17-36-4-36-23-11-34-10ZM1-36 8-36-10-11H-17Z" fill="#fff" opacity="0.18"/>
+              <rect x="-62" y="-12" width="124" height="49" rx="18" fill="url(#bumper)"/>
+              <path d="M-60 10Q-59-9-39-9L33-9Q49-9 54-2Q34-7 12-5H-37Q-53-5-60 10Z" fill="#fff" opacity="0.46"/>
+              <circle cx="-40" cy="10" r="12.5" fill="url(#ring)"/>
+              <circle cx="-40" cy="10" r="9" fill="url(#lamp)"/>
+              <ellipse cx="-43" cy="7" rx="4" ry="2.6" fill="#fff"/>
+              <circle cx="40" cy="10" r="12.5" fill="url(#ring)"/>
+              <circle cx="40" cy="10" r="9" fill="url(#lamp)"/>
+              <ellipse cx="37" cy="7" rx="4" ry="2.6" fill="#fff"/>
+              <path d="M-13 16Q0 26 13 16" fill="none" stroke="#fff3ac" stroke-width="6"/>
+              <path d="M-13 14Q0 24 13 14" fill="none" stroke="#7b421d" stroke-width="5"/>
+              <path d="M-34 30h68" fill="none" stroke="#ff9a35" stroke-width="3.8" opacity="0.52"/>
+            </g>
+          </g>
+        </g>
+      </g>
+      <g transform="translate(103 95) rotate(-9)">
+        <rect x="-51" y="-73" width="100" height="154" rx="26" fill="url(#caseSide)"/>
+        <rect x="-47" y="-77" width="99" height="153" rx="26" fill="url(#caseFront)"/>
+        <path d="M-44 11v-63q0-22 23-22h45q16 0 21 9" fill="none" stroke="#fff" stroke-width="2.8" opacity="0.6"/>
+        <rect x="-37" y="-66" width="79" height="131" rx="18" fill="url(#cobalt)" stroke="#305bc8" stroke-width="2.5"/>
+        <rect x="-13" y="-60" width="30" height="7" rx="3.5" fill="#233b90"/>
+        <g filter="url(#stamp)">
+          <g class="phone-mark">
+            <g transform="translate(3 -2) scale(1.07)">
+              <path d="M-15 10h-4q-5 0-5-5v-19q0-5 5-5h38q5 0 5 5V5q0 5-5 5h-4" fill="none" stroke="#fff" stroke-width="4.8"/>
+              <path d="M-2.2 1.2q2.2-3 4.4 0l11 14.5q2.4 3.3-1.8 3.3h-22.8q-4.2 0-1.8-3.3Z" fill="#fff"/>
+            </g>
+          </g>
+        </g>
+        <rect x="-11" y="53" width="27" height="4" rx="2" fill="#fff" opacity="0.91"/>
+      </g>
+    </g>
+    <g filter="url(#stamp)">
+      <g transform="translate(212 95)" class="link-waves">
+        <g class="wave">
+          <path d="M-32 -11q10.12 11 0 22" fill="none" stroke="url(#puffSide)" stroke-width="13"/>
+          <g transform="translate(-1 -2)">
+            <path d="M-32 -11q10.12 11 0 22" fill="none" stroke="url(#puff)" stroke-width="11"/>
+          </g>
+          <g transform="translate(-2 -4)">
+            <path d="M-32 -11q10.12 11 0 22" fill="none" stroke="#d1faff" stroke-width="2" opacity="0.68"/>
+          </g>
+        </g>
+        <g class="wave">
+          <path d="M-10 -25q23 25 0 50" fill="none" stroke="url(#puffSide)" stroke-width="13"/>
+          <g transform="translate(-1 -2)">
+            <path d="M-10 -25q23 25 0 50" fill="none" stroke="url(#puff)" stroke-width="11"/>
+          </g>
+          <g transform="translate(-2 -4)">
+            <path d="M-10 -25q23 25 0 50" fill="none" stroke="#d1faff" stroke-width="2" opacity="0.68"/>
+          </g>
+        </g>
+        <g class="wave">
+          <path d="M14 -39q35.88 39 0 78" fill="none" stroke="url(#puffSide)" stroke-width="13"/>
+          <g transform="translate(-1 -2)">
+            <path d="M14 -39q35.88 39 0 78" fill="none" stroke="url(#puff)" stroke-width="11"/>
+          </g>
+          <g transform="translate(-2 -4)">
+            <path d="M14 -39q35.88 39 0 78" fill="none" stroke="#d1faff" stroke-width="2" opacity="0.68"/>
+          </g>
+        </g>
+      </g>
+    </g>
+  </g>
+</svg>

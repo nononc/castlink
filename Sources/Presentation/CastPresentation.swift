@@ -66,6 +66,8 @@ public enum RetryTarget: Sendable, Equatable {
     case receiver(ReceiverRow)
     /// 手填的地址：原样再连一次。
     case address(host: String, port: String, via: SinkID)
+    /// 等待到期后由用户明确重新开始等。不能拿原地址上未经确认的那一行直接开投。
+    case whenListed(DiscoveredPeer)
 }
 
 /// 车机浏览器里要打开的一个地址。

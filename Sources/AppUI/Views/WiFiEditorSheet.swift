@@ -119,12 +119,15 @@ struct WiFiEditorSheet: View {
                 }
             }
         }
-        .task {
-            await model.reloadCarWiFi()
+        // 表单为另一台重新打开（这一张还开着）也重读。
+        .task(id: model.wifiEditorOpening) {
+            // 读存着的那一份要等：等的工夫里人已经开始填的，读完不换掉；表单收起了、换了一台的，这一份不要。
+            let opened = form
+            guard let onRecord = await model.carWiFiForEditor() else { return }
             // 存着的密码放进密码栏：遮着，点眼睛能看、能改
-            let password = await model.savedCarWiFiPassword()
-            savedPassword = model.carWiFiSummary == nil ? nil : password
-            form = WiFiForm(model.carWiFiSummary, password: password)
+            let fill = form.filled(with: onRecord.summary, password: onRecord.password, since: opened)
+            savedPassword = fill.savedPassword
+            form = fill.form
         }
         .onChange(of: form) { _ in saveFailed = false }
     }

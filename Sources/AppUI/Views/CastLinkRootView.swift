@@ -57,8 +57,13 @@ public struct CastLinkRootView: View {
                     .navigationDestination(for: CastRoute.self) { route in
                         switch route {
                         case .details: CastDetailView(model: model)
-                        case .receiverDetails(let id): CastDetailView(model: model, receiverID: id)
+                        case .receiverDetails(let id, let tapped):
+                            CastDetailView(model: model, receiverID: id, tapped: tapped?.peer)
                         case .carDetails(let key): CastDetailView(model: model, carKey: key)
+                        case .connectionDiagnostics(let tapped, let number):
+                            LiveCastDiagnosticsView(
+                                model: model, target: .init(peer: tapped.peer, number: number),
+                                initialEntry: nil)
                         }
                     }
             }

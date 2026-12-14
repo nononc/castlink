@@ -30,6 +30,31 @@ final class OnboardingTests: XCTestCase {
         XCTAssertEqual(CastCopy.english.onboardingDone, "Start Searching")
     }
 
+    func testTheRenderedGuideSeparatesExamplesPermissionsAndTheActionThatStartsDiscovery() {
+        for copy in [CastCopy.chineseSimplified, .english] {
+            let actions = [
+                copy.onboardingStart, copy.onboardingStep, copy.onboardingDone, copy.onboardingSkip,
+            ]
+            XCTAssertEqual(Set(actions).count, 4)
+            XCTAssertFalse(actions.contains(copy.startCasting))
+            XCTAssertNotEqual(copy.onboardingSampleName, copy.onboardingSample)
+            XCTAssertEqual(copy.onboardingNearby.split(separator: "\n").count, 2)
+            XCTAssertNotEqual(copy.onboardingLocal, copy.bluetoothPermissionTitle)
+            XCTAssertNotEqual(copy.onboardingBluetoothPurpose, copy.onboardingLocalPurpose)
+            XCTAssertFalse(copy.onboardingPermissionNote.contains(copy.startCasting))
+        }
+        let zh = CastCopy.chineseSimplified
+        XCTAssertTrue(zh.onboardingNearby.contains("蓝牙"))
+        XCTAssertTrue(zh.onboardingBluetoothPurpose.contains("热点"))
+        XCTAssertTrue(zh.onboardingLocalPurpose.contains("画面"))
+        XCTAssertTrue(zh.onboardingPermissionNote.contains("系统设置"))
+        let en = CastCopy.english
+        XCTAssertTrue(en.onboardingNearby.contains("Bluetooth"))
+        XCTAssertTrue(en.onboardingBluetoothPurpose.contains("hotspot"))
+        XCTAssertTrue(en.onboardingLocalPurpose.contains("video"))
+        XCTAssertTrue(en.onboardingPermissionNote.contains("Settings"))
+    }
+
     /// 正路是蓝牙：App 经蓝牙发现车机、向它取热点、自己连上。第 2 页讲这一条，手动去系统设置里连热点只是下面一行
     /// 小字；第 3 页把接下来的两个系统许可（本地网络、蓝牙）一起讲清楚。
     func testTheSecondPageLeadsWithBluetoothAndTheThirdNamesBothPermissions() {

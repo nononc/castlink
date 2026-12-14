@@ -3,11 +3,27 @@ import CastLinkCore
 import CastLinkPorts
 import Foundation
 
-/// 首页：只有车机列表和一行状态。
-///
-/// 选定的投屏协议决定画法：要在网络上找车机的（EasyConn、CL）车机一台一组，车机浏览器不用找，只有它一组。
-/// 每组是一行状态（名字和下面一句）和单独一行按钮（开始 / 停止 / 重试）：进度和失败都在那一句里说，
-/// 开始、停止的时候只换字，行数和行高都不变；细节进「详情」。
+extension CastSnapshot {
+    /// 等一台车重新出现是独立的操作。试连到另一台后，控制器不会为它制造失败记录。
+    var homeWait: AwaitedReceiver? {
+        guard session == nil, autoRetry == nil, awaitedReceiver?.peer.sinkID == selectedReceiverProtocol
+        else { return nil }
+        return awaitedReceiver
+    }
+}
+
+extension AwaitedReceiver {
+    /// 等待行与同一端点上未通过身份确认的发现行必须分开，不能共用地址当作行键。
+    var homeRowID: String { "awaited|\(peer.sinkID.raw)|\(peer.identity ?? peer.id)" }
+
+    func matchesTarget(_ other: DiscoveredPeer) -> Bool {
+        guard peer.sinkID == other.sinkID else { return false }
+        if let identity = peer.identity { return other.identity == identity }
+        return peer.id == other.id
+    }
+}
+
+/// 首页的连接目标、状态和操作。与蓝牙信息合并后由 `HomeDeck` 分出主卡、其他车机和固定操作。
 public struct CastHome: Sendable, Equatable {
     public enum Mode: Sendable, Equatable {
         /// 在网络上找车机：车机一台一组。
@@ -44,19 +60,23 @@ public struct CastHome: Sendable, Equatable {
     public let showsBrowserAddresses: Bool
     /// 投屏画面预览，放在正在投的那一行那一组下面；设置里关了、没在投时为 nil。
     public let preview: CastPreview?
+    /// 全屏操作用的目标与画幅。关闭首页小图不影响这一入口，打开全屏后才需要订阅画面。
+    public let operationPreview: CastPreview?
     /// 实时状态那三行（`liveStatsLines`）放在哪一行那一组下面：正在投的那一台，预览之后；和预览开不开无关。
     /// 没在投时为 nil。
-    public let liveStatsRowID: String?
+    public var liveStatsRowID: String? { operationPreview?.rowID }
     /// 正在投的那一台合成一张卡时，卡上那一行状态的说法：不写帧率，下面「画面」那一行
     /// 是实际的帧率，挨着两个数会打架。只在投着（出画面）时有；别的时候卡上照那一行原来的说法。
     public let cardStatus: String?
 }
 
 /// 首页正在投的那一台下面的投屏画面：按画面的宽高比整幅放下，只看不点。
-/// 不夹在状态和按钮中间，开始、停止时按钮不挪。
 public struct CastPreview: Sendable, Equatable {
     /// 放在哪一行下面（`CastHomeRow.id`）。
     public let rowID: String
+    /// 行地址可以在重连前变动。显示层归属以投屏轮次和车机身份为准。
+    public let castNumber: Int?
+    private let peer: DiscoveredPeer?
     /// 画面的宽高（像素），只用来定比例。
     public let width: Int
     public let height: Int
@@ -65,11 +85,27 @@ public struct CastPreview: Sendable, Equatable {
     /// 再定：不然头一回投的那一整遍，框都是 16:9，车机的宽画面在里面上下留着黑边。
     public let isGuess: Bool
 
-    public init(rowID: String, width: Int, height: Int, isGuess: Bool = false) {
+    public init(
+        rowID: String, width: Int, height: Int, isGuess: Bool = false,
+        peer: DiscoveredPeer? = nil, castNumber: Int? = nil
+    ) {
         self.rowID = rowID
+        self.castNumber = castNumber
+        self.peer = peer
         self.width = width
         self.height = height
         self.isGuess = isGuess
+    }
+
+    public func belongsToSameCast(as other: CastPreview) -> Bool {
+        if let castNumber, let second = other.castNumber, castNumber != second { return false }
+        guard let peer, let next = other.peer else { return rowID == other.rowID }
+        return peer.identity == next.identity && CastPresentation.isSameReceiver(peer, next)
+    }
+
+    /// 地址、分辨率或画幅变化时不能把旧坐标系里的触摸交给新画面。
+    public func hasSameSurface(as other: CastPreview) -> Bool {
+        belongsToSameCast(as: other) && rowID == other.rowID && width == other.width && height == other.height
     }
 }
 
@@ -255,9 +291,13 @@ extension CastPresentation {
                 localNetworkDenied: false,
                 searchFailed: false, rows: [], fallbacks: [], searching: false, lookingForCars: false,
                 offersManualConnection: false,
-                showsBrowserAddresses: false, preview: nil, liveStatsRowID: nil, cardStatus: nil)
+                showsBrowserAddresses: false, preview: nil, operationPreview: nil, cardStatus: nil)
         }
-        let selected = { (row: ReceiverRow) in receiverProtocol.map { row.peer.sinkID == $0 } ?? true }
+        let wait = snapshot.homeWait
+        let selected = { (row: ReceiverRow) in
+            (receiverProtocol.map { row.peer.sinkID == $0 } ?? true)
+                && wait?.matchesTarget(row.peer) != true
+        }
         let listed = (browser ? layout.otherWays : layout.nearby).filter(selected)
         let fallbacks = layout.otherWays.filter { row in
             !browser && selected(row) && ReceiverStyle.of(row.peer.sinkID).group != .web
@@ -291,7 +331,11 @@ extension CastPresentation {
         // Wi‑Fi 对不上而失败：不改 Wi‑Fi 重试还是一样，那一行的「重试」换成改 Wi‑Fi，存好自动重试。
         // 浏览器模式下自动连接报 wifiNameMismatch 不锁成改 Wi‑Fi：用户可以直接点「重试」手动换网。
         // 车机跟着手机掉下 Wi‑Fi、不在列表里了也给：那一行原来是灰的「开始投屏」
-        if snapshot.session == nil, let reason = snapshot.lastFailure?.reason,
+        let waitingForAnother =
+            wait.map { target in
+                snapshot.failedPeer.map(target.matchesTarget) != true
+            } ?? false
+        if !waitingForAnother, snapshot.session == nil, let reason = snapshot.lastFailure?.reason,
             Self.wifiFailures.contains(reason)
         {
             let fixedSince = wifiSavedAfter != nil && wifiSavedAfter == snapshot.lastEnding
@@ -305,7 +349,7 @@ extension CastPresentation {
                 // 名下存不下热点的那一台（扫描找到的车机）：改了也存不下，那一行照旧是「重试」
                 if let failed = snapshot.failedPeer, !Self.keepsSettings(of: failed) { return row }
                 if failedIsBrowser, reason == .wifiNameMismatch { return row }
-                if case .retry = row.action, fixedSince { return row }
+                if case .retry = row.action, fixedSince, wait == nil { return row }
                 return CastHomeRow(
                     id: row.id, receiver: row.receiver, title: row.title, subtitle: row.subtitle,
                     state: row.state,
@@ -316,7 +360,7 @@ extension CastPresentation {
         }
         // 因为证书没投成的：重试、改 Wi‑Fi 都是白试，那一行的按钮换成去换证书，存好了接着投这一台（`certificateFix`）。
         // 排在上面两步之后：证书拿不出来的话，Wi‑Fi 填得再对也投不了。
-        if let fix = certificateFix(snapshot, canImport: canImportCertificate, now: now) {
+        if !waitingForAnother, let fix = certificateFix(snapshot, canImport: canImportCertificate, now: now) {
             let fixingCertificate = { (row: CastHomeRow) -> CastHomeRow in
                 guard row.state == .failed else { return row }
                 return CastHomeRow(
@@ -359,7 +403,7 @@ extension CastPresentation {
                 && receiverProtocol.map { manualProtocols.contains($0) } ?? false,
             showsBrowserAddresses: snapshot.session.map { ReceiverStyle.of($0.peer.sinkID).group == .web }
                 ?? false,
-            preview: previewShown ? preview : nil, liveStatsRowID: preview?.rowID,
+            preview: previewShown ? preview : nil, operationPreview: preview,
             cardStatus: snapshot.session.flatMap { session in
                 guard case .streaming = session.phase else { return nil }
                 return sessionLine(session, viewers: viewers, frameRate: false).text
@@ -381,7 +425,9 @@ extension CastPresentation {
         }
         let known = format(of: session.phase).map { (width: $0.width, height: $0.height) } ?? remembered
         let size = known ?? (width: 16, height: 9)
-        return CastPreview(rowID: below.id, width: size.width, height: size.height, isGuess: known == nil)
+        return CastPreview(
+            rowID: below.id, width: size.width, height: size.height, isGuess: known == nil,
+            peer: session.peer, castNumber: session.castNumber)
     }
 
     /// 首页各台车机的先后：已经在屏幕上的保持原位，新出现的排在后面，不在了的拿掉。
@@ -445,20 +491,45 @@ extension CastPresentation {
         canImportCertificate: Bool = false, now: Date = Date(), bluetoothIsAsking: Bool = false,
         asking: BluetoothCarCard? = nil
     ) -> CastDetail {
+        let subject =
+            receiver?.peer ?? snapshot.session?.peer ?? snapshot.autoRetry?.peer
+            ?? snapshot.homeWait?.peer ?? snapshot.failedPeer
+        let active = receiver.map { Self.isAbout($0.peer, snapshot) } ?? true
+        let target = CastHistoryTarget(peer: subject, number: active ? snapshot.session?.castNumber : nil)
+        let history = history.flatMap { target.includes($0) ? $0 : nil }
         // 蓝牙那一头正替这一页说的这一台办着：顶上和首页那一组同一句、同一个按钮。App 不等人点、自己换到蓝牙
         // 去要的那一段（`autoRetry`）照下面它自己的说法——那里还要说刚才为什么没成。
         if let asking, asking.action == .stop, snapshot.session == nil, snapshot.autoRetry == nil {
             return CastDetail(
                 title: asking.title, status: asking.subtitle, state: .busy, action: .stop, explanation: nil,
                 offersWiFiSettings: false, stopsBluetoothAsk: true, showsBrowserAddresses: false, numbers: [],
-                history: history.flatMap { $0.title == asking.title ? $0.detail : nil })
+                history: receiver == nil ? nil : history?.detail)
+        }
+        if let wait = snapshot.homeWait, receiver.map({ wait.matchesTarget($0.peer) }) ?? true {
+            let sameFailure = snapshot.failedPeer.map(wait.matchesTarget) == true
+            let reason = sameFailure ? snapshot.lastFailure?.reason : nil
+            if wait.state == .waiting {
+                let rejoin = reason == .wifiCredentialsFailed || reason == .wifiRejoinTimedOut
+                return CastDetail(
+                    title: displayName(of: wait.peer), status: copy.awaitingReceiver,
+                    state: .busy, action: .stopWaiting,
+                    explanation: copy.awaitingReceiverHow + (rejoin ? "\n" + copy.rejoinCarHotspot : ""),
+                    offersWiFiSettings: reason.map(Self.wifiFixable.contains) ?? false,
+                    showsBrowserAddresses: false, numbers: [], history: sameFailure ? history?.detail : nil)
+            }
+            if !sameFailure {
+                return CastDetail(
+                    title: displayName(of: wait.peer), status: copy.awaitTimedOut, state: .failed,
+                    action: .retry(.whenListed(wait.peer)), explanation: copy.awaitTimedOutHow,
+                    offersWiFiSettings: false, showsBrowserAddresses: false, numbers: [], history: nil)
+            }
         }
         if let receiver, !receiverIsListed, !Self.isAbout(receiver.peer, snapshot) {
             let name = displayName(of: receiver.peer)
             return CastDetail(
                 title: name, status: copy.notCasting, state: .idle, action: nil, explanation: nil,
                 offersWiFiSettings: false, showsBrowserAddresses: false, numbers: [],
-                history: history.flatMap { $0.title == name ? $0.detail : nil })
+                history: history?.detail)
         }
         if let receiver, !Self.isAbout(receiver.peer, snapshot) {
             let forBrowser = ReceiverStyle.of(receiver.peer.sinkID).group == .web
@@ -484,9 +555,10 @@ extension CastPresentation {
                     : held.map {
                         copy.reasonSuggestion(Self.failureReason(of: $0), forBrowser: forBrowser)
                     },
-                offersWiFiSettings: false, canAct: snapshot.session == nil && !bluetoothIsAsking,
+                offersWiFiSettings: false,
+                canAct: snapshot.session == nil && !bluetoothIsAsking && snapshot.homeWait?.state != .waiting,
                 showsBrowserAddresses: false, numbers: [],
-                history: history.flatMap { $0.title == name ? $0.detail : nil })
+                history: history?.detail)
         }
         if let session = snapshot.session {
             let switchingName = savedWiFi?[Self.wifiKey(for: session.peer)]?.networkName
@@ -551,17 +623,6 @@ extension CastPresentation {
             let nearby = snapshot.failedPeer.map { ReceiverStyle.of($0.sinkID).group == .nearby } ?? false
             let gone = retry == nil && nearby && snapshot.failedPeer?.origin != .bluetooth
             let awaited = snapshot.failedPeer.flatMap { Self.awaitedState(of: $0, snapshot) }
-            if awaited == .waiting {
-                return CastDetail(
-                    title: snapshot.failedPeer.map { displayName(of: $0) } ?? summary.title,
-                    status: copy.awaitingReceiver, state: .busy, action: .stopWaiting,
-                    explanation: (failure.reason == .wifiCredentialsFailed
-                        || failure.reason == .wifiRejoinTimedOut)
-                        ? copy.awaitingReceiverHow + "\n" + copy.rejoinCarHotspot : copy.awaitingReceiverHow,
-                    offersWiFiSettings: Self.wifiFixable.contains(failure.reason),
-                    showsBrowserAddresses: false,
-                    numbers: [], history: history?.detail)
-            }
             // Wi‑Fi 对不上时车机是跟着手机掉下 Wi‑Fi 才不见的，不是投屏应用退了；等了一分钟没等到时说怎么办
             // 密码不对与重连超时这两种建议里已经说了去设置里重新连、连上回来，不再补一句
             let goneLine: String? =
@@ -611,14 +672,7 @@ extension CastPresentation {
     /// 在清单里就是清单里的那一行；不在而键对得上上次用的那一台，拼一个只带协议、身份、名字的——它名下的车机热点、
     /// 屏幕 DPI 都按这把键存取，读写不靠它在清单里。都对不上为 nil：那一台已经不是上次用的了。
     public func carDetails(forKey key: String, in snapshot: CastSnapshot) -> CarInDetails? {
-        let hosts = snapshot.cars.contains { car in
-            guard car.settingsKey == key else { return false }
-            switch car.activity {
-            case .joiningHotspot, .locating, .session: return snapshot.session != nil
-            case .retrying: return snapshot.autoRetry != nil
-            case .none, .bluetooth, .awaited, .ended: return false
-            }
-        }
+        let hosts = Self.carHostsTheCast(key: key, in: snapshot)
         if let listed = snapshot.receivers.rows.first(where: { Self.wifiKey(for: $0.peer) == key }) {
             return CarInDetails(row: listed, isListed: true, hostsTheCast: hosts)
         }
@@ -634,6 +688,47 @@ extension CastPresentation {
         guard Self.wifiKey(for: peer) == key else { return nil }
         return CarInDetails(
             row: ReceiverRow(peer: peer, isLastUsed: true), isListed: false, hostsTheCast: hosts)
+    }
+
+    /// 从首页一行点进来的那一页（`CastRoute.receiverDetails`）：点的那一刻那一行说的那一台（`tapped`）此刻是谁。
+    /// 那一页从头到尾是它的——
+    ///
+    /// - 它在清单里：就是清单里它那一行。认它照 `ReceiverList.whereabouts(of:)`：有编号的按编号（换了地址也是它），
+    ///   没有编号的按原来的地址。
+    /// - 它不在清单里，或者它原来的地址上现在是编号不同的另一台：照点的那一刻的样子拼一行、说它不在
+    ///   （`isListed` 为假：没有可投的，那一页只说没在投、不给按钮；它名下的设置照样读写）。**不改说正在投的另一台**
+    ///   ——出过这件事：甲在投，开着乙那一页，乙撤了宣告，那一页灰着的「开始投屏」变成了停甲的「停止投屏」。
+    /// - 它不在清单里、而这一次投屏（或者刚没成的那一次、App 自己接着办的那一轮）正是它的：`hostsTheCast`，那一页
+    ///   顶上跟着那一次说（正在投的那一台连上两三秒就撤了宣告，那一页照样能停）。
+    public func receiverDetails(openedFor tapped: DiscoveredPeer, in snapshot: CastSnapshot) -> CarInDetails {
+        let wait = snapshot.homeWait
+        if case .here(let found) = snapshot.receivers.whereabouts(of: tapped),
+            wait?.matchesTarget(tapped) != true || wait?.matchesTarget(found) == true
+        {
+            let row =
+                snapshot.receivers.rows.first { $0.peer.sinkID == found.sinkID && $0.peer.id == found.id }
+                ?? ReceiverRow(peer: found, isLastUsed: false)
+            return CarInDetails(row: row, isListed: true)
+        }
+        let isLast = snapshot.lastReceiver.map { $0.matches(tapped) } ?? false
+        let hosts =
+            Self.isAbout(tapped, snapshot)
+            || (Self.keepsSettings(of: tapped)
+                && Self.carHostsTheCast(key: Self.wifiKey(for: tapped), in: snapshot))
+        return CarInDetails(
+            row: ReceiverRow(peer: tapped, isLastUsed: isLast), isListed: false, hostsTheCast: hosts)
+    }
+
+    /// 清单里记着的那一台（`key`）名下正挂着这一次投屏、或者 App 自己接着办的那一轮。
+    private static func carHostsTheCast(key: String, in snapshot: CastSnapshot) -> Bool {
+        snapshot.cars.contains { car in
+            guard car.settingsKey == key else { return false }
+            switch car.activity {
+            case .joiningHotspot, .locating, .session: return snapshot.session != nil
+            case .retrying: return snapshot.autoRetry != nil
+            case .none, .bluetooth, .awaited, .ended: return false
+            }
+        }
     }
 
     /// 详情那一页「车载界面」那一组（车机热点、屏幕 DPI）说的是哪一台。从清单里的一行、从车机那一页点进来的
@@ -816,13 +911,14 @@ extension CastPresentation {
 
     /// 存好 Wi‑Fi 后在等的是不是这一台（`CastSnapshot.awaitedReceiver`）；不是这一台、没在等时为 nil。
     static func awaitedState(of peer: DiscoveredPeer, _ snapshot: CastSnapshot) -> AwaitedReceiver.State? {
-        guard let awaited = snapshot.awaitedReceiver, isSameReceiver(awaited.peer, peer) else { return nil }
+        guard let awaited = snapshot.homeWait, awaited.matchesTarget(peer) else { return nil }
         return awaited.state
     }
 
     /// 详情说的是不是这一台：正在投的，或者没在投时刚失败的那一台。
     private static func isAbout(_ peer: DiscoveredPeer, _ snapshot: CastSnapshot) -> Bool {
         if let session = snapshot.session { return isSameReceiver(session.peer, peer) }
+        if let wait = snapshot.homeWait { return wait.matchesTarget(peer) }
         guard snapshot.lastFailure != nil, let failed = snapshot.failedPeer else { return false }
         return isSameReceiver(failed, peer)
     }
@@ -844,7 +940,8 @@ extension CastPresentation {
         {
             return autoRetryRow(retrying, listed: row)
         }
-        if snapshot.session == nil, let failure = snapshot.lastFailure, let failed = snapshot.failedPeer,
+        if snapshot.session == nil, snapshot.homeWait == nil, let failure = snapshot.lastFailure,
+            let failed = snapshot.failedPeer,
             Self.isSameReceiver(failed, row.peer)
         {
             return failedRow(failure, peer: row.peer, receiver: row, snapshot: snapshot, savedWiFi: savedWiFi)
@@ -916,6 +1013,14 @@ extension CastPresentation {
         if let retrying = snapshot.autoRetry {
             return isListed(retrying.peer) ? nil : autoRetryRow(retrying, listed: nil)
         }
+        if let wait = snapshot.homeWait {
+            let waiting = wait.state == .waiting
+            return CastHomeRow(
+                id: wait.homeRowID, receiver: nil, title: displayName(of: wait.peer),
+                subtitle: waiting ? copy.awaitingReceiver : copy.awaitTimedOut,
+                state: waiting ? .busy : .failed,
+                action: waiting ? .stopWaiting : .retry(.whenListed(wait.peer)), canAct: true)
+        }
         guard let failure = snapshot.lastFailure, let failed = snapshot.failedPeer, !isListed(failed) else {
             return nil
         }
@@ -947,20 +1052,10 @@ extension CastPresentation {
         savedWiFi: [String: CarWiFiSummary]? = nil
     ) -> CastHomeRow {
         let retry = Self.retryTarget(failedPeer: snapshot.failedPeer, receivers: snapshot.receivers)
-        // 存好 Wi‑Fi 时它不在列表里：转圈等它重新出现，按钮「取消」；一分钟没等到，那一句换掉
-        let awaited = Self.awaitedState(of: peer, snapshot)
-        if awaited == .waiting {
-            return CastHomeRow(
-                id: peer.id, receiver: receiver, title: displayName(of: peer),
-                subtitle: copy.awaitingReceiver,
-                state: .busy, action: .stopWaiting, canAct: true)
-        }
         let savedName = savedWiFi?[Self.wifiKey(for: peer)]?.networkName
         return CastHomeRow(
             id: peer.id, receiver: receiver, title: displayName(of: peer),
-            subtitle: awaited == .timedOut
-                ? copy.awaitTimedOut
-                : reasonLine(failure, peer: snapshot.failedPeer, savedWiFiName: savedName),
+            subtitle: reasonLine(failure, peer: snapshot.failedPeer, savedWiFiName: savedName),
             state: .failed, action: retry.map { .retry($0) } ?? .start,
             canAct: retry != nil || receiver != nil)
     }

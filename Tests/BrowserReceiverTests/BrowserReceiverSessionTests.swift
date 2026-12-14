@@ -180,6 +180,8 @@ final class BrowserReceiverSessionTests: XCTestCase {
         XCTAssertEqual(pongs, 1)
         XCTAssertNotNil(offset)
 
+        // 先给它一个关键帧：屏上有了画面，触摸才转（见 `BrowserTouchesNeedAFreshPictureTests`）。
+        try await harness.send(F.video(F.keyframe64x48, keyframe: true))
         harness.channel.push(#"{"type":"touches","points":[{"id":1,"x":0.5,"y":0.25}]}"#)
         try await waitUntil("触控转成输入事件") { harness.inputs.all.count >= 2 }
         guard case .touch(let touch) = harness.inputs.all[1] else { return XCTFail("应为触控") }

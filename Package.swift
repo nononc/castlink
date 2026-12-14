@@ -229,7 +229,8 @@ let package = Package(
             dependencies: [
                 "CastLinkPresentation", "CastLinkAppCore", "CastLinkCore", "CastLinkPorts", "AppleMedia",
             ],
-            path: "Sources/AppUI"
+            path: "Sources/AppUI",
+            resources: [.process("Artwork")]
         ),
 
         // 仿真出来的「一部手机 + 一台车」，跑真的 CastController：SwiftUI 预览、App 的演示模式（只进 DEBUG 构建）与测试用

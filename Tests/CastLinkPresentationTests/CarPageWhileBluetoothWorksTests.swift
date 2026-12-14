@@ -284,7 +284,8 @@ final class CarPageWhileBluetoothWorksTests: XCTestCase {
         }
         let detail = try source("Sources/AppUI/Views/CastDetailView.swift")
         for wired in [
-            "?? car.flatMap { $0.hostsTheCast ? nil : $0.row }",
+            "let car = Self.subject(tapped: tapped, carKey: carKey, model: model)",
+            "let receiver = car.flatMap { $0.hostsTheCast ? nil : $0.row }",
             // 顶上跟着那一次投屏说的时候，设置那几组还是照这台车机自己那一行问。
             "let owner = receiver ?? car?.row",
             "let settingsCar = model.presentation.settingsCar(about: owner, in: model.snapshot)",

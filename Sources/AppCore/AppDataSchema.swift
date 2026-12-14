@@ -7,12 +7,19 @@ import Foundation
 /// 发布前不维护旧版存储迁移：凡修改存储结构直接将 `currentVersion` 加一。启动时读到的格式号与
 /// `currentVersion` 不一致（或缺失，如旧版残留 / 卸载重装后钥匙串残留）：
 /// 1. 仅清空 `ownedPrefixes` 下本 App 自己的全部键（不碰系统替 App 存的键如语言设置），保留 `keptKeys` 白名单；
-/// 2. 全清只做一次并立刻写入新号；若有类别（如钥匙串热点）本次删不掉，把失败类别记进 `pendingRetryKey`，
+/// 2. 全清只做一次并立刻写入新号；若有类别（如诊断记录）本次删不掉，把失败类别记进 `pendingRetryKey`，
 ///    以后每次启动**只补清失败类别**，不反复清空用户新改的设置、车机或诊断记录；
-/// 3. **用户导入的 MFi 证书属于独立资产，绝不在此清理**。
+/// 3. **钥匙串里的车机热点不记「待补清」，靠分代**：全清换一代（`carWiFiGenerationKey`），钥匙串里那一整项
+///    哪怕这一次没删掉，库照新的一代读、读出来当空（`CarWiFiVault.use(generation:)`），之后存的带着新一代的
+///    记号把它盖掉；以后的启动只顺手删「不是这一代的」。原来是记下来、下次启动整项再删一遍——这当中用户新存的
+///    热点和没删掉的旧的在同一项里，跟着一起没了；
+/// 4. **用户导入的 MFi 证书属于独立资产，绝不在此清理**。
 public enum AppDataSchema {
     public static let versionKey = "castlink.dataSchemaVersion"
     public static let pendingRetryKey = "castlink.dataSchemaPendingRetry"
+    /// 钥匙串里的车机热点此刻是哪一代：每全清一次换一个（随机的一串，卸载重装之后也不会和以前的撞上）。
+    /// 没有这一项是「还没有过记号」的那一代。
+    public static let carWiFiGenerationKey = "castlink.carWiFiGeneration"
     /// 2：多了「用过的车机」那张表（`RememberedCars`，首页车机清单靠它）；每台车机名下的东西都要在表里有它
     /// 那一项，旧版本只记一台、对不上，所以加号全清。
     /// 3：拿掉了两样存盘的东西——人工断开的那一刻、带着原因按着不自动连的那几台（现在只记在内存里）。旧
@@ -41,17 +48,22 @@ public enum AppDataSchema {
         public let currentVersion: Int
         public let cleared: [Category]
         public let failed: [Category]
+        /// 算清了、可存着的那一块这一次没删掉的类别：钥匙串里的车机热点换了一代，那一整项读出来已经当空，
+        /// 只是还占着钥匙串（之后存的时候盖掉，或者之后的启动删掉）。删不掉这件事不吞，写在这里和记录里。
+        public let left: [Category]
 
         public var didReset: Bool { !cleared.isEmpty || !failed.isEmpty }
         public var succeeded: Bool { failed.isEmpty }
 
         public init(
-            previousVersion: Int?, currentVersion: Int, cleared: [Category], failed: [Category] = []
+            previousVersion: Int?, currentVersion: Int, cleared: [Category], failed: [Category] = [],
+            left: [Category] = []
         ) {
             self.previousVersion = previousVersion
             self.currentVersion = currentVersion
             self.cleared = cleared
             self.failed = failed
+            self.left = left
         }
     }
 
@@ -77,23 +89,43 @@ public enum AppDataSchema {
         storedVersion(in: store) != targetVersion || !pendingRetries(in: store).isEmpty
     }
 
+    /// 钥匙串里的车机热点此刻是哪一代（`carWiFiGenerationKey`）；还没有过记号为 nil。
+    public static func carWiFiGeneration(in store: any KeyValueStore) -> String? {
+        store.data(forKey: carWiFiGenerationKey).flatMap { String(data: $0, encoding: .utf8) }
+    }
+
+    /// 告诉库现在是哪一代，顺手把钥匙串里不是这一代的那一块删掉（删不掉不要紧：它已经读不到了，下回再删）。
+    private static func settle(_ carWiFi: (any CarWiFiStore)?, in store: any KeyValueStore) {
+        guard let vault = carWiFi as? CarWiFiVault else { return }
+        vault.use(generation: carWiFiGeneration(in: store))
+        try? vault.discardOtherGenerations()
+    }
+
     /// 核对数据格式号与待补清清单：
     /// - 格式号一致且无待补清项：什么都不清；
     /// - 格式号缺失或不一致：执行一次性全清（仅清 `ownedPrefixes` 下除 `keptKeys` 外的键 + 热点 + 诊断），
     ///   立刻写入新号，若某类失败则仅把失败类记入 `pendingRetryKey` 留待下次单独补清；
     /// - 格式号已一致但存在 `pendingRetryKey`：只补清那些失败类，绝不重清用户新改的设置、车机或诊断记录。
+    ///
+    /// 钥匙串里的车机热点（`CarWiFiVault`）：全清时换一代、把那一整项删一次，删不掉也算清了（照新的一代读不到，
+    /// 记录里带 `left=carWiFi`）；不进「待补清」。旧版本留下的那一格「热点待补清」只是拿掉，不照它删。别的
+    /// `CarWiFiStore`（没有分代，用例里的替身）照旧一台一台清、清不掉的记「待补清」。
+    ///
+    /// - Parameter newCarWiFiGeneration: 全清时换的那一代叫什么（用例给定的；平常是随机的一串）。
     @discardableResult
     public static func resetIfNeeded(
         store: any KeyValueStore,
         carWiFi: (any CarWiFiStore)? = nil,
         clearDiagnostics: (@Sendable () throws -> Void)? = nil,
         notes: (any DiagnosticNotes)? = nil,
-        targetVersion: Int = currentVersion
+        targetVersion: Int = currentVersion,
+        newCarWiFiGeneration: () -> String = { UUID().uuidString }
     ) async -> ResetOutcome {
         let previous = storedVersion(in: store)
         let pending = pendingRetries(in: store)
         let isFullReset = previous != targetVersion
         if !isFullReset, pending.isEmpty {
+            settle(carWiFi, in: store)
             return ResetOutcome(previousVersion: previous, currentVersion: targetVersion, cleared: [])
         }
 
@@ -107,17 +139,27 @@ public enum AppDataSchema {
             clearedList.append(contentsOf: [.settings, .carRecords, .bluetoothMarkSalt])
             // 全清只做一次：立刻写入新格式号，防止后续某外部存储（如钥匙串）持续报错时反复重清全部设置。
             store.set(Data("\(targetVersion)".utf8), forKey: versionKey)
+            // 车机热点换一代：从这一下起，钥匙串里以前存的那一块读出来都当空。
+            store.set(Data(newCarWiFiGeneration().utf8), forKey: carWiFiGenerationKey)
         }
 
-        if categoriesToClear.contains(.carWiFi) {
-            var wifiCleared = true
-            if let vault = carWiFi as? CarWiFiVault {
+        var carWiFiLeft = false
+        if let vault = carWiFi as? CarWiFiVault {
+            if isFullReset {
+                vault.use(generation: carWiFiGeneration(in: store))
                 do {
                     try vault.clearAll()
                 } catch {
-                    wifiCleared = false
+                    carWiFiLeft = true
                 }
-            } else if let carWiFi {
+                clearedList.append(.carWiFi)
+            } else {
+                // 只是补清别的类别（或者旧版本留下的那一格「热点待补清」）：热点不照它删，只删不是这一代的。
+                settle(vault, in: store)
+            }
+        } else if categoriesToClear.contains(.carWiFi) {
+            var wifiCleared = true
+            if let carWiFi {
                 let keys = Array(await carWiFi.summaries().keys)
                 for key in keys {
                     do {
@@ -149,29 +191,24 @@ public enum AppDataSchema {
         let cleared = Category.allCases.filter { clearedList.contains($0) }
         let failed = Category.allCases.filter { failedList.contains($0) }
 
+        var fields = [
+            DiagnosticNote.Field("from", previous.map(String.init) ?? "none"),
+            DiagnosticNote.Field("to", "\(targetVersion)"),
+            DiagnosticNote.Field("cleared", cleared.map(\.rawValue).joined(separator: ",")),
+        ]
         if failed.isEmpty {
             store.set(nil, forKey: pendingRetryKey)
-            notes?.note(
-                "app.data_reset",
-                [
-                    "from": previous.map(String.init) ?? "none",
-                    "to": "\(targetVersion)",
-                    "cleared": cleared.map(\.rawValue).joined(separator: ","),
-                ])
         } else {
             let encoded = try? JSONEncoder().encode(failed.map(\.rawValue))
             store.set(encoded, forKey: pendingRetryKey)
-            notes?.note(
-                "app.data_reset",
-                [
-                    "from": previous.map(String.init) ?? "none",
-                    "to": "\(targetVersion)",
-                    "cleared": cleared.map(\.rawValue).joined(separator: ","),
-                    "failed": failed.map(\.rawValue).joined(separator: ","),
-                ])
+            fields.append(DiagnosticNote.Field("failed", failed.map(\.rawValue).joined(separator: ",")))
         }
+        // 钥匙串里那一整项这一次没删掉：照新的一代已经读不到，下次存的时候盖掉、或者之后的启动删掉。
+        if carWiFiLeft { fields.append(DiagnosticNote.Field("left", Category.carWiFi.rawValue)) }
+        notes?.record(DiagnosticNote(topic: "app.data_reset", fields: fields))
         return ResetOutcome(
-            previousVersion: previous, currentVersion: targetVersion, cleared: cleared, failed: failed)
+            previousVersion: previous, currentVersion: targetVersion, cleared: cleared, failed: failed,
+            left: carWiFiLeft ? [.carWiFi] : [])
     }
 
     /// 供 App 启动入口直接调用的统一协调方法（在 Linux 上也可直接真跑测试）：
@@ -188,6 +225,7 @@ public enum AppDataSchema {
         targetVersion: Int = currentVersion
     ) async -> ResetOutcome {
         guard needsReset(in: store, targetVersion: targetVersion) else {
+            settle(carWiFi, in: store)
             return ResetOutcome(
                 previousVersion: targetVersion, currentVersion: targetVersion, cleared: [])
         }

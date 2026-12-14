@@ -91,12 +91,20 @@ public struct LiveStats: Sendable, Equatable {
     public var audio: Audio
     /// 此刻有几位在看（车机浏览器的接收页）；别的接收端为 nil。
     public var viewers: Int?
+    /// 读取接收端计数时的单调钟和投屏编号。与界面什么时候取走这份样本无关。
+    public let sampledAt: Instant?
+    public let castNumber: Int?
 
-    public init(video: Video, transport: Transport? = nil, audio: Audio, viewers: Int? = nil) {
+    public init(
+        video: Video, transport: Transport? = nil, audio: Audio, viewers: Int? = nil,
+        sampledAt: Instant? = nil, castNumber: Int? = nil
+    ) {
         self.video = video
         self.transport = transport
         self.audio = audio
         self.viewers = viewers
+        self.sampledAt = sampledAt
+        self.castNumber = castNumber
     }
 }
 

@@ -496,7 +496,9 @@ final class SessionPreviewTouchTests: XCTestCase {
     }
 
     /// 两头同时不停地送：预览按着一根手指拖，车机那边一边点（被挡着）、一边拧旋钮（不是触摸，照转）。
-    /// 内容源看到的预览那一次触摸一下不少、先后不乱，车机的触摸一下没混进来，旋钮也照它拧的先后到。
+    /// 内容源看到的预览那一次触摸先后不乱、停在最后的位置，车机的触摸一下没混进来，旋钮一下不少、照它拧的
+    /// 先后到。预览的移动送得比内容源取得快的那几下并成最新的一条（`InputBacklog`），所以到的是送的里头的
+    /// 一部分。
     func testBothSidesSendingAtOnceKeepTheirOwnOrderAndDoNotMix() async throws {
         let rig = Rig()
         try await rig.streaming()
@@ -544,12 +546,15 @@ final class SessionPreviewTouchTests: XCTestCase {
             default: XCTFail("内容源收到了没人发过的 \(event)")
             }
         }
-        XCTAssertEqual(touches.count, moves + 2)
         XCTAssertEqual(touches.first?.phase, .began)
         XCTAssertEqual(touches.last?.phase, .ended)
-        XCTAssertEqual(
-            touches.dropFirst().dropLast().map(\.point.x), (1...moves).map { Double($0) / Double(moves) },
-            "中间是预览的那三千下移动，照送的先后；车机在 (0.9, 0.9) 的点按一下没混进来")
+        let moved = touches.dropFirst().dropLast()
+        XCTAssertTrue(
+            moved.allSatisfy { $0.phase == .moved && $0.point.y == 0.5 }, "车机在 (0.9, 0.9) 的点按一下没混进来")
+        let sent = Set((1...moves).map { Double($0) / Double(moves) })
+        XCTAssertTrue(moved.allSatisfy { sent.contains($0.point.x) }, "到的每一下都是预览送过的")
+        XCTAssertTrue(zip(moved, moved.dropFirst()).allSatisfy { $0.point.x < $1.point.x }, "照送的先后")
+        XCTAssertEqual(moved.last?.point.x, 1, "最后到的是最新的位置")
         XCTAssertEqual(turns, (1...moves).map(turn), "车机的旋钮照转，先后也没乱")
         await rig.end()
     }

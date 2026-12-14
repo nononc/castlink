@@ -590,8 +590,12 @@ extension CastPresentation {
     ///   替它说话的时候照样给——手机已在它的网络上却没发现它，正是用得上的时候。
     ///
     /// 只有一个按钮「扫描整个网段」，点一下直接找整个网段（带进度、可以停）；找完一台没找到，页脚写一句，按钮照旧。
+    ///
+    /// 首页一台车机都不列的时候（没有证书、没有本地网络权限）整组不摆，正找着的那一遍也不单独留着——和车机
+    /// 清单、「添加车机」、手动连接一起有、一起没有：扫到了没处列，没有证书也投不了，没有权限根本扫不了。
     func scanGroup(card: BluetoothCarCard?, home: CastHome, snapshot: CastSnapshot) -> ReceiverScanGroup? {
         guard home.mode == .cars, snapshot.scansForReceivers, snapshot.session == nil else { return nil }
+        guard home.certificateIssue?.hidesReceivers != true, !home.localNetworkDenied else { return nil }
         if case .scanning(_, let tried, let total)? = snapshot.receiverScan {
             return ReceiverScanGroup(
                 offer: .scanningWholeNetwork(tried: tried, total: total),

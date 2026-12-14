@@ -54,16 +54,22 @@ public enum BrowserReceiverPage {
           #dim{position:absolute;left:0;top:0;right:0;bottom:0;background:rgba(0,0,0,.55);display:none;pointer-events:none}
           #card,#snd{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Noto Sans","Helvetica Neue",Arial,
             "PingFang SC","Noto Sans CJK SC","Microsoft YaHei",sans-serif}
+          /* 字和留白按窗口的比例算（vmin），又扁又矮的窗口里（车机分屏 640×240）会小到看不清、点不中：每一样后面
+             跟一条带下限的（字不小于 12 像素，「开启声音」的点按区不低于 44 像素高）。不认 max() 的老浏览器只认
+             前一条，照旧按比例；min-height 它们也认。 */
           #card{position:absolute;left:50%;top:50%;-webkit-transform:translate(-50%,-50%);transform:translate(-50%,-50%);
             width:80%;max-width:760px;box-sizing:border-box;padding:3vmin 4vmin;border-radius:2.4vmin;display:none;
-            background:rgba(28,28,30,.9);color:#fff;text-align:center;font-size:3.4vmin;line-height:1.4;pointer-events:none}
-          #card .t{font-size:4.6vmin;font-weight:600;line-height:1.25}
+            background:rgba(28,28,30,.9);color:#fff;text-align:center;font-size:3.4vmin;font-size:max(12px,3.4vmin);
+            line-height:1.4;pointer-events:none}
+          #card .t{font-size:4.6vmin;font-size:max(16px,4.6vmin);font-weight:600;line-height:1.25}
           #card .d{margin-top:1.4vmin;color:rgba(235,235,245,.75)}
-          #card .h{margin-top:1.4vmin;color:rgba(235,235,245,.6);font-size:2.8vmin}
+          #card .h{margin-top:1.4vmin;color:rgba(235,235,245,.6);font-size:2.8vmin;font-size:max(12px,2.8vmin)}
           #snd{position:absolute;left:50%;bottom:5vmin;-webkit-transform:translateX(-50%);transform:translateX(-50%);
-            display:none;border:0;border-radius:999px;padding:2vmin 4.4vmin;background:rgba(28,28,30,.9);color:#fff;
-            font-size:3.4vmin;font-weight:600;cursor:pointer}
-          #snd svg{width:3.6vmin;height:3.6vmin;vertical-align:-.6vmin;margin-right:1.4vmin}
+            display:none;border:0;border-radius:999px;box-sizing:border-box;min-height:44px;white-space:nowrap;
+            padding:2vmin 4.4vmin;padding:max(8px,2vmin) max(16px,4.4vmin);background:rgba(28,28,30,.9);color:#fff;
+            font-size:3.4vmin;font-size:max(12px,3.4vmin);font-weight:600;cursor:pointer}
+          #snd svg{width:3.6vmin;height:3.6vmin;width:max(14px,3.6vmin);height:max(14px,3.6vmin);
+            vertical-align:-.6vmin;margin-right:1.4vmin;margin-right:max(6px,1.4vmin)}
         </style></head><body>
         <div id="stage"><canvas id="v"></canvas><video id="mv" muted autoplay playsinline></video></div>
         <div id="dim"></div>
@@ -76,13 +82,13 @@ public enum BrowserReceiverPage {
           var cv=document.getElementById('v'), mv=document.getElementById('mv');
           var stage=document.getElementById('stage'), st=document.getElementById('s');
           var ctx=cv.getContext('2d');
-          var stats={connects:0, framesIn:0, framesShown:0, appended:0, seeks:0, trims:0, abandoned:0, recovers:0, errors:[]};
+          var stats={connects:0, framesIn:0, framesShown:0, framesDrawn:0, framesPresented:0, appended:0, seeks:0, trims:0, abandoned:0, recovers:0, errors:[]};
           // 向手机自报的数从这条连接算起：连上那一刻记下各个累计数（见 connect），自报时减掉。页面一直开着的话，
           // 上面那几个累计数是从打开页面算起的；重连之后、手机停了又开一趟之后照报累计数，手机那头的记录里就成了
           // 「这一趟一幅画面都没给它，它却说收到了几千帧」，「连上了、一帧都没收到」也就看不出来（真机记录里见过）。
           // 出错的次数另有一条规矩：只算还没向手机报过的。解码出错的那一下连接当场就不要了，来不及报，要到下一条
           // 连接上才报得出去——所以不是「这条连接上出的」；更早的、已经报过的不再带着。
-          var reportBase={framesIn:0, shown:0, audio:0, errors:0, fit:0}, errorsTotal=0, errorsTold=0;
+          var reportBase={framesIn:0, shown:0, audio:0, errors:0, fit:0, drawn:0, presented:0}, errorsTotal=0, errorsTold=0;
           // 「按帧到的间隔，屏上最多画得下几帧」：一帧到了之后不到一个刷新周期（按每秒刷新 60 次算）下一帧又到，
           // 中间那一帧只来得及画一部分工夫——按离上一帧隔了这个周期的几成算，隔够一个周期算一整帧。拿它和上屏的
           // 帧数比，手机那头的记录才分得出「本来就画不下」（画面每秒 60 帧挤着来）和「浏览器收到了没画」
@@ -92,6 +98,22 @@ public enum BrowserReceiverPage {
             var now=performance.now();
             fitFrames+=lastArrival?Math.min(1,(now-lastArrival)*0.06):1;
             lastArrival=now;
+          }
+          // 「画了」和「上屏了」分开数（WebCodecs 这条路）：解码器一口气吐出来的两帧画在同一个刷新周期里，上屏的
+          // 只有后一帧——真 Chrome 里量到过 265 次绘制只落在 249 个有变化的刷新周期里。画一次数一次（framesDrawn）；
+          // 每个刷新周期里只要画过，上屏数一次（framesPresented）。页面在后台时浏览器不叫刷新：画了的照数，上屏的不涨。
+          // 没有 requestAnimationFrame 的老浏览器分不出来，画一次算上屏一次。上面那个「画得下的」是照帧到的间隔估的，
+          // 这两个是数出来的。跟着刷新周期数的那一圈画过头一帧才起：MSE 这条路上用不着它，不白占着。
+          var paintedSinceRefresh=0, refreshWatched=false;
+          function painted(){
+            stats.framesDrawn++;
+            if(!window.requestAnimationFrame){ stats.framesPresented++; return; }
+            paintedSinceRefresh++;
+            if(!refreshWatched){ refreshWatched=true; window.requestAnimationFrame(refreshed); }
+          }
+          function refreshed(){
+            if(paintedSinceRefresh>0){ stats.framesPresented++; paintedSinceRefresh=0; }
+            window.requestAnimationFrame(refreshed);
           }
           stats.keysAsked=0; stats.keyJumps=0;
           function status(t){ st.textContent=t; }
@@ -148,6 +170,10 @@ public enum BrowserReceiverPage {
           // 「正在按此屏幕调整画面」，一直说到新画面出来；10 秒还没连回来就当它其实停了（恰好那一刻手机上点了停止，
           // 手机那头分不出来）。
           var liveVideo=false, lostAt=0, unsupported=false, noticeCode='', endCode='', castVideo=false;
+          // pictureHere：这条连接上真的有一帧上了屏（见 drew）。触摸、滚轮只在它为真时才往手机发——连接换过、
+          // 尺寸要重来、收了场之后，屏上留着的是旧图（或者还什么都没有），人按下去点的是他没看见的地方。
+          // 和 liveVideo 不是一回事：MSE 那一路读到画面多大就算「出了画面」（liveVideo），那时一帧都还没显示。
+          var pictureHere=false;
           // saidEnd：手机在眼下这条连接上说过 end 了（不管哪一种）。新连接连上时清掉。见 gotLive。
           var saidEnd=false;
           var resizing=false, resizeTimer=0;
@@ -181,6 +207,12 @@ public enum BrowserReceiverPage {
             castVideo=true;
             if(!liveVideo){ liveVideo=true; lostAt=0; if(resizing) resizeOver(); render(); }
           }
+          // 这条连接上真的有一帧上了屏：WebCodecs 那一路画到画布上的那一下，MSE 那一路头一帧解出来能显示的
+          // 那一下（loadeddata）。旧帧（见 gotLive 上面那一段）不算。
+          function drew(){ if(!saidEnd&&ws&&ws.readyState===1) pictureHere=true; }
+          // 这条连接上的画面不作数了（连接没了、换了一条、手机说收场或者要换尺寸重来）：还按着的手指放开，
+          // 之后到新画面上屏为止的触摸不发。
+          function pictureGone(){ liveVideo=false; pictureHere=false; releaseAll(); }
 
           // ---- 选解码路径 ----
           var forced=(/[?&]decoder=(mse|webcodecs)(&|$)/.exec(location.search)||[])[1];
@@ -274,7 +306,7 @@ public enum BrowserReceiverPage {
                   try{
                     if(dec!==mine) return;
                     fit(f.displayWidth||f.codedWidth, f.displayHeight||f.codedHeight);
-                    ctx.drawImage(f,0,0,cv.width,cv.height); stats.framesShown++; gotLive();
+                    ctx.drawImage(f,0,0,cv.width,cv.height); stats.framesShown++; painted(); gotLive(); drew();
                   } finally { f.close(); }
                 },
                 error:function(e){ if(dec===mine){ fail('解码出错：'+(e&&e.message)); recover(); } }
@@ -415,6 +447,7 @@ public enum BrowserReceiverPage {
             if(ms){ fail('视频出错：'+((mv.error&&mv.error.message)||'')); recover(); }
           });
           mv.addEventListener('loadedmetadata',gotLive);
+          mv.addEventListener('loadeddata',drew);
           // 画面多大定下来了、变了（MSE 这一路）：重新摆。
           mv.addEventListener('loadedmetadata',place);
           mv.addEventListener('resize',place);
@@ -549,7 +582,7 @@ public enum BrowserReceiverPage {
               saidEnd=true;
               if(m.code==='resizing'){
                 // 这一次投屏还在（castVideo 不动），马上会重来：重连试得紧一些。
-                resizeOver(); resizing=true; liveVideo=false; quickRetries=3; fastRetry=true;
+                resizeOver(); resizing=true; pictureGone(); quickRetries=3; fastRetry=true;
                 resizeTimer=setTimeout(function(){
                   resizeTimer=0; if(!resizing) return;
                   resizing=false;
@@ -561,7 +594,7 @@ public enum BrowserReceiverPage {
               } else {
                 resizeOver();
                 endCode=(m.code==='not-started'&&!castVideo)?'not-started':'stopped';
-                castVideo=false; liveVideo=false; status('投屏收场：'+endCode); render();
+                castVideo=false; pictureGone(); status('投屏收场：'+endCode); render();
               }
             }
           }
@@ -588,6 +621,8 @@ public enum BrowserReceiverPage {
             unlock();
             // 真手指（鼠标键也算）按下：滚轮合成的那一下当场收掉，不和它叠在一起。
             if(id!==-1&&id!==-2) wheelEnd();
+            // 这条连接上还没有一帧上屏：屏上是旧图或者空的，这一下不算（滚轮合成的手指也从这里过）。
+            if(!pictureHere) return false;
             var c=contentRect(); if(!c) return false;
             var nx=(x-c.l)/c.w, ny=(y-c.t)/c.h;
             if(nx<0||nx>1||ny<0||ny>1) return false;
@@ -740,7 +775,7 @@ public enum BrowserReceiverPage {
           // 走正常的关闭也要等对面回话，同样等不到。所以直接把它撇开：它之后再有什么动静都不理。
           function abandon(){
             var s=ws; if(!s) return;
-            ws=null; touches={}; liveVideo=false; if(!lostAt) lostAt=Date.now();
+            ws=null; pictureGone(); if(!lostAt) lostAt=Date.now();
             stats.abandoned++; unanswered=0;
             status('已断开，重连中…'); render();
             try{ s.close(); }catch(e){}
@@ -779,8 +814,8 @@ public enum BrowserReceiverPage {
             sock.onopen=function(){
               if(ws!==sock) return;
               unanswered=0;
-              stats.connects++; status('握手…'); liveVideo=false; lostAt=0; saidEnd=false; render();
-              reportBase={framesIn:stats.framesIn, shown:shown(), audio:audioPlayed, errors:errorsTold, fit:fitFrames};
+              stats.connects++; status('握手…'); pictureGone(); lostAt=0; saidEnd=false; render();
+              reportBase={framesIn:stats.framesIn, shown:shown(), audio:audioPlayed, errors:errorsTold, fit:fitFrames, drawn:drawn(), presented:presented()};
               lastArrival=0;
               // 每条连接都是一次全新的会话：解码器、MSE 缓冲全部重来；各路声音从头起排。
               closeDecoder(); resetMSE(); audioRestarts(); fmt=null; notice=''; noticeCode='';
@@ -795,7 +830,7 @@ public enum BrowserReceiverPage {
             };
             sock.onclose=function(){
               if(ws!==sock) return;
-              ws=null; touches={}; liveVideo=false; if(!lostAt) lostAt=Date.now();
+              ws=null; pictureGone(); if(!lostAt) lostAt=Date.now();
               if(lasted(sock)) quickRetries=3;
               status('已断开，重连中…'); render(); scheduleRetry();
             };
@@ -846,6 +881,24 @@ public enum BrowserReceiverPage {
             return polledBase+polledLast;
           }
           function shown(){ return decoderKind==='mse'?mseFrames():stats.framesShown; }
+          // MSE 这条路上「画了的」是视频元素解出来的帧数（解了没赶上显示的也在里面），「上屏了的」就是上面那个
+          // mseFrames()。读不到解码帧数的浏览器分不出来，两个数一样。和 mseFrames() 一样只增不减。
+          // 解码帧数一秒最多读一次：每个刷新周期都去读它会拖慢播放（真 Chrome 里量到过——自动化每个周期读一次
+          // 页面状态，46 秒里有 8 到 19 秒画面换得不到六成）。自报两秒才一次，够用。
+          var decodedBase=0, decodedLast=0, decodedReadAt=0;
+          function mseDecoded(){
+            var now=performance.now();
+            if(decodedReadAt&&now-decodedReadAt<1000) return Math.max(decodedBase+decodedLast,mseFrames());
+            decodedReadAt=now;
+            var n=-1;
+            try{ if(typeof mv.webkitDecodedFrameCount==='number') n=mv.webkitDecodedFrameCount; }catch(e){}
+            if(n<0) return mseFrames();
+            if(n<decodedLast) decodedBase+=decodedLast;
+            decodedLast=n;
+            return Math.max(decodedBase+decodedLast,mseFrames());
+          }
+          function drawn(){ return decoderKind==='mse'?mseDecoded():stats.framesDrawn; }
+          function presented(){ return decoderKind==='mse'?mseFrames():stats.framesPresented; }
           var lastShown=0, lastTick=performance.now();
           setInterval(function(){
             render();
@@ -868,6 +921,7 @@ public enum BrowserReceiverPage {
               width:mse?mv.videoWidth:cv.width, height:mse?mv.videoHeight:cv.height,
               framesIn:got, framesShown:Math.max(0,Math.min(shown()-reportBase.shown,got)),
               framesFit:Math.max(0,Math.min(Math.round(fitFrames-reportBase.fit),got)),
+              framesDrawn:Math.max(0,Math.min(drawn()-reportBase.drawn,got)), framesPresented:Math.max(0,Math.min(presented()-reportBase.presented,got)),
               audio:actx?actx.state:'none', audioPlayed:audioPlayed-reportBase.audio,
               errors:n, lastError:n?String(stats.errors[stats.errors.length-1]):'',
               status:String(st.textContent||''),
@@ -907,9 +961,9 @@ public enum BrowserReceiverPage {
             return {page:PAGE, size:sizeMode, placed:placed, decoder:decoderKind, secure:!!window.isSecureContext,
               canWebCodecs:canWC, canMSE:canMSE,
               ws:ws?ws.readyState:-1, connects:stats.connects, abandoned:stats.abandoned, recovers:stats.recovers,
-              strikes:strikes, format:fmt, haveVideo:haveVideo,
+              strikes:strikes, format:fmt, haveVideo:haveVideo, pictureHere:pictureHere,
               width:decoderKind==='mse'?mv.videoWidth:cv.width, height:decoderKind==='mse'?mv.videoHeight:cv.height,
-              framesIn:stats.framesIn, framesShown:shown(), fit:Math.round(fitFrames), appended:stats.appended, queue:queue.length,
+              framesIn:stats.framesIn, framesShown:shown(), framesDrawn:drawn(), framesPresented:presented(), fit:Math.round(fitFrames), appended:stats.appended, queue:queue.length,
               buffered:b, currentTime:mv.currentTime, lag:lag, playbackRate:mv.playbackRate, paused:mv.paused,
               seeks:stats.seeks, trims:stats.trims, keyTimes:keyTimes.length,
               sinceKey:sinceKey, keysAsked:stats.keysAsked, keyJumps:stats.keyJumps,

@@ -275,21 +275,13 @@ struct SettingsView: View {
     private var frameRate: Binding<Int> {
         Binding(
             get: { model.snapshot.settings.maxFrameRate },
-            set: { value in
-                var settings = model.snapshot.settings
-                settings.maxFrameRate = value
-                model.update(settings)
-            })
+            set: { model.setMaxFrameRate($0) })
     }
 
     private var resolution: Binding<CastSettings.Resolution> {
         Binding(
             get: { model.snapshot.settings.resolution },
-            set: { value in
-                var settings = model.snapshot.settings
-                settings.resolution = value
-                model.update(settings)
-            })
+            set: { model.setResolution($0) })
     }
 
     /// 提交号 + 编译时间（`AppBuildStamp`，这一行用不带年份的短写法）；构建时没给的话退回版本号。

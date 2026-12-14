@@ -87,8 +87,10 @@ public struct LivePreviewView: View {
                     if outcome == .enqueued {
                         consecutiveRecoveries = 0
                         if !hasPicture { hasPicture = true }
-                        if !hasLivePicture { hasLivePicture = true }
+                        if !hasLivePicture && model.canOperatePreview { hasLivePicture = true }
                     } else if outcome == .droppedBackpressure {
+                        // 解码器已经丢了参考帧，后续增量帧不能更新屏幕。不要等下一帧或重订时才撤下触控。
+                        if hasLivePicture { hasLivePicture = false }
                         model.previewFellBehind()
                     } else if outcome == .recoveredFromFailure {
                         consecutiveRecoveries += 1

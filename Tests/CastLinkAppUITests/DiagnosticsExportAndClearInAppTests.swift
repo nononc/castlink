@@ -114,11 +114,10 @@ final class DiagnosticsExportAndClearInAppTests: XCTestCase {
         XCTAssertNil(bare.diagnosticsFile(forCastStartedAt: Date()))
     }
 
-    func testOneCastIsExportedOnItsOwnAndEverythingWhenThatCastIsNoLongerThere() async throws {
-        let rig = try await listedRig()
-        // 投两遍，各停掉。
+    /// 投 `count` 遍，各停掉；返回每一遍开始的时刻。
+    private func castAndStop(_ rig: Rig, times count: Int) async throws -> [Date] {
         var started: [Date] = []
-        for n in 1...2 {
+        for n in 1...count {
             noteCastStart(rig, n: n)
             started.append(try XCTUnwrap(rig.store.records().last { $0.note?.topic == "cast.start" }?.time))
             await rig.world.controller.cast(to: rig.car)
@@ -129,6 +128,25 @@ final class DiagnosticsExportAndClearInAppTests: XCTestCase {
                 rig.store.records().filter { $0.kind == .sessionEnded }.count == n
             }
         }
+        return started
+    }
+
+    /// 这条用例自己的一个空目录，当「临时目录」用；用例结束时删掉。
+    private func scratch() -> URL {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "castlink-export-test-\(UUID().uuidString)", isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: url) }
+        return url
+    }
+
+    /// 那个目录下导出过东西没有：导出的文件都写在 `DiagnosticsExports.directoryName` 那个子目录里，头一次写才建它。
+    private func hasExports(in temporary: URL) -> Bool {
+        FileManager.default.fileExists(atPath: DiagnosticsExports.directory(in: temporary).path)
+    }
+
+    func testOneCastIsExportedOnItsOwnAndNothingStandsInWhenThatCastIsNoLongerThere() async throws {
+        let rig = try await listedRig()
+        let started = try await castAndStop(rig, times: 2)
         let history = rig.model.presentation.castHistory(rig.store.records(), now: Date())
         XCTAssertEqual(history.map(\.detail.started), started.reversed(), "两遍，新的在前")
         let now = Date()
@@ -138,11 +156,13 @@ final class DiagnosticsExportAndClearInAppTests: XCTestCase {
         XCTAssertEqual(everything.0.records.count, rig.store.records().count)
         XCTAssertEqual(everything.1, DiagnosticsBundle.fileName(at: now))
         XCTAssertEqual(everything.0.info, Self.info)
+        XCTAssertTrue(try XCTUnwrap(rig.model.diagnosticsFile).castIsRecorded, "导出全部的那一份没有「不在了」这回事")
 
         // 导出本次：只有那一遍的 cast.start，带着启动那一条；文件名里是那一遍开始的钟点。
         for (index, at) in started.enumerated() {
-            let (bundle, name) = try XCTUnwrap(rig.model.diagnosticsFile(forCastStartedAt: at)).bundle(
-                at: now)
+            let file = try XCTUnwrap(rig.model.diagnosticsFile(forCastStartedAt: at))
+            XCTAssertTrue(file.castIsRecorded)
+            let (bundle, name) = try file.bundle(at: now)
             let starts = bundle.records.filter { $0.note?.topic == "cast.start" }
             XCTAssertEqual(starts.map(\.time), [at], "第 \(index + 1) 遍：只带它自己")
             XCTAssertEqual(bundle.records.filter { $0.kind == .launched }.count, 1, "版本、机型那一条带着")
@@ -152,13 +172,83 @@ final class DiagnosticsExportAndClearInAppTests: XCTestCase {
             XCTAssertEqual(bundle.info, Self.info)
         }
 
-        // 那一遍的记录已经不在了（写满挪掉了、清空了）：导出全部，不给人一个空文件。
-        let gone = try XCTUnwrap(
-            rig.model.diagnosticsFile(forCastStartedAt: started[0].addingTimeInterval(-1000))
-        )
-        .bundle(at: now)
-        XCTAssertEqual(gone.0.records.count, rig.store.records().count)
-        XCTAssertEqual(gone.1, DiagnosticsBundle.fileName(at: now))
+        // 那一遍的记录已经不在了（写满挪掉了、清空了）：没有文件。不拿全部记录顶替——点的是「导出本次记录」，
+        // 全部记录里是别的投屏；要全部由用户自己另点「导出全部诊断信息」。
+        let temporary = scratch()
+        let told = Flag()
+        var gone = try XCTUnwrap(
+            rig.model.diagnosticsFile(forCastStartedAt: started[0].addingTimeInterval(-1000)))
+        gone.onCastGone = { told.raise() }
+        XCTAssertFalse(gone.castIsRecorded)
+        let stillRecorded = await gone.castIsStillRecorded()
+        XCTAssertFalse(stillRecorded)
+        XCTAssertThrowsError(try gone.bundle(at: now)) { error in
+            XCTAssertEqual(error as? DiagnosticsFile.CastRecordsGone, DiagnosticsFile.CastRecordsGone())
+        }
+        XCTAssertFalse(told.isRaised, "只是问一问内容的不说那一声")
+        XCTAssertThrowsError(try gone.written(at: now, in: temporary)) { error in
+            XCTAssertTrue(error is DiagnosticsFile.CastRecordsGone)
+        }
+        XCTAssertTrue(told.isRaised, "系统来要文件时发现不在了：说一声，界面好换成那一句说明")
+        XCTAssertFalse(hasExports(in: temporary), "一个文件都没写")
+
+        // 还在的那一遍照样写得出文件：写在自己的那个子目录里，只带它自己，不说那一声。
+        let heard = Flag()
+        var there = try XCTUnwrap(rig.model.diagnosticsFile(forCastStartedAt: started[1]))
+        there.onCastGone = { heard.raise() }
+        let url = try there.written(at: now, in: temporary)
+        XCTAssertEqual(url.lastPathComponent, DiagnosticsBundle.fileName(at: now, castStartedAt: started[1]))
+        XCTAssertEqual(url.deletingLastPathComponent().path, DiagnosticsExports.directory(in: temporary).path)
+        // 写进文件的时刻只到毫秒：读回来对的是「同一遍」，不是一位不差。
+        let read = try DiagnosticsBundle.decoded(from: Data(contentsOf: url))
+        let starts = read.records.filter { $0.note?.topic == "cast.start" }.map(\.time)
+        XCTAssertEqual(starts.count, 1)
+        XCTAssertEqual(try XCTUnwrap(starts.first).timeIntervalSince(started[1]), 0, accuracy: 0.001)
+        XCTAssertFalse(heard.isRaised)
+
+        // 页面开着的工夫里记录被清空了：原来导得出的那一遍，这时也导不出；导出全部照样导得出（清空之后补的那几条）。
+        let first = try XCTUnwrap(rig.model.diagnosticsFile(forCastStartedAt: started[0]))
+        XCTAssertTrue(first.castIsRecorded)
+        rig.model.clearDiagnostics()
+        XCTAssertFalse(first.castIsRecorded)
+        XCTAssertThrowsError(try first.bundle(at: now))
+        let after = try XCTUnwrap(rig.model.diagnosticsFile).bundle(at: now)
+        XCTAssertEqual(after.0.records.count, rig.store.records().count)
+        XCTAssertFalse(after.0.records.contains { $0.note?.topic == "cast.start" })
+        XCTAssertEqual(after.1, DiagnosticsBundle.fileName(at: now))
     }
+
+    /// 「导出本次记录」那一行（`ExportThisCastRows`）背后的那一格：几时换成「记录已不在」那一句。
+    func testTheRowLearnsThatTheCastIsGoneWhenItAppearsAndWhenTheFileIsAskedFor() async throws {
+        let rig = try await listedRig()
+        let started = try await castAndStop(rig, times: 1)
+        let there = try XCTUnwrap(rig.model.diagnosticsFile(forCastStartedAt: started[0]))
+
+        // 这一行出现时看一眼：还在，照旧是「导出本次记录」。
+        let watch = CastRecordsWatch()
+        await watch.look(at: there)
+        XCTAssertFalse(watch.gone)
+
+        // 页面开着的工夫里清空了：点了分享、系统来要文件，要不到；这一行换成那一句说明。
+        let asked = watch.watching(there)
+        let temporary = scratch()
+        rig.model.clearDiagnostics()
+        XCTAssertThrowsError(try asked.written(at: Date(), in: temporary))
+        try await until("这一行知道那一遍不在了") { watch.gone }
+
+        // 另一行出现时那一遍已经不在了：一出现就是那一句说明。
+        let late = CastRecordsWatch()
+        await late.look(at: there)
+        XCTAssertTrue(late.gone)
+    }
+}
+
+/// 从别的线上立起来、在主线程上看的一面旗。
+private final class Flag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var raised = false
+
+    func raise() { lock.withLock { raised = true } }
+    var isRaised: Bool { lock.withLock { raised } }
 }
 #endif

@@ -36,6 +36,49 @@ final class BrowserReceiverPageTests: XCTestCase {
         }
     }
 
+    /// 又扁又矮的窗口（车机分屏 640×240）里，按窗口比例算的字和按钮会小到看不清、点不中（量过：「开启声音」
+    /// 20.6 像素高、字 8.16 像素）。每一样后面跟一条带下限的：字不小于 12 像素，「开启声音」的点按区不低于
+    /// 44 像素高。按比例的那一条留在前面——不认 `max()` 的老浏览器只认它，照旧。真 Chrome 里量出来的在
+    /// `Tools/browser-e2e/run.mjs` 的 `sound-button-on-narrow-screens`。
+    func testTextAndTheSoundButtonHaveAFloorOnShortWideWindows() throws {
+        let page = BrowserReceiverPage.html
+        let style = try XCTUnwrap(
+            page.range(of: "<style>").flatMap { open in
+                page.range(of: "</style>").map { String(page[open.upperBound..<$0.lowerBound]) }
+            })
+        // 一条样式规则花括号里的东西（折了行的接成一行）。
+        func rule(_ selector: String) throws -> String {
+            let lines = style.split(separator: "\n").map { $0.drop(while: { $0 == " " }) }
+            let first = try XCTUnwrap(
+                lines.firstIndex { $0.hasPrefix(selector + "{") }, "样式里应有 \(selector)")
+            var body = String(lines[first].dropFirst(selector.count + 1))
+            var next = first + 1
+            while !body.contains("}"), next < lines.count {
+                body += lines[next]
+                next += 1
+            }
+            return String(body.prefix { $0 != "}" })
+        }
+        let sound = try rule("#snd")
+        XCTAssertTrue(sound.contains("min-height:44px"), "「开启声音」的点按区不低于 44 像素高：\(sound)")
+        XCTAssertTrue(sound.contains("font-size:3.4vmin;font-size:max(12px,3.4vmin)"), sound)
+        XCTAssertTrue(sound.contains("padding:2vmin 4.4vmin;padding:max("), "留白也有下限，按比例的在前：\(sound)")
+        XCTAssertTrue(try rule("#snd svg").contains("width:3.6vmin;height:3.6vmin;width:max("))
+        XCTAssertTrue(try rule("#card").contains("font-size:3.4vmin;font-size:max(12px,3.4vmin)"))
+        XCTAssertTrue(try rule("#card .t").contains("font-size:4.6vmin;font-size:max(16px,4.6vmin)"))
+        XCTAssertTrue(try rule("#card .h").contains("font-size:2.8vmin;font-size:max(12px,2.8vmin)"))
+        // 字号一处都不只写比例：按比例的那一条后面紧跟着带下限的那一条。
+        let sizes = style.components(separatedBy: "font-size:").dropFirst().map { $0 }
+        let bare = sizes.indices.filter { index in
+            let value = sizes[index].prefix { $0 != ";" && $0 != "}" }
+            guard value.contains("vmin"), !value.hasPrefix("max(") else { return false }
+            let floorFollows =
+                sizes[index] == value + ";" && index + 1 < sizes.count && sizes[index + 1].hasPrefix("max(")
+            return !floorFollows
+        }
+        XCTAssertEqual(bare.map { String(sizes[$0].prefix(24)) }, [], "只按窗口比例、没有下限的字号")
+    }
+
     /// 页面是 Swift 多行字符串：反斜杠会被 Swift 当转义吃掉，悄悄改掉脚本内容。
     func testPageHasNoBackslashes() {
         XCTAssertFalse(BrowserReceiverPage.html.contains("\\"))
@@ -103,7 +146,8 @@ final class BrowserReceiverPageTests: XCTestCase {
         let output = try XCTUnwrap(script.range(of: "output:function(f){"))
         let guarded = try XCTUnwrap(script.range(of: "if(dec!==mine) return;"))
         let drawn = try XCTUnwrap(
-            script.range(of: "ctx.drawImage(f,0,0,cv.width,cv.height); stats.framesShown++; gotLive();"))
+            script.range(
+                of: "ctx.drawImage(f,0,0,cv.width,cv.height); stats.framesShown++; painted(); gotLive();"))
         XCTAssertTrue(
             output.upperBound <= guarded.lowerBound && guarded.upperBound <= drawn.lowerBound, "先看再画")
         XCTAssertTrue(script.contains("} finally { f.close(); }"), "不画的那一帧照样要关掉")
@@ -262,6 +306,48 @@ final class BrowserReceiverPageTests: XCTestCase {
         XCTAssertTrue(script.contains("var base=1500;"), "平时每 1.5 秒一次")
     }
 
+    /// 「画了」和「上屏了」分开数（真 Chrome 里 265 次绘制只落在 249 个有变化的刷新周期里——解码器一口气
+    /// 吐出来的两帧画在同一个周期里，上屏的只有后一帧）：
+    /// - WebCodecs：画一次数一次（`framesDrawn`）；每个刷新周期（`requestAnimationFrame`）里只要画过，上屏数
+    ///   一次（`framesPresented`）。没有 `requestAnimationFrame` 的分不出来，画一次算上屏一次。
+    /// - MSE：上屏的是视频元素自己数的（原来的 `mseFrames()`）；画了的是它解出来的帧数，读不到就当和上屏一样。
+    /// 原来那一项（`framesShown`）照旧不动，老的手机这一头认的还是它。真浏览器里量出来的在
+    /// `Tools/browser-e2e/run.mjs` 的 `webcodecs-drawn-and-presented`。
+    func testThePageCountsFramesDrawnAndFramesPresentedSeparately() {
+        let script = BrowserReceiverPage.html
+        XCTAssertTrue(
+            script.contains(
+                "ctx.drawImage(f,0,0,cv.width,cv.height); stats.framesShown++; painted(); gotLive(); drew();"),
+            "画一次：原来的数照加，另记一次「画了」")
+        XCTAssertTrue(script.contains("stats.framesDrawn++;"), "画一次数一次")
+        XCTAssertTrue(
+            script.contains("if(!window.requestAnimationFrame){ stats.framesPresented++; return; }"),
+            "没有刷新周期可跟的老浏览器：画一次算上屏一次")
+        XCTAssertTrue(
+            script.contains("if(paintedSinceRefresh>0){ stats.framesPresented++; paintedSinceRefresh=0; }"),
+            "一个刷新周期里画过几次都只算上屏一次")
+        XCTAssertTrue(
+            script.contains(
+                "if(!refreshWatched){ refreshWatched=true; window.requestAnimationFrame(refreshed); }"),
+            "跟着刷新周期数的那一圈画过头一帧才起（MSE 这条路上不起）")
+        // 解码帧数一秒最多读一次：每个刷新周期都读会拖慢播放。
+        XCTAssertTrue(
+            script.contains(
+                "if(decodedReadAt&&now-decodedReadAt<1000) return Math.max(decodedBase+decodedLast,mseFrames());"
+            ))
+        XCTAssertTrue(
+            script.contains("function drawn(){ return decoderKind==='mse'?mseDecoded():stats.framesDrawn; }"))
+        XCTAssertTrue(
+            script.contains(
+                "function presented(){ return decoderKind==='mse'?mseFrames():stats.framesPresented; }"))
+        XCTAssertTrue(
+            script.contains(
+                "framesDrawn:Math.max(0,Math.min(drawn()-reportBase.drawn,got)), "
+                    + "framesPresented:Math.max(0,Math.min(presented()-reportBase.presented,got)),"),
+            "自报的是这条连接上的数，都不比收到的多")
+        XCTAssertTrue(script.contains("framesDrawn:drawn(), framesPresented:presented(),"), "自动化读的那一份里也有")
+    }
+
     /// 向手机自报的数从这条连接算起：连上的那一刻记下各个累计数，自报时减掉（
     /// 真机记录里页面重连、换了一趟投屏之后，一幅画面都没给它，它却报「收到三千多帧」，「连上了一帧都没收到」
     /// 就看不出来了）。出错的次数只算还没向手机报过的：出错的那一下连接当场就不要了，要到下一条连接上才报得
@@ -270,12 +356,13 @@ final class BrowserReceiverPageTests: XCTestCase {
         let script = BrowserReceiverPage.html
         XCTAssertTrue(
             script.contains(
-                "var reportBase={framesIn:0, shown:0, audio:0, errors:0, fit:0}, errorsTotal=0, errorsTold=0;"
+                "var reportBase={framesIn:0, shown:0, audio:0, errors:0, fit:0, drawn:0, presented:0}, "
+                    + "errorsTotal=0, errorsTold=0;"
             ))
         XCTAssertTrue(
             script.contains(
                 "reportBase={framesIn:stats.framesIn, shown:shown(), audio:audioPlayed, errors:errorsTold, "
-                    + "fit:fitFrames};"),
+                    + "fit:fitFrames, drawn:drawn(), presented:presented()};"),
             "连上的那一刻记下")
         XCTAssertTrue(
             script.contains("n=errorsTotal-reportBase.errors, got=stats.framesIn-reportBase.framesIn;"))
@@ -290,7 +377,8 @@ final class BrowserReceiverPageTests: XCTestCase {
         // 页面自己看的累计数（调试口、状态栏的帧率）不跟着改。
         XCTAssertTrue(
             script.contains(
-                "framesIn:stats.framesIn, framesShown:shown(), fit:Math.round(fitFrames), appended:stats.appended"
+                "framesIn:stats.framesIn, framesShown:shown(), framesDrawn:drawn(), framesPresented:presented(), "
+                    + "fit:Math.round(fitFrames), appended:stats.appended"
             ))
     }
 
@@ -335,7 +423,31 @@ final class BrowserReceiverPageTests: XCTestCase {
         XCTAssertTrue(
             script.contains("if(saidEnd||!(ws&&ws.readyState===1)){ render(); return; }"),
             "说过 end、或者连接不在了：这一帧不算出了画面")
-        XCTAssertTrue(script.contains("liveVideo=false; lostAt=0; saidEnd=false; render();"), "新连接连上时清掉")
+        XCTAssertTrue(script.contains("pictureGone(); lostAt=0; saidEnd=false; render();"), "新连接连上时清掉")
+    }
+
+    /// 触摸、滚轮只在这条连接上真的有一帧上了屏之后才往手机发。连接换过、手机说收场或者要换尺寸重来之后，屏上
+    /// 留着的是旧图：人按下去点的是他没看见的地方（真 Chrome 上量到过：新连接一帧都没收到时点恢复的那张卡片，
+    /// 手机收到了按下和抬起）。「上了屏」不是「知道了画面多大」——MSE 那一路读到元数据就算出了画面，那时一帧
+    /// 都还没显示。行为由真 Chrome 的用例 `*-touches-need-a-fresh-picture` 量，这里守着那几句还在。
+    func testTouchesAreSentOnlyOnceAFrameWasShownOnThisConnection() {
+        let script = self.script
+        XCTAssertTrue(script.contains("var pictureHere=false;"))
+        XCTAssertTrue(
+            script.contains("function drew(){ if(!saidEnd&&ws&&ws.readyState===1) pictureHere=true; }"),
+            "旧帧（说过 end 之后、连接不在了才上屏的）不算")
+        XCTAssertTrue(
+            script.contains("stats.framesShown++; painted(); gotLive(); drew();"), "WebCodecs：画到画布上的那一下")
+        XCTAssertTrue(script.contains("mv.addEventListener('loadeddata',drew);"), "MSE：头一帧能显示的那一下")
+        XCTAssertFalse(script.contains("'loadedmetadata',drew"), "读到元数据不算上了屏")
+        XCTAssertTrue(script.contains("if(!pictureHere) return false;"), "没上屏：按下不算（滚轮合成的手指也走这里）")
+        XCTAssertTrue(
+            script.contains("function pictureGone(){ liveVideo=false; pictureHere=false; releaseAll(); }"),
+            "画面不作数了：还按着的手指放开")
+        // 连接没了（两处）、新连接连上、手机说收场、手机说换尺寸重来：五处都要清。
+        XCTAssertEqual(script.components(separatedBy: "pictureGone();").count - 1, 5)
+        // 别处不再单独清「出了画面」（清了它却留着「上了屏」）：只剩声明的那一处和 pictureGone 里的那一处。
+        XCTAssertEqual(script.components(separatedBy: "liveVideo=false").count - 1, 2)
     }
 
     /// 解码接连出错的页面（这块屏解不了这路画面）不能一秒重连两三回：它每重连一回，手机那头都要重新给它一遍画面、
@@ -452,7 +564,7 @@ final class BrowserReceiverPageTests: XCTestCase {
             script.contains("endCode=(m.code==='not-started'&&!castVideo)?'not-started':'stopped';"),
             "这一页放过画面的话，收到「没出过」也照「已停止」说")
         XCTAssertTrue(
-            script.contains("castVideo=false; liveVideo=false; status('投屏收场：'+endCode); render();"),
+            script.contains("castVideo=false; pictureGone(); status('投屏收场：'+endCode); render();"),
             "收场之后从头记：下一次投屏一帧没出就收场，才是「没能开始」")
         XCTAssertEqual(BrowserWire.EndCode.notStarted.rawValue, "not-started")
         XCTAssertEqual(BrowserWire.EndCode.stopped.rawValue, "stopped")
@@ -499,7 +611,7 @@ final class BrowserReceiverPageTests: XCTestCase {
 
         // 这一次投屏还在：不动 castVideo、不记收场的代号；重连试得紧。
         XCTAssertTrue(
-            script.contains("resizeOver(); resizing=true; liveVideo=false; quickRetries=3; fastRetry=true;"))
+            script.contains("resizeOver(); resizing=true; pictureGone(); quickRetries=3; fastRetry=true;"))
         // 说到新画面出来为止（连上了、画面还没到的时候也是这一句），排在真收场的说法后面。
         let end = try XCTUnwrap(script.range(of: "else if(endCode) showCard("))
         let live = try XCTUnwrap(script.range(of: "else if(open&&liveVideo)"))

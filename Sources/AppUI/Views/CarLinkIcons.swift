@@ -4,8 +4,7 @@ import SwiftUI
 
 /// 首页那张车机表里紧跟在车机名字后面的小图标：这台车是哪一路搜到的（蓝牙、Wi‑Fi），此刻正在用的是哪一路。
 ///
-/// 一个图标是一个正方形的色块，图形在中间镂空（透出底下那一格的颜色，不是白色的图形盖在色块上），色块外面
-/// 没有框。正在用的那一路色块是强调色，没在用的是灰色。旁白不念它们，怎么搜到的并在那一行的一整句里
+/// 正在用的那一路是蓝底白字，其余是浅底线形标记。旁白不念它们，怎么搜到的并在那一行的一整句里
 /// （`CastPresentation.spokenHowFound`）。
 struct CarLinkIcons: View {
     let links: [CarLink]
@@ -25,26 +24,26 @@ struct CarLinkIcons: View {
 struct CarLinkIcon: View {
     let link: CarLink
     let lit: Bool
-    /// 跟着字号放大：和名字差不多高，不撑高那一行。
-    @ScaledMetric(relativeTo: .body) private var side: CGFloat = 18
+    var guide = false
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
-        RoundedRectangle(cornerRadius: side * 0.25, style: .continuous)
-            .fill(lit ? Color.accentColor : Color.gray)
-            .overlay {
-                // 图形那一块从色块里挖掉：先画成不透明的，再叫它把底下的色块擦掉。
-                glyph.foregroundStyle(Color.black).blendMode(.destinationOut)
-            }
-            .compositingGroup()
+        let colors = CastPalette(scheme: scheme)
+        let side: CGFloat = guide ? 30 : 20
+        glyph
+            .foregroundStyle(guide ? colors.highlight : lit ? Color.white : colors.info)
             .frame(width: side, height: side)
+            .background(
+                guide ? colors.soft : lit ? colors.action : colors.muted,
+                in: RoundedRectangle(cornerRadius: guide ? 9 : 5.5, style: .continuous))
     }
 
     @ViewBuilder private var glyph: some View {
         switch link {
         case .bluetooth:
-            BluetoothMark().frame(width: side * 0.34, height: side * 0.58)
+            BluetoothMark().frame(width: guide ? 10 : 8, height: guide ? 18 : 14)
         case .wifi:
-            Image(systemName: "wifi").font(.system(size: side * 0.58, weight: .bold))
+            Image(systemName: "wifi").font(.system(size: guide ? 15 : 11, weight: .semibold))
         }
     }
 }

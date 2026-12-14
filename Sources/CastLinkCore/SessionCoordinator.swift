@@ -242,10 +242,21 @@ public actor SessionCoordinator {
         relaysMicrophoneNow ? microphoneBoard.current : nil
     }
 
-    /// 一条会话结束了：把它最后的累计并进来。
-    private func settle(_ session: any SinkSession) {
+    /// 一条会话结束了：把它最后的累计并进来，并记一笔（`session.sent`）。
+    ///
+    /// 记的是界面上实时状态里那两个数的来历——`written` 就是「已发送」（往接收端写成了的画面幅数），
+    /// `notDelivered` 就是「丢帧」（没送到接收端的），`clears` 是清队的次数：拿记录对得上最后看到的数。
+    /// 它们和 `cast.end` 的 `frames` 不是一回事：那是内容源交出来的画面帧数，还没经过接收端。
+    /// 说不出这些数的接收端不记。
+    private func settle(_ session: any SinkSession, notes: (any DiagnosticNotes)?) {
         guard let last = session.liveStats else { return }
         endedSessionStats = (endedSessionStats ?? SinkLiveStats()).adding(current: last).settled
+        notes?.note(
+            "session.sent",
+            [
+                "written": "\(last.videoFramesSent)", "notDelivered": "\(last.videoFramesDropped)",
+                "clears": "\(last.queueClears)",
+            ])
     }
 
     /// 当前会话没了（中断、结束）：不再听它。意愿留着，给下一条会话用。
@@ -441,6 +452,47 @@ public actor SessionCoordinator {
         public init() {}
     }
 
+    /// 重连之前上层说这一轮连哪一台（`run` 的 `resolvePeer`）。
+    public enum ReconnectTarget: Sendable, Equatable {
+        /// 连这一台：上层认得出这一次投屏的接收端此刻就在这儿（它自己宣告出来的，地址可能已经换了）。
+        /// 这样连上、握手里报的却是别的接收端的（上层看到的宣告是旧的）：上层还照样答这一台的那几轮不再去连，
+        /// 照 `holdOff` 办；它改过口之后再这样答，再信一次。
+        case connect(DiscoveredPeer)
+        /// 连这一台试试：上层这会儿看不见那台接收端、说不准它在不在这个地址上（刚掉线的多半不在清单里，照旧去试
+        /// 原来的地址）。这一次投屏里在这个地址上握手握到过别的接收端的（`AnotherReceiverAnswered`），这一轮
+        /// 不连、照 `holdOff` 办——再去连，那一台就又被邀请一次。
+        case unconfirmed(DiscoveredPeer)
+        /// 这一轮不连：上层明知接收端原来的地址上现在是另一台（编号不同）。去连的话连上的是别人的车。
+        /// 编排器照「连不上」算一次（`ReceiverAddressTaken`）、退避之后再来问，内容源照旧留着。
+        case holdOff
+    }
+
+    /// 这一轮没去连：接收端原来的地址上现在是另一台（`ReconnectTarget.holdOff`，或者握手握到过别的接收端的
+    /// 那个地址、上层又说不准的那一轮）。和连不上一样算一次失败。
+    public struct ReceiverAddressTaken: Error, Equatable, Sendable {
+        public init() {}
+    }
+
+    /// 重连握上了手，可那一头报的编号（`SinkSession.receiverIdentity`）和这一次投屏先前的会话报的不一样：原来的
+    /// 地址上换了一台。那条会话当场拆掉——不报「连上了」、不给它发画面、不让内容源照它的格式重来；和连不上
+    /// 一样算一次失败。
+    ///
+    /// 比的两头都是握手里报的那个编号（同一个来源），所以两头都报了才比得出；有一头没报的说不出不是它，照常用。
+    ///
+    /// 头一次连接也可能抛它：上层说了头一条会话握手里报的编号得是哪一个（`run` 的 `firstReceiverMustSay`），
+    /// 握上手报的是另一个。同样当场拆掉——不往上说它是谁、不报「连上了」、内容源不启动；这时没有可等的，
+    /// `run` 以它结束。
+    public struct AnotherReceiverAnswered: Error, Equatable, Sendable {
+        public init() {}
+    }
+
+    /// 这条会话握手里接收端报的编号（`SinkSession.receiverIdentity`）；没报、报的是空串为 nil。空串等于没报：说不出
+    /// 是谁，也说不出不是谁——不往上说、不拿它当「另一个编号」、也不记成这台接收端的编号。
+    private static func identity(saidBy session: any SinkSession) -> String? {
+        guard let said = session.receiverIdentity, !said.isEmpty else { return nil }
+        return said
+    }
+
     /// 首连连到一半被叫歇着、或者连不成的那一刻门闩关着 / 网断着，不算失败地重来最多这么多次。
     public static let heldFirstConnectRetries = 2
 
@@ -597,13 +649,22 @@ public actor SessionCoordinator {
     ///     投着的时候掉了网、等它回来没有这个时限。
     ///   - relaysMicrophone: 要不要把接收端那头的麦克风声音转给内容源（内容源说要的时候，见
     ///     `ProjectionSource.microphoneRequests()`）。不开就连问都不问内容源，和没有这回事一样。
-    ///   - resolvePeer: 每次重连前调用，换回接收端当前的地址（车机重启热点后地址可能变）。
-    ///     不给则一直连首连时的那个。
+    ///   - resolvePeer: 每次重连前调用，换回接收端当前的地址（车机重启热点后地址可能变）；答
+    ///     `.holdOff` 是这一轮不连（它原来的地址上现在明明是另一台），照连不上算一次、退避之后再来问；
+    ///     `.connect` 和 `.unconfirmed` 的分别见 `ReconnectTarget`。不给则一直照 `.unconfirmed` 连首连时的那个。
+    ///     连上之后握手里报的编号和这一次投屏先前报的不一样的，当场拆掉、照连不上算一次
+    ///     （`AnotherReceiverAnswered`）。
     ///   - locatePeer: 给了它：**首连之前**（网络已经来了之后）调一次，给的是开投时的那一台，要它答出真正
     ///     去连的那一台——开投时还不知道接收端在网络上的地址的那一种用（蓝牙上听到的车机：手机先连上它的
     ///     Wi‑Fi，再在网络上找它）。可以等，等多久由它自己定；
     ///     答 nil 是没找到，这一次以 `PeerNotLocated` 结束（内容源要是已经被上层先起来了，上层自己停）。
     ///     答出来的那一台就是这一次投屏的接收端：`onEvent` 的 `.connecting` 带的是它，之后重连找的也是它。
+    ///   - firstReceiverMustSay: 给了它：头一条会话握手里报的编号（`SinkSession.receiverIdentity`）得是这一个。
+    ///     上层在等一台它认得的接收端、而去连的那个地址上是谁事先看不出来（没人宣告、试连到的那一行）时给。
+    ///     报的是另一个：那条会话当场拆掉，`run` 以 `AnotherReceiverAnswered` 结束——排在 `onReceiverIdentity`、
+    ///     `.connected`、启动内容源前面，所以不往上说它是谁、不报「连上了」、一帧都不发（内容源要是已经被上层
+    ///     先起来了，上层自己停）。握手里没报编号的说不出不是它，照常用。只管头一条会话：重连握到别的照
+    ///     `resolvePeer` 那里说的办。
     ///   - onEvent: 进度回报。在编排器内同步调用，须轻量。
     ///   - audioPaused: 这次投屏一开始声音就先停着（用户关着「传声音」）。投屏中用 `pauseAudio()` /
     ///     `resumeAudio()` 改。
@@ -640,9 +701,10 @@ public actor SessionCoordinator {
         stableAfter: TimeSpan = .seconds(10),
         linkWaitAtStart: TimeSpan = SessionCoordinator.startLinkLimit,
         relaysMicrophone: Bool = false,
-        resolvePeer: (@Sendable (DiscoveredPeer) async -> DiscoveredPeer)? = nil,
+        resolvePeer: (@Sendable (DiscoveredPeer) async -> ReconnectTarget)? = nil,
         locatePeer: (@Sendable (DiscoveredPeer) async -> DiscoveredPeer?)? = nil,
         keepReconnecting: (@Sendable (any Error) -> Bool)? = nil,
+        firstReceiverMustSay: String? = nil,
         onEvent: (@Sendable (SessionEvent) -> Void)? = nil,
         audioPaused: Bool = false,
         audioDisplaced: Bool = false,
@@ -770,8 +832,23 @@ public actor SessionCoordinator {
             await Self.tearDown(session)
             throw CancellationError()
         }
+        // 上层说了头一条会话握手里报的编号得是哪一个，报的是另一个：不是要的那一台。当场拆掉，这一次到此为止
+        // ——还没往上说它是谁、没报「连上了」、内容源没启动。
+        if let must = firstReceiverMustSay, let said = Self.identity(saidBy: session), said != must {
+            await Self.tearDown(session)
+            throw AnotherReceiverAnswered()
+        }
+        // 这一次投屏的接收端在握手里报的编号：头一条报了的会话说了算，重连握上手的那一头拿它核对
+        // （`AnotherReceiverAnswered`）。握到过别的接收端的那些地址记在 `strangersAt` 里。
+        var receiverSaid = Self.identity(saidBy: session)
+        var strangersAt: Set<String> = []
+        // 上层担保过「它就在这儿」（`.connect`）、握上手却是别的接收端的那个地址：上层还照样担保着的时候不再去连
+        // ——它那一头看到的宣告可能是原来那一台留下的旧的，每连一次别人的那一台就被邀请一次（出过：退避一到就连
+        // 一回，一直连到这一次投屏收场）。上层改了口（看不见它了、说不准了、换了地址）就不算数了，之后再担保
+        // 是新的一回，再信一次。
+        var vouchedWronglyAt: String?
         // 先说它是谁、再说它有没有麦克风：后一样是按接收端记的，试连到的那一台要先认成那台车机才记得到它名下。
-        if let identity = session.receiverIdentity { onReceiverIdentity?(identity) }
+        if let identity = Self.identity(saidBy: session) { onReceiverIdentity?(identity) }
         if let hasMicrophone = session.receiverHasMicrophone { onReceiverMicrophone?(hasMicrophone) }
         onEvent?(.connected(session.negotiated))
         await adoptForAudio(session)
@@ -834,7 +911,7 @@ public actor SessionCoordinator {
                 presenceChanged: { presence in await self.presenceChanged(presence) },
                 fellBehind: onPace,
                 videoBackpressure: { active in await source.setVideoBackpressure(active) })
-            settle(session)
+            settle(session, notes: env.notes)
             releaseForAudio()
             // 这条会话没了：接下来要么重连（邀请会把接收端拉回投屏页面），要么这次投屏结束。
             presenceChanged(.presenting)
@@ -905,9 +982,30 @@ public actor SessionCoordinator {
                     await Self.waitForLink(monitor, clock: clock, limit: nil, onEvent: onEvent, notes: notes)
                 }
                 if Task.isCancelled || !linked { continue }
-                let target = await resolvePeer?(peer) ?? peer
+                // 没有上层可问：说不准它在不在原来的地址上，照旧去试。
+                let resolved = await resolvePeer?(peer) ?? .unconfirmed(peer)
                 // 问地址的工夫里被喊停：不再报「正在连接」、不去连这一次（回到上面收场）。
                 if Task.isCancelled { continue }
+                let target: DiscoveredPeer
+                var vouched = false
+                switch resolved {
+                case .connect(let confirmed) where vouchedWronglyAt != confirmed.id:
+                    target = confirmed
+                    vouched = true
+                case .unconfirmed(let guess) where !strangersAt.contains(guess.id):
+                    target = guess
+                    vouchedWronglyAt = nil
+                case .connect:
+                    // 上层还担保着那个握到过别的接收端的地址：这一轮不连，照下面一样算一次失败。
+                    cause = ReceiverAddressTaken()
+                    continue
+                case .unconfirmed, .holdOff:
+                    // 这一轮不连——上层说的，或者上层说不准、而这个地址上握到过别的接收端：不报「正在连接」、
+                    // 不碰接收端。回到上面照一次失败算——退避、过了额度问上层还等不等。
+                    vouchedWronglyAt = nil
+                    cause = ReceiverAddressTaken()
+                    continue
+                }
                 onEvent?(.connecting(peer: target, attempt: failures))
                 do {
                     // 连的工夫里内容源结束了：这次连接当场取消，不等它自己超时（实车上要白等 5–10 秒才收场）。取消掉的那一次抛了错：回到上面，那里先看「内容源
@@ -920,6 +1018,19 @@ public actor SessionCoordinator {
                         await Self.tearDown(session)
                         continue
                     }
+                    // 握上手的不是这一次投屏的那一台（原来的地址上换了一台、它没宣告）：当场拆掉——还没报
+                    // 「连上了」、没给它发过画面、内容源没照它的格式动过。照连不上算一次；这个地址记下，上层
+                    // 认不出要的那一台在那儿之前不再去连。
+                    if let known = receiverSaid, let said = Self.identity(saidBy: session), said != known {
+                        await Self.tearDown(session)
+                        strangersAt.insert(target.id)
+                        if vouched { vouchedWronglyAt = target.id }
+                        cause = AnotherReceiverAnswered()
+                        continue
+                    }
+                    if receiverSaid == nil { receiverSaid = Self.identity(saidBy: session) }
+                    strangersAt.remove(target.id)
+                    vouchedWronglyAt = nil
                     break
                 } catch is ReceiverAskedToStop {
                     // 重连的握手途中接收端要求停下：不再试，这一次投屏到此为止（见 `ReceiverAskedToStop`）。
@@ -939,7 +1050,7 @@ public actor SessionCoordinator {
             // 新会话建好了：恢复内容源正常解码出帧，源从现在起交出来的帧是给它的。要在下面向源要关键帧、让源换格式之前。
             await source.setSinkSuspended(false)
             feed.nextSessionIsReady()
-            if let identity = session.receiverIdentity { onReceiverIdentity?(identity) }
+            if let identity = Self.identity(saidBy: session) { onReceiverIdentity?(identity) }
             if let hasMicrophone = session.receiverHasMicrophone { onReceiverMicrophone?(hasMicrophone) }
             onEvent?(.connected(session.negotiated))
             // 发第一帧之前定好这条会话出不出声：声音被接收端别的音源占着、或上层要求停着的时候，
@@ -1388,26 +1499,56 @@ public actor SessionCoordinator {
 /// 这样做有两个目的。一是次序：上一条会话补的「取消」、重连后要的关键帧、下一条会话的新触摸，
 /// 谁先排进来谁先到，不会因为各走各的任务而颠倒。二是不被拖住：内容源的回注接口要是迟迟不返回，
 /// 卡住的只有这一个任务，编排器拆会话、重连、退出都不等它。
+///
+/// 内容源收得慢、卡住的时候，排着的移动按手指并（`InputBacklog`）：抬起、取消不排在几百条过期的移动后面。
+/// 收得上的时候队列是空的，一条都不并。
 final class InputInjector: Sendable {
-    private let input: AsyncStream<InputEvent>.Continuation
+    /// 排着的事件，连同「还收不收新的」，一把锁管着：放的人和送的任务两头用。
+    private final class Waiting: @unchecked Sendable {
+        private let lock = NSLock()
+        private var backlog = InputBacklog()
+        private var closed = false
+
+        /// 排进去；已经不收了返回 false。
+        func add(_ event: InputEvent) -> Bool {
+            lock.withLock {
+                guard !closed else { return false }
+                backlog.add(event)
+                return true
+            }
+        }
+
+        func next() -> InputEvent? { lock.withLock { backlog.next() } }
+        func close() { lock.withLock { closed = true } }
+    }
+
+    private let waiting = Waiting()
+    private let wake: AsyncStream<Void>.Continuation
 
     init(_ source: any ProjectionSource) {
-        var made: AsyncStream<InputEvent>.Continuation!
-        let events = AsyncStream<InputEvent> { made = $0 }
-        input = made
+        // 只要「有东西可送」这一个信号，多次唤醒并成一次。
+        let (wakeups, wake) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        self.wake = wake
+        let waiting = self.waiting
         Task {
-            for await event in events { await source.inject(event) }
+            for await _ in wakeups {
+                while let event = waiting.next() { await source.inject(event) }
+            }
+            // 收尾和最后一次放进来撞在一起也不落下。
+            while let event = waiting.next() { await source.inject(event) }
         }
     }
 
     /// 排进队列就返回。
     func send(_ event: InputEvent) {
-        input.yield(event)
+        guard waiting.add(event) else { return }
+        wake.yield(())
     }
 
     /// 不再接新的。已经排着的照常送完，不等它。
     func finish() {
-        input.finish()
+        waiting.close()
+        wake.finish()
     }
 }
 

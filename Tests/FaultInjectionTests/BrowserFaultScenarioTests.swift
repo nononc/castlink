@@ -327,8 +327,17 @@ final class BrowserFaultScenarioTests: XCTestCase {
         }
         await viewers.browser(one).sendTouchRelease()
         let source = running.source
-        try await waitUntil("11 条触控全部回注", timeoutSeconds: 30) { source.touchPhases.count == 11 }
-        XCTAssertEqual(source.touchPhases, ["began:0"] + Array(repeating: "moved:0", count: 9) + ["ended:0"])
+        try await waitUntil("抬起回注到了", timeoutSeconds: 30) { source.touchPhases.last == "ended:0" }
+        // 按下、抬起一条不少；中间的移动照先后到，内容源来不及取的那几下并成最新的一条（`InputBacklog`），
+        // 所以是 1 到 9 条，最后一条是手指最后到的地方。
+        let moves = source.inputs.compactMap { event -> Double? in
+            guard case .touch(let touch) = event, touch.phase == .moved else { return nil }
+            return touch.point.x
+        }
+        XCTAssertEqual(source.touchPhases, ["began:0"] + moves.map { _ in "moved:0" } + ["ended:0"])
+        XCTAssertTrue((1...9).contains(moves.count), "移动 \(moves.count) 条")
+        XCTAssertEqual(moves, moves.sorted(), "移动照发出的先后到")
+        XCTAssertEqual(try XCTUnwrap(moves.last), 0.1 + 9 * 0.05, accuracy: 0.01, "最后一条是最新的位置")
         try await stop(running)
         await viewers.shutdown()
         await running.world.assertNothingLeftBehind("又慢又碎的链路")
@@ -349,6 +358,8 @@ final class BrowserFaultScenarioTests: XCTestCase {
         await viewers.drop(touching)
         try await waitUntil("观众掉线后手指被放开", timeoutSeconds: 8) { source.heldSlots.isEmpty }
 
+        // 另一位屏上有画面了才点（还没给过它关键帧时的触摸不收）。
+        try await waitUntil("另一位观众看到画面了") { await viewers.frames(other).count >= 1 }
         await viewers.browser(other).sendTouch(id: 1, x: 0.6, y: 0.6)
         try await waitUntil("另一位观众可以接着操作") { source.heldSlots == [0] }
         await viewers.browser(other).sendTouchRelease()

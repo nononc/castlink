@@ -1185,6 +1185,79 @@ async function reconnect({ bin, clip, chrome }, { name, query, expectDecoder }) 
   }
 }
 
+/** 页面往手机发出去的触点消息数（一条 touches 算一次）：页面一装上就把 WebSocket 的 send 包一层来数。 */
+const TOUCH_SPY = `(function(){
+  var send = WebSocket.prototype.send; window.__touchesSent = 0;
+  WebSocket.prototype.send = function(data){
+    try { if (typeof data === 'string' && data.indexOf('"type":"touches"') >= 0) window.__touchesSent++; } catch (e) {}
+    return send.apply(this, arguments);
+  };
+})();`;
+
+/**
+ * 恢复画面的那一会儿不操作旧图。放着画面的时候服务换成「开了头、一直不出画面」的那一种：页面重连上，知道画面多大
+ * （WebCodecs 当场拿到格式），可这条连接上一帧都没上屏——屏上留着的是上一条连接的旧图（WebCodecs）或者空的（MSE）。
+ * 这时在画面上点击、拖动、滚轮，页面一条触点都不往手机发（量的是页面发没发；手机那头自己也拦，另有用例）。服务换回
+ * 出画面的，新画面上了屏再点，落点照旧准。
+ *
+ * 出过的事：WebCodecs 新连接一帧都没收到时点「正在恢复」的那张卡片，手机收到了按下和抬起。
+ */
+async function touchesNeedAFreshPicture({ bin, clip, chrome }, { name, query, expectDecoder }) {
+  let server = await startServer(bin, ['--h264', clip, '--loop', '--port', '0', '--bind', '127.0.0.1']);
+  const port = server.port;
+  const center = at(0.5, 0.5);
+  const click = async () => {
+    await page.mouse('mousePressed', center.x, center.y, 1);
+    await page.mouse('mouseReleased', center.x, center.y, 0);
+  };
+  let page;
+  try {
+    page = await openPage(chrome, `http://127.0.0.1:${port}/${query}`, TOUCH_SPY);
+    await page.waitFor('window.__castlink && window.__probe.seen.length > 15', { timeout: 10000, what: '首次出画面' });
+    const first = await stats(page);
+    check(first.decoder === expectDecoder, `应走 ${expectDecoder}，实际 ${first.decoder}`);
+    check(first.pictureHere === true, '前提：这条连接上有画面上屏了');
+    // 前提：有画面的时候点得动。
+    await click();
+    await waitUntil(() => server.touches.length >= 2, '有画面时的点击到了手机', 5000);
+    check((await page.eval('window.__touchesSent')) >= 2, '前提：数得到页面发出去的触点');
+
+    await server.stop();
+    server = await startServer(bin, ['--h264', '-', '--port', String(port), '--bind', '127.0.0.1'], FPS, 'pipe');
+    await page.waitFor('window.__castlink.stats().connects >= 2 && window.__castlink.stats().ws === 1', { timeout: 8000, what: '重连上了' });
+    await sleep(500);
+    const waiting = await stats(page);
+    check(waiting.pictureHere === false, `这条连接上不该算有画面上屏：${JSON.stringify({ haveVideo: waiting.haveVideo, pictureHere: waiting.pictureHere })}`);
+    const sentBefore = await page.eval('window.__touchesSent');
+    await click();
+    const from = at(0.25, 0.75), to = at(0.75, 0.75);
+    await page.mouse('mousePressed', from.x, from.y, 1);
+    await page.mouse('mouseMoved', to.x, to.y, 1);
+    await page.mouse('mouseReleased', to.x, to.y, 0);
+    for (let i = 0; i < 6; i++) await page.wheel(center.x, center.y, 0, 40);
+    await sleep(600);
+    const sentWithoutPicture = (await page.eval('window.__touchesSent')) - sentBefore;
+    check(sentWithoutPicture === 0, `没有新画面时点击、拖动、滚轮，页面一条触点都不该发：发了 ${sentWithoutPicture} 条`);
+    check(server.touches.length === 0, `手机那头也不该收到触摸：${JSON.stringify(server.touches)}`);
+
+    await server.stop();
+    server = await startServer(bin, ['--h264', clip, '--loop', '--port', String(port), '--bind', '127.0.0.1']);
+    await page.waitFor('window.__castlink.stats().connects >= 3 && window.__castlink.stats().pictureHere === true', { timeout: 12000, what: '新画面上屏' });
+    await click();
+    await waitUntil(() => server.touches.length >= 2, '新画面上屏之后的点击到了手机', 5000);
+    const [down, up] = server.touches;
+    check(down.phase === 'began' && near(down.x, 0.5) && near(down.y, 0.5), `新画面上的点击应落在 (0.5,0.5)：${JSON.stringify(down)}`);
+    check(up.phase === 'ended', `随后应抬起：${JSON.stringify(up)}`);
+    await page.screenshot(join(out, `${name}.png`));
+    const last = await stats(page);
+    check(last.errors.length === 0, `不应报错：${JSON.stringify(last.errors)}`);
+    return `${last.decoder}：没有新画面时点击、拖动、滚轮，页面发出 0 条触点；新画面上屏后点正中落在 (${down.x.toFixed(3)}, ${down.y.toFixed(3)})`;
+  } finally {
+    if (page) await page.close();
+    await server.stop();
+  }
+}
+
 /**
  * 「原始大小」（默认；地址里不用写什么）：一个画面像素正好一个屏幕像素，不缩放——缩放过的画面是
  * 糊的，所以默认不做。窗口比画面大时画面按原样居中、四周留黑；窗口的屏幕像素放不下才等比缩小。
@@ -1701,6 +1774,60 @@ async function burst({ bin, clip60, chrome }, { name, query, expectDecoder }) {
 }
 
 /**
+ * 「画了几帧」和「上屏了几帧」页面分开数（WebCodecs）。画面每秒 60 帧来、隔一会儿停 400 毫秒再涌出一串：解码器
+ * 一口气吐出来的几帧画在同一个刷新周期里，上屏的只有最后一帧——「画了的」比「上屏了的」多。「上屏了的」要和从
+ * 外面一个刷新周期一个刷新周期看画面变没变数出来的对得上（探针也是每个刷新周期看一次）。原来页面只有一个数
+ * （画一次加一），真 Chrome 里量到过 265 次绘制只落在 249 个有变化的刷新周期里，这个数就被当成了上屏的帧数。
+ * 向手机自报的那一份里两个数都有，而且都不比这条连接上收到的多。
+ */
+async function drawnAndPresented({ bin, clip60, chrome }) {
+  const fps = 60;
+  const server = await startServer(bin, ['--h264', clip60, '--loop', '--port', '0', '--bind', '127.0.0.1'], fps);
+  let page;
+  try {
+    page = await openPage(chrome, `http://127.0.0.1:${server.port}/`);
+    await page.waitFor('window.__castlink && window.__probe.seen.length > 60', { timeout: 10000, what: '首次出画面' });
+    const read = async () => JSON.parse(await page.eval(
+      'JSON.stringify({ s: window.__castlink.stats(), seen: window.__probe.seen.length })'));
+    const before = await read();
+    check(before.s.decoder === 'webcodecs', `应走 webcodecs，实际 ${before.s.decoder}`);
+    check(typeof before.s.framesDrawn === 'number' && typeof before.s.framesPresented === 'number',
+      `页面应分开数画了的和上屏了的：${JSON.stringify({ drawn: before.s.framesDrawn, presented: before.s.framesPresented })}`);
+    for (let round = 0; round < 3; round++) {
+      server.child.kill('SIGSTOP');
+      await sleep(400);
+      server.child.kill('SIGCONT');
+      await sleep(350);
+    }
+    await sleep(500);
+    const after = await read();
+    const got = after.s.framesIn - before.s.framesIn;
+    const drawn = after.s.framesDrawn - before.s.framesDrawn, presented = after.s.framesPresented - before.s.framesPresented;
+    const seen = after.seen - before.seen, legacy = after.s.framesShown - before.s.framesShown;
+    check(after.s.errors.length === 0, `不应报错：${JSON.stringify(after.s.errors)}`);
+    check(after.s.connects === 1, `不该重连，实际连接 ${after.s.connects} 次`);
+    check(drawn <= got + 2 && presented <= drawn, `上屏的不比画了的多，画了的不比收到的多：收到 ${got}，画了 ${drawn}，上屏 ${presented}`);
+    check(legacy === drawn, `原来那个数（framesShown）在这条路上数的是画了的：${legacy} 对 ${drawn}`);
+    // 三次各涌出二十几帧，一个刷新周期里画了好几帧的时候少不了：画了的至少比上屏的多出十来帧。
+    check(drawn - presented >= 10, `涌出来的那几串里画了的应比上屏了的多：画了 ${drawn}，上屏 ${presented}`);
+    // 探针和页面各自每个刷新周期看一次，先后差着一步；循环的码流里相邻两圈的同一帧在探针眼里是一个样（少数一次）。
+    check(Math.abs(presented - seen) <= Math.max(6, seen * 0.05),
+      `页面数的上屏帧数应和从外面看到的换帧次数对得上：页面 ${presented}，外面看到 ${seen}`);
+    // 向手机自报的那一份：等下一次自报（每 2 秒一次），两个数都在、都不比收到的多。
+    await waitUntil(() => server.reports.some((r) => typeof r.framesDrawn === 'number' && r.framesDrawn > 0), '自报里带着画了的帧数', 6000);
+    const report = server.reports[server.reports.length - 1];
+    check(report.framesPresented <= report.framesDrawn && report.framesDrawn <= report.framesIn,
+      `自报里：上屏的不比画了的多，画了的不比收到的多：${JSON.stringify({ in: report.framesIn, drawn: report.framesDrawn, presented: report.framesPresented })}`);
+    return `webcodecs @60fps、三次「停 400ms 再涌出一串」：收到 ${got} 帧，画了 ${drawn}，上屏 ${presented}（从外面看到换帧 ${seen} 次）；` +
+      `自报：收到 ${report.framesIn}、画了 ${report.framesDrawn}、上屏 ${report.framesPresented}`;
+  } finally {
+    if (page) await page.close();
+    try { server.child.kill('SIGCONT'); } catch {}
+    await server.stop();
+  }
+}
+
+/**
  * 接近真实的负载：ffmpeg 实时编码的 1080p60 复杂动态图样（`--demo`）。
  * 60fps 时「每帧声明 1/60s」的时间线与实时等速、没有余量，是 MSE 路径最吃紧的情况。
  */
@@ -1810,6 +1937,66 @@ async function audio({ bin, clip, chrome }) {
     check(later.errors.length === 0, `不应报错：${JSON.stringify(later.errors)}`);
     return `${gated ? '无手势时静音并提示；' : '（本浏览器未强制手势）'}点击后出声：读回 ${wave.hz.toFixed(1)}Hz、幅度 ${wave.peak.toFixed(3)}、` +
       `相邻采样最大跳变 ${wave.maxStep.toFixed(4)}（无缝），每秒 ${rate.toFixed(1)} 包，排播余量 ${(later.audioAhead * 1000).toFixed(0)}ms`;
+  } finally {
+    if (page) await page.close();
+    await server.stop();
+  }
+}
+
+/**
+ * 窄屏（车机上分屏、又扁又矮的屏）：「开启声音」那个按钮上的字和留白是按窗口的比例算的，640×240 的窗口里按钮只有
+ * 20 像素高、字 8 像素——看不清，也点不中。下限：点按区不低于 44 像素高、字不小于 12 像素，整个按钮在窗口里；
+ * 窗口够大时照旧按比例。按钮大了盖着的画面也多了：点它只放开声音，不当成触摸发给手机；按钮收起之后在同一个
+ * 地方再点，才是点画面。
+ */
+async function soundButtonOnNarrowScreens({ bin, clip, chrome }) {
+  const server = await startServer(bin, ['--h264', clip, '--loop', '--tone', '--port', '0', '--bind', '127.0.0.1']);
+  const said = [];
+  let page;
+  try {
+    for (const [w, h] of [[640, 240], [800, 320], [1280, 720]]) {
+      // 画面铺满窗口（?size=fit）：按钮底下一定有画面，后面那一下对照才点得着。
+      page = await openPage(chrome, `http://127.0.0.1:${server.port}/?size=fit`, TOUCH_SPY);
+      await page.send('Emulation.setDeviceMetricsOverride', { width: w, height: h, deviceScaleFactor: 1, mobile: false });
+      await page.waitFor('window.__castlink && window.__castlink.stats().pictureHere === true', { timeout: 10000, what: `${w}×${h}：出画面` });
+      await page.waitFor(`getComputedStyle(document.getElementById('snd')).display !== 'none'`, { timeout: 6000, what: `${w}×${h}：没有手势时摆出「开启声音」` });
+      const look = JSON.parse(await page.eval(`JSON.stringify((function(){
+        var b = document.getElementById('snd'), r = b.getBoundingClientRect(), icon = b.querySelector('svg').getBoundingClientRect();
+        return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, height: r.height, font: parseFloat(getComputedStyle(b).fontSize),
+          icon: icon.height, view: [innerWidth, innerHeight], text: b.textContent };
+      })())`));
+      check(look.view[0] === w && look.view[1] === h, `窗口应是 ${w}×${h}：${JSON.stringify(look.view)}`);
+      check(look.height >= 44, `${w}×${h}：「开启声音」的点按区应不低于 44 像素高，实际 ${look.height.toFixed(1)}`);
+      check(look.font >= 12, `${w}×${h}：「开启声音」的字应不小于 12 像素，实际 ${look.font.toFixed(2)}`);
+      check(look.icon >= 12, `${w}×${h}：喇叭图标应不小于 12 像素，实际 ${look.icon.toFixed(1)}`);
+      check(look.left >= 0 && look.top >= 0 && look.right <= w && look.bottom <= h, `${w}×${h}：整个按钮应在窗口里：${JSON.stringify(look)}`);
+      const vmin = Math.min(w, h) / 100;
+      if (3.4 * vmin >= 12) check(near(look.font, 3.4 * vmin, 0.05), `${w}×${h}：窗口够大时字照旧按比例（${(3.4 * vmin).toFixed(2)}），实际 ${look.font.toFixed(2)}`);
+
+      await page.screenshot(join(out, `sound-button-${w}x${h}.png`));
+      // 点按钮正中：只放开声音，页面一条触点都不发。
+      const x = (look.left + look.right) / 2, y = (look.top + look.bottom) / 2;
+      const sentBefore = await page.eval('window.__touchesSent');
+      const heardBefore = server.touches.length;
+      await page.mouse('mousePressed', x, y, 1);
+      await page.mouse('mouseReleased', x, y, 0);
+      await page.waitFor('window.__castlink.stats().audio === "running"', { timeout: 6000, what: `${w}×${h}：点了按钮之后出声` });
+      await page.waitFor(`getComputedStyle(document.getElementById('snd')).display === 'none'`, { timeout: 6000, what: `${w}×${h}：出声之后按钮收起` });
+      await sleep(300);
+      const sentByButton = (await page.eval('window.__touchesSent')) - sentBefore;
+      check(sentByButton === 0, `${w}×${h}：点「开启声音」不该当成触摸发给手机：发了 ${sentByButton} 条`);
+      check(server.touches.length === heardBefore, `${w}×${h}：手机那头也不该收到触摸`);
+      // 对照：按钮收起之后同一个地方再点，是点画面（前提是那里有画面）。
+      await page.mouse('mousePressed', x, y, 1);
+      await page.mouse('mouseReleased', x, y, 0);
+      await waitUntil(() => server.touches.length >= heardBefore + 2, `${w}×${h}：按钮收起之后同一处的点击到了手机`, 5000);
+      const last = await stats(page);
+      check(last.errors.length === 0, `不应报错：${JSON.stringify(last.errors)}`);
+      said.push(`${w}×${h} 高 ${look.height.toFixed(1)}、字 ${look.font.toFixed(2)}`);
+      await page.close();
+      page = null;
+    }
+    return `「开启声音」：${said.join('；')}；点它出声、页面发出 0 条触点，收起后同一处的点击到了手机`;
   } finally {
     if (page) await page.close();
     await server.stop();
@@ -2901,11 +3088,14 @@ const cases = [
   ['webcodecs-freeze-recovers', (ctx) => freezeRecovers(ctx, { query: '', expectDecoder: 'webcodecs' })],
   ['mse-60fps-burst', (ctx) => burst(ctx, { name: 'mse-60fps-burst', query: '?decoder=mse', expectDecoder: 'mse' })],
   ['webcodecs-60fps-burst', (ctx) => burst(ctx, { name: 'webcodecs-60fps-burst', query: '', expectDecoder: 'webcodecs' })],
+  ['webcodecs-drawn-and-presented', (ctx) => drawnAndPresented(ctx)],
   ['demo-1080p60-webcodecs', (ctx) => demoStream(ctx, { name: 'demo-1080p60-webcodecs', query: '', expectDecoder: 'webcodecs', size: '1920x1080', fps: 60, seconds: demoSeconds ?? 10 })],
   ['demo-1080p60-mse', (ctx) => demoStream(ctx, { name: 'demo-1080p60-mse', query: '?decoder=mse', expectDecoder: 'mse', size: '1920x1080', fps: 60, seconds: demoSeconds ?? 10 })],
   ['demo-720p30-mse', (ctx) => demoStream(ctx, { name: 'demo-720p30-mse', query: '?decoder=mse', expectDecoder: 'mse', size: '1280x720', fps: 30, seconds: demoSeconds ?? 8, steadyLossKnown: true })],
   ['mse-reconnect', (ctx) => reconnect(ctx, { name: 'mse-reconnect', query: '?decoder=mse', expectDecoder: 'mse' })],
   ['webcodecs-reconnect', (ctx) => reconnect(ctx, { name: 'webcodecs-reconnect', query: '', expectDecoder: 'webcodecs' })],
+  ['mse-touches-need-a-fresh-picture', (ctx) => touchesNeedAFreshPicture(ctx, { name: 'mse-touches-need-a-fresh-picture', query: '?decoder=mse', expectDecoder: 'mse' })],
+  ['webcodecs-touches-need-a-fresh-picture', (ctx) => touchesNeedAFreshPicture(ctx, { name: 'webcodecs-touches-need-a-fresh-picture', query: '', expectDecoder: 'webcodecs' })],
   ['mse-stale-connection', (ctx) => staleConnection(ctx, { name: 'mse-stale-connection', query: '?decoder=mse', expectDecoder: 'mse' })],
   ['webcodecs-stale-connection', (ctx) => staleConnection(ctx, { name: 'webcodecs-stale-connection', query: '', expectDecoder: 'webcodecs' })],
   ['quick-reconnect', (ctx) => quickReconnect(ctx, { name: 'quick-reconnect', query: '', expectDecoder: 'webcodecs' })],
@@ -2926,6 +3116,7 @@ const cases = [
   ['mse-color-streams', (ctx) => colorStreams(ctx, { query: '?decoder=mse', expectDecoder: 'mse' })],
   ['page-reloads-after-app-update', (ctx) => pageReloadsAfterAppUpdate(ctx)],
   ['audio', (ctx) => audio(ctx)],
+  ['sound-button-on-narrow-screens', (ctx) => soundButtonOnNarrowScreens(ctx)],
   ['audio-two-lanes', (ctx) => audioTwoLanes(ctx)],
   ['audio-batched', (ctx) => audioBatched(ctx)],
   ['audio-reconnect', (ctx) => audioReconnect(ctx)],

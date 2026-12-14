@@ -29,6 +29,44 @@ final class CastPreviewTests: XCTestCase {
         XCTAssertEqual([preview.width, preview.height], [format.width, format.height])
     }
 
+    func testThePreviewBelongsToTheCastAndNotTheNetworkAddress() async throws {
+        var snapshot = try await snapshot(at: .casting)
+        let original = try XCTUnwrap(home(snapshot).operationPreview)
+        let car = try XCTUnwrap(snapshot.session?.peer)
+        let number = try XCTUnwrap(original.castNumber)
+        let moved = DiscoveredPeer(
+            id: "192.0.2.8:5", name: "新车名", sinkID: car.sinkID, identity: car.identity)
+        snapshot.receivers = ReceiverList()
+        snapshot.receivers.apply(.appeared(moved), from: car.sinkID)
+        let announced = try XCTUnwrap(home(snapshot).operationPreview)
+        XCTAssertNotEqual(announced.rowID, original.rowID)
+        XCTAssertTrue(announced.belongsToSameCast(as: original))
+        XCTAssertFalse(announced.hasSameSurface(as: original))
+        snapshot.session?.peer = moved
+        let reconnected = try XCTUnwrap(home(snapshot).operationPreview)
+        XCTAssertTrue(reconnected.belongsToSameCast(as: original))
+        XCTAssertTrue(reconnected.hasSameSurface(as: announced))
+        snapshot.session?.castNumber = number + 1
+        let next = try XCTUnwrap(home(snapshot).operationPreview)
+        XCTAssertFalse(next.belongsToSameCast(as: reconnected))
+    }
+
+    func testAReusedEndpointAndReusedNumberCannotTransferOwnership() {
+        let sink = SinkID("easyconn.reverse")
+        func target(_ identity: String?, width: Int = 100, height: Int = 80) -> CastPreview {
+            let peer = DiscoveredPeer(id: "same", name: "同名", sinkID: sink, identity: identity)
+            return CastPreview(rowID: peer.id, width: width, height: height, peer: peer, castNumber: 3)
+        }
+        XCTAssertFalse(target("first").belongsToSameCast(as: target("second")))
+        XCTAssertFalse(target("first").belongsToSameCast(as: target(nil)))
+        XCTAssertTrue(target(nil).belongsToSameCast(as: target(nil)))
+        XCTAssertFalse(target("first").hasSameSurface(as: target("first", width: 99)))
+        XCTAssertFalse(target("first").hasSameSurface(as: target("first", height: 79)))
+        let legacy = CastPreview(rowID: "same", width: 100, height: 80)
+        XCTAssertTrue(legacy.hasSameSurface(as: target(nil)))
+        XCTAssertFalse(legacy.belongsToSameCast(as: .init(rowID: "other", width: 100, height: 80)))
+    }
+
     /// 首页合成一张卡时卡上那一行不写帧率：下面「画面」那一行是实际的帧率。只在投着时有。
     func testTheCardStatusLeavesTheFrameRateToTheLiveLines() async throws {
         let casting = try await snapshot(at: .casting)
@@ -48,10 +86,14 @@ final class CastPreviewTests: XCTestCase {
         XCTAssertEqual(page.rows.map(\.id), [preview.rowID])
     }
 
-    func testTurningItOffInSettingsRemovesIt() async throws {
+    func testTurningOffTheInlinePreviewRetainsTheFullScreenTargetAndLiveReadings() async throws {
         var snapshot = try await snapshot(at: .casting)
+        let preview = try XCTUnwrap(home(snapshot).preview)
         snapshot.settings.showsPreview = false
-        XCTAssertNil(home(snapshot).preview)
+        let page = home(snapshot)
+        XCTAssertNil(page.preview)
+        XCTAssertEqual(page.operationPreview, preview)
+        XCTAssertEqual(page.liveStatsRowID, preview.rowID)
     }
 
     /// 调试启动参数 `-CastLinkPreview off|on` 只盖过这一个进程，设置里存的不动。
@@ -66,6 +108,7 @@ final class CastPreviewTests: XCTestCase {
     func testNothingWhenNotCasting() async throws {
         let snapshot = try await snapshot(at: .carNearby)
         XCTAssertNil(home(snapshot).preview)
+        XCTAssertNil(home(snapshot).operationPreview)
     }
 
     /// 连接中就放（为换画面尺寸重新开始的那一趟也从连接中起步，收起的话视图会丢掉最后一帧）；
@@ -120,10 +163,12 @@ final class CastPreviewTests: XCTestCase {
         XCTAssertEqual(chinese.copy.previewToggle, "首页显示投屏画面")
         XCTAssertEqual(chinese.copy.previewWaiting, "正在接收画面")
         XCTAssertEqual(chinese.copy.previewLabel, "投屏画面")
-        XCTAssertTrue(chinese.copy.previewFooter.contains("轻点可显示或暂停画面"))
+        XCTAssertTrue(chinese.copy.previewFooter.contains("开启预览"))
+        XCTAssertTrue(chinese.copy.previewFooter.contains("全屏操作"))
+        XCTAssertTrue(english.previewFooter.contains(english.controlFullScreen))
         XCTAssertTrue(chinese.copy.previewFooter.contains("车机画面会短暂模糊"))
         XCTAssertTrue(
-            chinese.copy.previewFooter.contains("返回 App 后需重新轻点"),
+            chinese.copy.previewFooter.contains("返回 App 后需重新开启"),
             "退过后台最后一帧留不住，不说停在那一帧")
         XCTAssertEqual(chinese.copy.previewTapToShow, "轻点显示投屏画面")
         XCTAssertEqual(chinese.copy.previewPaused, "投屏画面，已暂停")

@@ -14,8 +14,8 @@ import UIKit
 /// 并钉住第 2 页三步各配哪一个——步子的意思变了，图标要跟着换。
 @MainActor
 final class OnboardingSymbolsInAppTests: XCTestCase {
-    func testEveryPageAndEveryStepHasASymbolTheSystemKnows() {
-        XCTAssertEqual(OnboardingView.symbols.count, Onboarding.pageCount, "每一页顶上一个")
+    func testEverySymbolOnTheLastTwoPagesExists() {
+        XCTAssertEqual(OnboardingView.symbols.count, Onboarding.pageCount - 1, "第 1 页使用山海公路插画")
         XCTAssertEqual(
             OnboardingView.optionSymbols, ["car.fill", "iphone.radiowaves.left.and.right", "airplayvideo"],
             "车机上打开投屏应用、手机开着蓝牙靠近车机、车机出现后点开始投屏")

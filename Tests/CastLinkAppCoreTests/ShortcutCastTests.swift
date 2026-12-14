@@ -419,6 +419,8 @@ final class ShortcutCastTests: XCTestCase {
         try await waitUntil("先点起来的那一段保活收掉了") {
             rig.keepAlive.calls.filter { $0 == "didEnd" }.count == endedBefore + 1
         }
+        // 这一回到头了，控制器不再当自己在前台（在后台不经蓝牙去要）。人打开 App、点了这台车：
+        await rig.controller.applicationWillEnterForeground()
         await rig.controller.cast(toCar: rig.key)
         XCTAssertEqual(rig.flow.saidToBluetooth, ["background", "ask", "ask"], "停止之后再要的不算这一回的")
         let probes = rig.probes.count

@@ -121,25 +121,26 @@ final class BrowserLiveStatsTests: XCTestCase {
     }
 
     /// 观众收不动（对面不读）：先看得到积压在涨；积过了那道门，排着的整队清掉算一次清队，清掉的和之后
-    /// 没给它的每一幅都算「丢」；已经交给网络的那一幅还算发了。它缓过来之后从关键帧重新接上，接着数；
+    /// 没给它的每一幅都算「丢」；卡在网络上的那一幅还没写成，不算发了（写成了才算）。它缓过来之后从关键帧
+    /// 重新接上，接着数；
     /// 缓过来了、关键帧还没到的那一段里没给它的也算「丢」（它为了等一个不连累别人的关键帧，可能要停好几秒）。
     func testAStuckViewerShowsTheBacklogThenOneClearAndEveryPictureNotGiven() async throws {
         let rig = Rig()
         let viewer = try await rig.join()
         viewer.block()
         let big = 200_000
-        // 头一幅被发送任务取走、卡在网络上（算交给网络了）；之后的排在队里。
+        // 头一幅被发送任务取走、卡在网络上（还没写成，不算发了）；之后的排在队里。
         try await rig.send(ReviewFrames.key(big))
         try await eventually("头一幅卡在网络上") { viewer.parkedSends == 1 }
         let first = try XCTUnwrap(rig.stats)
-        XCTAssertEqual(first.videoFramesSent, 1)
+        XCTAssertEqual(first.videoFramesSent, 0, "正写着的那一幅：写成了才算发了")
         guard case .bytes(let inFlight)? = first.backlog else { return XCTFail("此刻积着的应当说得出字节数") }
         XCTAssertGreaterThan(inFlight, big)
 
         // 再来五幅：都还放得进队列（没过 1 MiB），积压跟着涨，一幅没丢。
         for _ in 0..<5 { try await rig.send(ReviewFrames.delta(big)) }
         let queued = try XCTUnwrap(rig.stats)
-        XCTAssertEqual(queued.videoFramesSent, 1, "排着的不算交给网络了")
+        XCTAssertEqual(queued.videoFramesSent, 0, "排着的、正写着的都不算发了")
         XCTAssertEqual(queued.videoFramesDropped, 0)
         XCTAssertEqual(queued.queueClears, 0)
         guard case .bytes(let piled)? = queued.backlog else { return XCTFail("此刻积着的应当说得出字节数") }
@@ -152,12 +153,14 @@ final class BrowserLiveStatsTests: XCTestCase {
         XCTAssertEqual(
             rig.stats,
             SinkLiveStats(
-                videoFramesSent: 1, videoFramesDropped: 8, queueClears: 1, backlog: .bytes(inFlight),
+                videoFramesSent: 0, videoFramesDropped: 8, queueClears: 1, backlog: .bytes(inFlight),
                 backlogClearsAt: .bytes(1 << 20), viewers: 1))
 
-        // 它缓过来了：卡着的那一幅发完；之后先来的增量帧接不上（等关键帧，这一幅也算没给它），关键帧起接着数。
+        // 它缓过来了：卡着的那一幅写成了（这时才算发了）；之后先来的增量帧接不上（等关键帧，这一幅也算
+        // 没给它），关键帧起接着数。
         viewer.unblock()
         try await eventually("卡着的那一幅发完了") { rig.stats?.backlog == .bytes(0) }
+        XCTAssertEqual(rig.stats?.videoFramesSent, 1)
         try await rig.send(ReviewFrames.delta(), ReviewFrames.key(), ReviewFrames.delta())
         try await rig.settle(viewer, videos: 3)
         try await eventually("发空了") { rig.stats?.backlog == .bytes(0) }
@@ -190,7 +193,7 @@ final class BrowserLiveStatsTests: XCTestCase {
         let stats = try XCTUnwrap(rig.stats)
         XCTAssertEqual(stats.queueClears, 1)
         XCTAssertEqual(stats.videoFramesDropped, 6, "清掉的三包声音不算丢了的画面")
-        XCTAssertEqual(stats.videoFramesSent, 1)
+        XCTAssertEqual(stats.videoFramesSent, 0, "头一幅还卡在网络上")
         viewer.unblock()
         await rig.session.teardown()
     }
@@ -282,7 +285,7 @@ final class BrowserLiveStatsTests: XCTestCase {
     }
 
     /// 会话收尾之后还读得出最后的累计（上层在收尾之后读最后一次、并进这一次投屏的总数）；收场时排着没发的
-    /// 那几幅不算「丢」——是这一次投屏结束了。
+    /// 那几幅不算「丢」——是这一次投屏结束了。收场时正卡在网络上的那一幅写没写成说不准，发了、丢了都不算。
     func testTheTotalsAreStillThereAfterTeardownAndWhatWasQueuedAtTheEndIsNotCountedAsDropped() async throws {
         let rig = Rig()
         let viewer = try await rig.join()
@@ -293,15 +296,15 @@ final class BrowserLiveStatsTests: XCTestCase {
         viewer.block()
         try await rig.send(ReviewFrames.delta(), ReviewFrames.delta(), ReviewFrames.delta())
         try await eventually("一幅卡在网络上") { viewer.parkedSends == 1 }
-        XCTAssertEqual(rig.stats?.videoFramesSent, 3)
+        XCTAssertEqual(rig.stats?.videoFramesSent, 2, "卡在网络上的那一幅还没写成")
 
         await rig.session.teardown()
         let last = try XCTUnwrap(rig.stats)
-        XCTAssertEqual(last.videoFramesSent, 3)
-        XCTAssertEqual(last.videoFramesDropped, 0, "收场时排着的两幅不算丢")
+        XCTAssertEqual(last.videoFramesSent, 2)
+        XCTAssertEqual(last.videoFramesDropped, 0, "收场时排着的两幅、卡着的一幅都不算丢")
         XCTAssertEqual(last.queueClears, 0)
         try await eventually("观众都收走了") { rig.session.viewerCount == 0 }
-        XCTAssertEqual(rig.stats?.videoFramesSent, 3, "观众的连接都收了之后累计还在")
+        XCTAssertEqual(rig.stats?.videoFramesSent, 2, "观众的连接都收了之后累计还在")
         XCTAssertEqual(rig.stats?.videoFramesDropped, 0)
         // 放开卡在网络上的那一下，不留一个永远挂着的发送任务。
         viewer.unblock()

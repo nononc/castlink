@@ -587,6 +587,44 @@ final class BrowserViewerDiagnosticsTests: XCTestCase {
         await rig.session.teardown()
     }
 
+    /// 页面把「画了几帧」和「上屏了几帧」分开报的（新页面）：两样都记，记在「画得下」后面；走的那一笔里也带。
+    /// 画了的不比收到的多、上屏的不比画了的多——它报得离谱的夹回来。老页面不报的，这两项没有。
+    func testFramesDrawnAndPresentedAreNotedSeparately() async throws {
+        let rig = Rig()
+        let channel = try await rig.join(decoder: "webcodecs")
+        channel.push(
+            #"{"type":"report","viewer":"v","decoder":"webcodecs","framesIn":300,"framesShown":265,"framesFit":298,"framesDrawn":265,"framesPresented":249}"#
+        )
+        try await eventually("头一份记了") { rig.notes.about("browser.viewer.report").count == 1 }
+        XCTAssertEqual(
+            rig.notes.lines("browser.viewer.report").first?.suffix(4),
+            ["errors=0", "fit=298", "drawn=265", "presented=249"])
+        // 后来的一份报得离谱：画了的比收到的多、上屏的比画了的多，夹回来。
+        channel.push(
+            #"{"type":"report","viewer":"v","decoder":"webcodecs","framesIn":600,"framesShown":530,"framesDrawn":9999,"framesPresented":99999}"#
+        )
+        channel.push(#"{"type":"ping","t0":1}"#)
+        try await eventually("后一份处理完了") {
+            channel.delivered.contains { message in
+                guard case .text(let data) = message else { return false }
+                return String(decoding: data, as: UTF8.self).contains("pong")
+            }
+        }
+        channel.hangUp()
+        try await eventually("它走了") { rig.notes.about("browser.viewer.left").count == 1 }
+        XCTAssertEqual(
+            rig.notes.lines("browser.viewer.left").first?.suffix(5),
+            ["received=600", "shown=530", "drawn=600", "presented=600", "decoder=webcodecs"])
+
+        // 老页面：不报这两项。
+        let old = try await rig.join(decoder: "mse")
+        old.push(#"{"type":"report","viewer":"v","decoder":"mse","framesIn":40,"framesShown":40}"#)
+        try await eventually("它的头一份记了") { rig.notes.about("browser.viewer.report").count == 2 }
+        XCTAssertNil(rig.notes.about("browser.viewer.report").last?["drawn"])
+        XCTAssertNil(rig.notes.about("browser.viewer.report").last?["presented"])
+        await rig.session.teardown()
+    }
+
     /// 页面报来的东西不原样进诊断：不认得的词写成 `other`，数夹到说得通的范围里，它报的出错文字、
     /// 状态栏那行字、它给自己起的编号一个字都不出现。
     func testWhatThePageSaysIsNotCopiedIntoTheDiagnostics() async throws {

@@ -46,8 +46,11 @@ final class CarDataCleanupHardeningTests: XCTestCase {
         XCTAssertTrue(outcome.succeeded)
         XCTAssertEqual(
             Set(store.keys),
-            [AppDataSchema.versionKey, AppDataSchema.installIdentifierKey, "AppleLanguages"],
-            "本 App 前缀下除格式号与白名单外不得残留任何键；系统键保留")
+            [
+                AppDataSchema.versionKey, AppDataSchema.carWiFiGenerationKey,
+                AppDataSchema.installIdentifierKey, "AppleLanguages",
+            ],
+            "本 App 前缀下除格式号、热点换的那一代与白名单外不得残留任何键；系统键保留")
         XCTAssertEqual(store.data(forKey: AppDataSchema.installIdentifierKey), installID)
         XCTAssertEqual(store.data(forKey: "AppleLanguages"), Data("zh-Hans".utf8))
         let wifiSummaries = await wifi.summaries()

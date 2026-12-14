@@ -275,6 +275,10 @@ final class CastControllerLiveStatsTests: XCTestCase {
 
         let stats = BoundedStreamIterator(rig.controller.liveStats())
         let first = try await unwrap(await stats.next())
+        let current = await rig.controller.snapshot
+        XCTAssertEqual(first.sampledAt, rig.clock.now())
+        XCTAssertNotNil(first.castNumber)
+        XCTAssertEqual(first.castNumber, current.session?.castNumber)
         // 头一幅是 `syntheticAnnexB` 那么大：帧率 = 1 幅 / 2 秒。
         XCTAssertEqual(first.video.framesPerSecond, 0.5)
         XCTAssertGreaterThan(first.video.bitsPerSecond, 0)
@@ -300,6 +304,8 @@ final class CastControllerLiveStatsTests: XCTestCase {
         rig.clock.advance(by: .milliseconds(1))
         try await rig.waitForReads(2, "满一秒：出第二份")
         let second = try await unwrap(await stats.next())
+        XCTAssertEqual(second.sampledAt, first.sampledAt?.adding(.seconds(1)))
+        XCTAssertEqual(second.castNumber, first.castNumber)
         XCTAssertEqual(second.video.framesPerSecond, 2, "两秒的窗口里 4 幅")
         XCTAssertEqual(
             second.video.bitsPerSecond, first.video.bitsPerSecond + 3 * 1000 * 8 / 2, "多了三幅 1000 字节的")
@@ -390,6 +396,8 @@ final class CastControllerLiveStatsTests: XCTestCase {
         rig.sink.sessions[1].say(SinkLiveStats(videoFramesSent: 3, videoFramesDropped: 0, queueClears: 0))
         rig.clock.advance(by: .seconds(1))
         let next = try await unwrap(await stats.next())
+        XCTAssertNotEqual(next.castNumber, during.castNumber)
+        XCTAssertEqual(next.sampledAt, rig.clock.now())
         XCTAssertEqual(
             next.transport, LiveStats.Transport(framesSent: 3, framesDropped: 0, queueClears: 0),
             "新的一次投屏：从头数，上一次的不带过来")
@@ -433,6 +441,7 @@ final class CastControllerLiveStatsTests: XCTestCase {
             backlogClearsAt: .bytes(2048))
         try await watcher.next(on: clock, "两条会话的累计加在一起") { $0.transport == wanted }
         let latest = watcher.latest
+        XCTAssertEqual(latest?.castNumber, before.castNumber, "同一遍重连不换读数归属")
         XCTAssertEqual([latest?.video.width, latest?.video.height], [1280, 720])
         await rig.controller.stopCasting()
     }

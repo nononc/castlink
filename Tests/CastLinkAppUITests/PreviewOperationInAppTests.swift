@@ -1,13 +1,18 @@
 #if canImport(SwiftUI)
+#if canImport(AppKit)
+import AppKit
+import SwiftUI
+#endif
 import CastLinkAppCore
 import CastLinkAppDemo
-import CastLinkAppUI
 import CastLinkCore
 import CastLinkPorts
 import CastLinkPresentation
 import Foundation
 import Simulation
 import XCTest
+
+@testable import CastLinkAppUI
 
 /// 仿真里那台车机的投屏协议。写在类外面：用例类隔离在主线程上，等待用的闭包不在。
 private let easyConn = SinkID("easyconn.reverse")
@@ -18,7 +23,7 @@ private let easyConn = SinkID("easyconn.reverse")
 ///
 /// 建的是真的 `CastViewModel`（只在有 SwiftUI 的平台上编得到，这个测试包在 Linux 上是空的），控制器是演示世界里
 /// 的那一个：虚拟车机 + 合成内容源，内容源记下送给它的每一下触摸（`DemoWorld.touches`）。
-/// 视图本身不在这里验：手指的位置怎么换成比例在 `PreviewTouchMapperTests`，这一页几时开几时收、屏上写什么在
+/// 触控边框在 Mac 上实际画出来检查。手指的位置怎么换成比例在 `PreviewTouchMapperTests`，这一页几时开几时收、屏上写什么在
 /// `PreviewOperationTests`，两头同时按怎么裁在 `SessionPreviewTouchTests`。
 @MainActor
 final class PreviewOperationInAppTests: XCTestCase {
@@ -48,7 +53,7 @@ final class PreviewOperationInAppTests: XCTestCase {
 
     /// 车机找到了、视图模型订着快照，还没投。
     /// - Parameter start: 调试启动参数 `-CastLinkOperate …` 给视图模型的那一样；平常不给。
-    private func listedRig(start: PreviewOperationStart? = nil) async throws -> Rig {
+    private func listedRig(start: PreviewOperationStart? = nil, preview: Bool? = nil) async throws -> Rig {
         let world = DemoWorld(clock: VirtualClock())
         world.startCar()
         await world.controller.startDiscovery()
@@ -60,7 +65,7 @@ final class PreviewOperationInAppTests: XCTestCase {
         let car = try XCTUnwrap(listed.receivers.rows.first { $0.peer.sinkID == easyConn })
         let model = CastViewModel(
             controller: world.controller, initial: listed, copy: .chineseSimplified,
-            previewOperationStart: start)
+            previewOverride: preview, previewOperationStart: start)
         model.start()
         return Rig(
             world: world, model: model, car: car,
@@ -88,6 +93,30 @@ final class PreviewOperationInAppTests: XCTestCase {
         rig.model.stop()
         await rig.world.controller.stopCasting()
     }
+
+    #if canImport(AppKit)
+    /// 竖屏两边给视频各留 13 点，3 点蓝框画在画面外，不顶到屏边也不占用画面。
+    func testTheSideEdgesOfTheControlBorderStayOnScreenInPortrait() async throws {
+        let rig = try await operatingRig()
+        rig.model.togglePreviewOrientation()
+        let screen = PreviewOperationLayer(model: rig.model).frame(width: 320, height: 510)
+        func edges() throws -> [Bool] {
+            let renderer = ImageRenderer(content: screen)
+            renderer.scale = 2
+            let image = try XCTUnwrap(renderer.cgImage)
+            let pixels = NSBitmapImageRep(cgImage: image)
+            // 该画幅下视频的中线在 y = 215 点。两侧各取屏边、蓝框和视频内侧三个位置。
+            return try [1, 23, 28, image.width - 29, image.width - 24, image.width - 2].map { x in
+                let color = try XCTUnwrap(pixels.colorAt(x: x, y: 430)?.usingColorSpace(.sRGB))
+                return color.blueComponent > 0.75 && color.redComponent < 0.35
+            }
+        }
+        XCTAssertEqual(try edges(), [false, true, false, false, true, false])
+        rig.model.selectPreviewMode(.watching)
+        XCTAssertEqual(try edges(), Array(repeating: false, count: 6))
+        await finish(rig)
+    }
+    #endif
 
     // MARK: 送进去
 
@@ -134,12 +163,17 @@ final class PreviewOperationInAppTests: XCTestCase {
         rig.model.cardPreviewChanged(rig.preview, playing: true, hasPicture: false)
         let waiting = try XCTUnwrap(rig.model.previewOperationScreen)
         XCTAssertFalse(waiting.acceptsTouches, "人看不到当前的画面，不让他点")
+        XCTAssertFalse(waiting.canSelectOperation)
+        rig.model.selectPreviewMode(.operating)
+        XCTAssertEqual(rig.model.previewOperation.mode, .watching, "不能对着旧帧预约下一次操作")
         XCTAssertEqual(waiting.notice, rig.model.copy.previewWaiting)
         rig.model.previewTouch(touch(.began, 0.5, 0.5))
         rig.model.previewTouch(touch(.ended, 0.5, 0.5))
 
         // 拿一下肯定会到的垫在后面：它到了、前面那两回还是没到，才说明是没送（不是还在路上）
         rig.model.cardPreviewChanged(rig.preview, playing: true, hasPicture: true)
+        XCTAssertEqual(rig.model.previewOperationScreen?.acceptsTouches, false)
+        rig.model.selectPreviewMode(.operating)
         let marker = touch(.began, 0.1, 0.9)
         rig.model.previewTouch(marker)
         try await until("垫在后面的那一下到了") { !rig.world.touches.isEmpty }
@@ -192,6 +226,102 @@ final class PreviewOperationInAppTests: XCTestCase {
         await finish(rig)
     }
 
+    func testFullScreenWithTheHomePreviewHiddenWaitsForItsOwnFrameEachTime() async throws {
+        let rig = try await listedRig(preview: false)
+        try await cast(rig)
+        XCTAssertNil(rig.model.castHome.preview)
+        let source = try XCTUnwrap(rig.model.castHome.operationPreview)
+        for _ in 0..<2 {
+            XCTAssertTrue(rig.model.openPreviewOperation(on: source))
+            XCTAssertEqual(rig.model.previewOperationScreen?.acceptsTouches, false)
+            let block = UUID()
+            rig.model.attachCardPreview(source, playing: true, from: block)
+            rig.model.livePicture(from: block).wrappedValue = true
+            XCTAssertEqual(rig.model.previewOperationScreen?.acceptsTouches, true)
+            rig.model.closePreviewOperation()
+            rig.model.livePicture(from: block).wrappedValue = true
+            XCTAssertFalse(rig.model.livePicture(from: block).wrappedValue)
+            rig.model.cardPreviewChanged(nil, playing: false, hasPicture: false, from: block)
+            XCTAssertNil(rig.model.previewOperationScreen)
+            XCTAssertNil(rig.model.castHome.preview)
+            XCTAssertTrue(rig.model.canOperatePreview, "退出全屏后车机仍在投屏")
+        }
+        await finish(rig)
+    }
+
+    func testSameCarAtANewAddressStaysOpenButWaitsForANewPicture() async throws {
+        let rig = try await listedRig()
+        try await cast(rig)
+        let first = try XCTUnwrap(rig.model.castHome.operationPreview)
+        let owner = rig.car.peer
+        let moved = DiscoveredPeer(
+            id: "192.0.2.91:10930", name: owner.name, sinkID: owner.sinkID, identity: owner.identity)
+        let updated = CastPreview(
+            rowID: moved.id, width: first.width, height: first.height,
+            peer: moved, castNumber: first.castNumber)
+        rig.model.cardPreviewChanged(first, playing: true, hasPicture: true)
+        XCTAssertTrue(rig.model.openPreviewOperation(on: first))
+        rig.model.togglePreviewOrientation()
+        rig.model.cardPreviewChanged(updated, playing: true, hasPicture: true)
+        XCTAssertTrue(rig.model.previewOperation.isOpen)
+        XCTAssertEqual(rig.model.previewOperationScreen?.orientation, .portrait)
+        XCTAssertEqual(rig.model.previewOperationScreen?.canSelectOperation, false)
+        rig.model.cardPreviewChanged(updated, playing: true, hasPicture: true)
+        XCTAssertEqual(rig.model.previewOperationScreen?.canSelectOperation, true)
+        XCTAssertEqual(rig.model.previewOperationScreen?.mode, .watching)
+        let another = DiscoveredPeer(
+            id: moved.id, name: owner.name, sinkID: moved.sinkID, identity: "other")
+        let changed = CastPreview(
+            rowID: moved.id, width: first.width, height: first.height,
+            peer: another, castNumber: first.castNumber)
+        rig.model.cardPreviewChanged(changed, playing: true, hasPicture: true)
+        XCTAssertFalse(rig.model.previewOperation.isOpen)
+        XCTAssertFalse(rig.model.openPreviewOperation(on: changed))
+        await finish(rig)
+    }
+
+    func testLateReportsCannotStealTheReplacementDisplay() async throws {
+        let rig = try await listedRig()
+        try await cast(rig)
+        let preview = try XCTUnwrap(rig.model.castHome.operationPreview)
+        let old = UUID()
+        let current = UUID()
+        rig.model.attachCardPreview(preview, playing: true, from: old)
+        let oldBinding = rig.model.livePicture(from: old)
+        oldBinding.wrappedValue = true
+        XCTAssertTrue(rig.model.openPreviewOperation(on: preview))
+        rig.model.attachCardPreview(preview, playing: true, from: current)
+        let binding = rig.model.livePicture(from: current)
+        oldBinding.wrappedValue = true
+        rig.model.cardPreviewChanged(preview, playing: true, hasPicture: true, from: old)
+        XCTAssertFalse(binding.wrappedValue)
+        XCTAssertEqual(rig.model.previewOperationScreen?.mode, .watching)
+        binding.wrappedValue = true
+        rig.model.selectPreviewMode(.operating)
+        oldBinding.wrappedValue = false
+        rig.model.cardPreviewChanged(nil, playing: false, hasPicture: false, from: old)
+        XCTAssertTrue(binding.wrappedValue)
+        XCTAssertEqual(rig.model.previewOperationScreen?.acceptsTouches, true)
+        await finish(rig)
+    }
+
+    func testLateDragAndReleaseFromThePreviousRotationCannotCancelTheNewFinger() async throws {
+        let rig = try await operatingRig()
+        let old = rig.model.previewOperation.gestureGeneration
+        rig.model.togglePreviewOrientation()
+        let current = rig.model.previewOperation.gestureGeneration
+        let down = touch(.began, 0.2, 0.4)
+        let up = touch(.ended, 0.3, 0.5)
+        rig.model.previewTouch(down, generation: current)
+        rig.model.previewTouch(touch(.moved, 0.9, 0.9), generation: old)
+        rig.model.previewTouch(touch(.cancelled, 0.9, 0.9), generation: old)
+        rig.model.previewTouchesReleased(generation: old)
+        rig.model.previewTouch(up, generation: current)
+        try await until("新的一根完整送达") { rig.world.touches.count >= 2 }
+        XCTAssertEqual(rig.world.touches, [down, up])
+        await finish(rig)
+    }
+
     // MARK: 替用户放开手指
 
     /// 手指还按着就切到「观看」、切了横竖、点了「完成」：每一种都给内容源补一个「取消」，不留一根按着不放的手指。
@@ -231,6 +361,58 @@ final class PreviewOperationInAppTests: XCTestCase {
         XCTAssertFalse(rig.model.previewOperation.isOpen)
         try await until("按着的那一根取消了") { rig.world.touches.count >= 2 }
         XCTAssertEqual(rig.world.touches, [down, touch(.cancelled, 0.4, 0.6)])
+        await finish(rig)
+    }
+
+    /// 预览照旧在播、整屏那一页也还开着，可显示层里的新画面没了（解码恢复不过来在重来、清了屏）：屏上留着的
+    /// 是旧图。按着的手指当场放开，恢复后只观看，明确再选「操作」才送接下来的一下。
+    func testAFingerDownIsLetGoWhenTheLivePictureGoesAwayWhileThePageStaysOpen() async throws {
+        let rig = try await operatingRig()
+        let down = touch(.began, 0.4, 0.6)
+        rig.model.previewTouch(down)
+        rig.model.cardPreviewChanged(rig.preview, playing: true, hasPicture: false)
+        XCTAssertTrue(rig.model.previewOperation.isOpen, "那一页不收")
+        try await until("按着的那一根取消了") { rig.world.touches.count >= 2 }
+        XCTAssertEqual(rig.world.touches, [down, touch(.cancelled, 0.4, 0.6)])
+
+        // 没有新画面时按下的不送（原来就是这样）。
+        rig.model.previewTouch(touch(.began, 0.5, 0.5))
+        rig.model.previewTouch(touch(.ended, 0.5, 0.5))
+        rig.model.cardPreviewChanged(rig.preview, playing: true, hasPicture: true)
+        XCTAssertEqual(rig.model.previewOperationScreen?.mode, .watching)
+        XCTAssertEqual(rig.model.previewOperationScreen?.canSelectOperation, true)
+        XCTAssertEqual(rig.model.previewOperationScreen?.notice, rig.model.copy.previewUpdated)
+        rig.model.previewTouch(touch(.began, 0.8, 0.8))
+        rig.model.previewTouch(touch(.ended, 0.8, 0.8))
+        rig.model.selectPreviewMode(.operating)
+        XCTAssertNil(rig.model.previewOperationScreen?.notice)
+        let marker = touch(.began, 0.2, 0.2)
+        rig.model.previewTouch(marker)
+        try await until("新画面到了之后按下的那一下到了内容源") { rig.world.touches.count >= 3 }
+        XCTAssertEqual(rig.world.touches, [down, touch(.cancelled, 0.4, 0.6), marker])
+        await finish(rig)
+    }
+
+    /// 两次信号在同一轮主线程里到，SwiftUI 可能只重绘一次。不能把「有 → 无 → 有」当作一直有。
+    func testFrameLossAndRecoveryBeforeTheNextRedrawStillCancelTheGesture() async throws {
+        let rig = try await operatingRig()
+        let block = UUID()
+        rig.model.attachCardPreview(rig.preview, playing: true, from: block)
+        let picture = rig.model.livePicture(from: block)
+        picture.wrappedValue = true
+        rig.model.selectPreviewMode(.operating)
+        let down = touch(.began, 0.4, 0.6)
+        rig.model.previewTouch(down)
+        picture.wrappedValue = false
+        XCTAssertEqual(rig.model.previewOperationScreen?.canSelectOperation, false)
+        rig.model.selectPreviewMode(.operating)
+        picture.wrappedValue = true
+        XCTAssertEqual(rig.model.previewOperationScreen?.mode, .watching)
+        XCTAssertEqual(rig.model.previewOperationScreen?.acceptsTouches, false)
+        try await until("两幅画面之间按着的手指已放开") { rig.world.touches.count >= 2 }
+        XCTAssertEqual(rig.world.touches, [down, touch(.cancelled, 0.4, 0.6)])
+        rig.model.selectPreviewMode(.operating)
+        XCTAssertEqual(rig.model.previewOperationScreen?.acceptsTouches, true)
         await finish(rig)
     }
 
@@ -323,7 +505,7 @@ final class PreviewOperationInAppTests: XCTestCase {
     // MARK: 车机那一头正在操作
 
     /// 车机屏幕上有手指按着时在手机上按下：这一下不送，屏上说「车机屏幕正在操作」，记一回被挡；到点那一句撤掉。
-    /// 车机放手、手机这根被挡的手指也抬起之后再按，照常送进去。
+    /// 车机放手后先留在观看，用户主动重新选择「操作」之后才收下一次按下。
     func testAPressWhileTheCarScreenIsHeldIsRefusedAndSaidSo() async throws {
         let rig = try await operatingRig()
         let sentOut = await rig.world.touchCarScreen(down: true)
@@ -334,6 +516,9 @@ final class PreviewOperationInAppTests: XCTestCase {
         XCTAssertTrue(rig.model.previewOperation.isBlockedByCar)
         XCTAssertEqual(rig.model.previewRefusals, 1)
         XCTAssertEqual(rig.model.previewOperationScreen?.notice, rig.model.copy.previewBlockedByCar)
+        XCTAssertEqual(rig.model.previewOperationScreen?.mode, .watching)
+        XCTAssertEqual(rig.model.previewOperationScreen?.acceptsTouches, false)
+        XCTAssertEqual(rig.model.previewOperationScreen?.canSelectOperation, true, "实时画面仍在")
         rig.model.previewBlockedNoticeExpired()
         XCTAssertNil(rig.model.previewOperationScreen?.notice)
         rig.model.previewTouch(touch(.ended, 0.5, 0.5))
@@ -343,9 +528,13 @@ final class PreviewOperationInAppTests: XCTestCase {
         try await until("车机的抬起到了内容源") { rig.world.touches.count >= 2 }
         XCTAssertEqual(rig.world.touches.map(\.phase), [.began, .ended], "手机上被挡的那一次一下都没进去")
 
+        rig.model.previewTouch(touch(.began, 0.8, 0.7))
+        rig.model.previewTouch(touch(.ended, 0.8, 0.7))
+        rig.model.selectPreviewMode(.operating)
         let mine = touch(.began, 0.25, 0.25)
         rig.model.previewTouch(mine)
         try await until("车机放手之后手机上的按下到了") { rig.world.touches.count >= 3 }
+        XCTAssertEqual(rig.world.touches.count, 3)
         XCTAssertEqual(rig.world.touches.last, mine)
         XCTAssertFalse(rig.model.previewOperation.isBlockedByCar)
         XCTAssertEqual(rig.model.previewRefusals, 1)
@@ -363,8 +552,12 @@ final class PreviewOperationInAppTests: XCTestCase {
         try await cast(rig)
         let old = UUID()
         let new = UUID()
-        rig.model.cardPreviewChanged(rig.preview, playing: true, hasPicture: true, from: old)
-        rig.model.cardPreviewChanged(rig.preview, playing: true, hasPicture: true, from: new)
+        rig.model.attachCardPreview(rig.preview, playing: true, from: old)
+        rig.model.livePicture(from: old).wrappedValue = true
+        rig.model.attachCardPreview(rig.preview, playing: true, from: new)
+        XCTAssertFalse(rig.model.livePicture(from: new).wrappedValue, "新显示层不能拿旧画面作为首帧")
+        rig.model.livePicture(from: new).wrappedValue = true
+        rig.model.livePicture(from: old).wrappedValue = false
         rig.model.cardPreviewChanged(nil, playing: false, hasPicture: false, from: old)
 
         XCTAssertTrue(rig.model.openPreviewOperation(on: rig.preview))

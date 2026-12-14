@@ -18,6 +18,67 @@ public struct WiFiForm: Equatable, Sendable {
     }
 }
 
+/// 存着的那一份读出来之后往表单里放的结果（`WiFiForm.filled`）。
+public struct WiFiFormFill: Equatable, Sendable {
+    /// 表单这时该是什么样。
+    public let form: WiFiForm
+    /// 放进了密码栏的那个存着的密码（交给 `CastPresentation.wifiSection` 的 `savedPassword`）；没放进去为 nil。
+    public let savedPassword: String?
+
+    public init(form: WiFiForm, savedPassword: String?) {
+        self.form = form
+        self.savedPassword = savedPassword
+    }
+}
+
+/// 表单要填的那一台存着的热点：名称和「有没有密码」，连同密码本身。只交给表单，不进快照、诊断和导出。
+public struct CarWiFiOnRecord: Equatable, Sendable {
+    /// 存着的名称和「有没有密码」；这一台没存过为 nil。
+    public let summary: CarWiFiSummary?
+    /// 存着的密码（没有密码的网络是空串）；没读出来、没存过为 nil。
+    public let password: String?
+
+    public init(summary: CarWiFiSummary?, password: String?) {
+        self.summary = summary
+        self.password = password
+    }
+}
+
+/// 打印、`dump`、调试器里都不出名称和密码。
+extension CarWiFiOnRecord: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String {
+        let secret = password.map { $0.isEmpty ? "none" : "set" } ?? "unread"
+        return "CarWiFiOnRecord(saved: \(summary != nil), password: \(secret))"
+    }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror { Mirror(self, children: [], displayStyle: .struct) }
+}
+
+/// 同上：表单里的字和放进密码栏的密码都不出。
+extension WiFiFormFill: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String { "WiFiFormFill(\(form), loadedPassword: \(savedPassword != nil))" }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror { Mirror(self, children: [], displayStyle: .struct) }
+}
+
+extension WiFiForm {
+    /// 存着的那一份读出来了，往表单里放。读是要等的（钥匙串），等的工夫里表单已经能填：
+    /// - 人还没动过（栏里还是开始读那一刻的样子）：照存着的填上，密码栏里放存着的密码。
+    /// - 已经动过：留着他填的，一个字都不换。存着的密码没进密码栏，照「没读出来」算（`wifiSection` 的老规矩：
+    ///   名称没改、密码栏空着算密码不动）。
+    ///
+    /// - Parameters:
+    ///   - saved: 存着的名称和「有没有密码」；这一台没存过为 nil。
+    ///   - password: 存着的密码（没有密码的网络是空串）；没读出来、没存过为 nil。
+    ///   - opened: 开始读的那一刻表单的样子。
+    public func filled(with saved: CarWiFiSummary?, password: String?, since opened: WiFiForm) -> WiFiFormFill
+    {
+        guard self == opened else { return WiFiFormFill(form: self, savedPassword: nil) }
+        return WiFiFormFill(
+            form: WiFiForm(saved, password: password), savedPassword: saved == nil ? nil : password)
+    }
+}
+
 /// 填的哪里不对。和协议层 `IAP2WiFiParameters` 的校验一致（名称 1–32 字节，密码为空或 8–63 字节，都不含 \0），
 /// 这里先拦下，不等发请求时才失败。
 public enum WiFiProblem: Equatable, Sendable {

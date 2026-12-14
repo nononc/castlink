@@ -332,6 +332,9 @@ final class ResourceSoakTests: XCTestCase {
                 // 两位观众，其中一位在点屏幕。
                 let watching = try await viewers.join()
                 let tapping = try await viewers.join()
+                // 屏上有了画面才点：还没给过它关键帧时的触摸，手机这一头不收（按下的那一下落在这之前，
+                // 就等不到回注了——门禁上红过一回）。
+                try await waitUntil("\(what)：点屏幕的那位先看到画面") { await viewers.frames(tapping).count >= 1 }
                 await viewers.browser(tapping).sendTouch(id: 1, x: 0.5, y: 0.5)
                 try await waitUntil("\(what)：按下回注到内容源") { source.heldSlots == [0] }
                 try await waitUntil("\(what)：观众收到 5 帧") { await viewers.frames(watching).count >= 5 }

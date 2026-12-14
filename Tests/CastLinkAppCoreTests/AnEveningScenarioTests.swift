@@ -397,7 +397,7 @@ private final class Made: @unchecked Sendable {
 /// 包着虚拟时钟：读数照旧；`holdsBack` 给的那一种时长的定时器挂上了不响，回调留在这里由用例自己叫
 /// （`fire`）。拿它摆两种先后：App 被系统挂起过，回来的那一下定时器还没轮到、别的事先到了；定时器已经响了、
 /// 那一下还在路上的时候被撤掉（撤不回来，迟到的那一下照样会到）。
-private final class ClockWithALateTimer: TimeSource, @unchecked Sendable {
+final class ClockWithALateTimer: TimeSource, @unchecked Sendable {
     let inner: VirtualClock
     let holdsBack: TimeSpan?
     private let lock = NSLock()

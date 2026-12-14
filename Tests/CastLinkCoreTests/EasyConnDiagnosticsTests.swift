@@ -1,10 +1,11 @@
 import CastLinkCore
 import CastLinkPorts
 import EasyConnProtocol
-import EasyConnSink
 import Foundation
 import Simulation
 import XCTest
+
+@testable import EasyConnSink
 
 /// 亿连会话期给诊断留的几笔：车机是哪种、投屏应用哪个版本；车机发了哪些我们没有专门处理的命令；
 /// 车机做没做授权校验；以及「车机的投屏应用没有激活」这种断法——那不是掉线，重连没有用。
@@ -843,7 +844,10 @@ final class EasyConnDiagnosticsTests: XCTestCase {
         let summary = try XCTUnwrap(rig.noted("easyconn.pulls").first)
         XCTAssertEqual(
             summary.fields.map { "\($0.name)=\($0.value)" },
-            ["pulls=2", "empty=0", "avgWaitMillis=20.0", "dropped=0", "jumps=0", "clears=0", "skipped=0"])
+            [
+                "pulls=2", "empty=0", "avgWaitMillis=20.0", "dropped=0", "jumps=0", "clears=0", "skipped=0",
+                "written=2", "writeFailed=0",
+            ])
         XCTAssertEqual(rig.noted("easyconn.pulls").count, 1)
     }
 
@@ -875,18 +879,27 @@ final class EasyConnDiagnosticsTests: XCTestCase {
             car = try XCTUnwrap(hand.channels)
         }
 
-        /// 源交来一幅 `bytes` 字节的增量帧（不给就是关键帧，29 字节）。
+        /// 源交来一幅 `bytes` 字节的增量帧（不给就是关键帧，29 字节）。返回时这一幅该上线的已经写完（往线上
+        /// 写的是视频通道自己的写任务，交给会话就返回；下一步多半是拨钟，这一幅得算在拨之前）。
         func picture(_ bytes: Int? = nil) async throws {
-            guard let bytes else {
-                return try await session.send(
+            if let bytes {
+                let body = Data([0, 0, 0, 1, 0x41, 0x9A, 0x01]) + Data(repeating: 0xFF, count: bytes - 7)
+                try await session.send(
+                    .video(VideoFrame(codec: .h264, annexB: body, ptsNanos: 0, keyframe: false)))
+            } else {
+                try await session.send(
                     .video(
                         VideoFrame(
                             codec: .h264, annexB: EasyConnDiagnosticsTests.picture, ptsNanos: 0,
                             keyframe: true)))
             }
-            let body = Data([0, 0, 0, 1, 0x41, 0x9A, 0x01]) + Data(repeating: 0xFF, count: bytes - 7)
-            try await session.send(
-                .video(VideoFrame(codec: .h264, annexB: body, ptsNanos: 0, keyframe: false)))
+            try await videoWritten()
+        }
+
+        /// 等视频口上此刻该上线的都写完。
+        func videoWritten() async throws {
+            let live = try XCTUnwrap(session as? EasyConnReverseSession)
+            try await waitUntil("视频口上该写的都写完了", timeoutSeconds: 10) { await live.videoWritesAreSettled }
         }
 
         /// 过了 `millis` 毫秒车机来要下一幅；等会话收到这一下（它来要的那一幅早在路上了，收到就记数）。
@@ -898,6 +911,8 @@ final class EasyConnDiagnosticsTests: XCTestCase {
             try await waitUntil("会话收到第 \(expected) 次来要", timeoutSeconds: 10) {
                 session.pullStats?.pulls == expected
             }
+            // 这一下来要放出来的（排着的下一幅、清队）也写完、办完，再往下走。
+            try await videoWritten()
         }
 
         func cleared(_ count: Int) async throws {
@@ -1011,11 +1026,12 @@ final class EasyConnDiagnosticsTests: XCTestCase {
                 backlogClearsAt: .milliseconds(500)))
 
         await rig.session.teardown()
-        // 收尾之后照样读得出最后的累计；和收场的总账是同一套数：没送的 = dropped + skipped，清队次数一样，
-        // 发出去的 = 车机要到画面的次数 + 提前发了、它还没来要的那一幅。
+        // 收尾之后照样读得出最后的累计；和收场的总账是同一套数：发出去的 = written，没送的 = dropped + skipped
+        // + writeFailed，清队次数一样。
         let closing = try XCTUnwrap(rig.notes.notes(about: "easyconn.pulls").last)
         XCTAssertEqual(
-            fields(closing), "pulls=3 empty=0 avgWaitMillis=0.0 dropped=1 jumps=0 clears=1 skipped=1")
+            fields(closing),
+            "pulls=3 empty=0 avgWaitMillis=0.0 dropped=1 jumps=0 clears=1 skipped=1 written=3 writeFailed=0")
         let after = try XCTUnwrap(rig.session.liveStats)
         XCTAssertEqual(after.videoFramesSent, 3)
         XCTAssertEqual(after.videoFramesDropped, 2)
@@ -1234,7 +1250,10 @@ final class EasyConnDiagnosticsTests: XCTestCase {
         await session.teardown()
         XCTAssertEqual(
             notes.notes(about: "easyconn.pulls").first?.fields.map { "\($0.name)=\($0.value)" },
-            ["pulls=1", "empty=1", "avgWaitMillis=0.0", "dropped=0", "jumps=0", "clears=0", "skipped=0"])
+            [
+                "pulls=1", "empty=1", "avgWaitMillis=0.0", "dropped=0", "jumps=0", "clears=0", "skipped=0",
+                "written=0", "writeFailed=0",
+            ])
 
         let idle = Rig()
         let (untouched, _) = try await idle.connect()

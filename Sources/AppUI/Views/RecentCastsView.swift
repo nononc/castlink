@@ -20,7 +20,8 @@ struct RecentCastsView: View {
                             NavigationLink {
                                 CastHistoryDetailView(
                                     detail: entry.detail, copy: copy,
-                                    export: model.diagnosticsFile(forCastStartedAt: entry.detail.started))
+                                    export: model.diagnosticsFile(forCastStartedAt: entry.detail.started),
+                                    exportAll: model.diagnosticsFile)
                             } label: {
                                 row(entry)
                             }
@@ -73,6 +74,8 @@ struct CastHistoryDetailView: View {
     let copy: CastCopy
     /// 只带这一遍的导出文件；没有诊断记录（预览）时为 nil。
     var export: DiagnosticsFile?
+    /// 导出全部的那一份：这一遍的记录已经不在了的时候给用户另选（见 `ExportThisCastRows`）。
+    var exportAll: DiagnosticsFile?
 
     var body: some View {
         List {
@@ -84,7 +87,7 @@ struct CastHistoryDetailView: View {
                     }
                 }
             }
-            CastHistorySections(detail: detail, copy: copy, export: export)
+            CastHistorySections(detail: detail, copy: copy, export: export, exportAll: exportAll)
         }
         .navigationTitle(detail.title)
     }
@@ -97,6 +100,8 @@ struct CastHistorySections: View {
     let copy: CastCopy
     /// 「导出本次记录」要的文件；nil 就不画那个按钮。
     var export: DiagnosticsFile?
+    /// 导出全部的那一份：这一遍的记录已经不在了的时候给用户另选（见 `ExportThisCastRows`）。
+    var exportAll: DiagnosticsFile?
 
     var body: some View {
         if !detail.stages.isEmpty {
@@ -145,7 +150,7 @@ struct CastHistorySections: View {
                 Label(copy.copyRawRecords, systemImage: "doc.on.doc")
             }
             if let export {
-                ExportDiagnosticsLink(file: export, title: copy.exportThisCast, copy: copy)
+                ExportThisCastRows(file: export, everything: exportAll, copy: copy)
             }
         } footer: {
             Text(copy.rawRecordsFooter)

@@ -58,12 +58,14 @@ private final class ScriptedSession: SinkSession, @unchecked Sendable {
     private var inFlight = 0
     private let closedSignal = OneShotSignal()
     let receiverHasMicrophone: Bool?
+    let receiverIdentity: String?
 
-    init(receiverHasMicrophone: Bool? = nil) {
+    init(receiverHasMicrophone: Bool? = nil, receiverIdentity: String? = nil) {
         var made: AsyncStream<InputEvent>.Continuation!
         inputEvents = AsyncStream { made = $0 }
         inputContinuation = made
         self.receiverHasMicrophone = receiverHasMicrophone
+        self.receiverIdentity = receiverIdentity
     }
 
     /// 会话自己发现对端没了（没有任何一帧在发）。
@@ -191,6 +193,10 @@ private final class ScriptedSink: ProjectionSink, @unchecked Sendable {
     /// 之后建好的会话上，接收端说自己有没有麦克风；nil 是不说。
     func sayMicrophone(_ has: Bool?) { lock.withLock { microphone = has } }
 
+    private var identity: String?
+    /// 之后建好的会话上，接收端在握手里报的编号；nil 是不报。
+    func sayIdentity(_ identity: String?) { lock.withLock { self.identity = identity } }
+
     /// 让连接连得慢、而且不理会取消：之后的 `connect` 卡住，直到 `releaseConnects()`，然后照常连成。
     func holdConnects() { lock.withLock { heldConnects = [] } }
     /// 正卡在 `connect` 里的调用数。
@@ -254,7 +260,8 @@ private final class ScriptedSink: ProjectionSink, @unchecked Sendable {
             lock.withLock { cancelledWhileConnecting += 1 }
         }
         if wasHeld, let failure = lock.withLock({ heldFailure }) { throw failure }
-        let session = ScriptedSession(receiverHasMicrophone: lock.withLock { microphone })
+        let (microphone, identity) = lock.withLock { (self.microphone, self.identity) }
+        let session = ScriptedSession(receiverHasMicrophone: microphone, receiverIdentity: identity)
         let ending = lock.withLock { () -> (any Error)? in
             made.append(session)
             return endingForNewSessions
@@ -348,6 +355,24 @@ private final class EventTrace: @unchecked Sendable {
 
     /// 事件之外的回报也排进同一串里（好比先后）。
     func note(_ line: String) { lock.withLock { lines.append(line) } }
+}
+
+/// 重连之前上层的回答，一回一个照着给；给完了的都答「这一轮不连」。问过几回记着。
+private final class ReconnectAnswers: @unchecked Sendable {
+    private let lock = NSLock()
+    private var answers: [SessionCoordinator.ReconnectTarget]
+    private var asks = 0
+
+    init(_ answers: [SessionCoordinator.ReconnectTarget]) { self.answers = answers }
+
+    var asked: Int { lock.withLock { asks } }
+
+    func next() -> SessionCoordinator.ReconnectTarget {
+        lock.withLock {
+            asks += 1
+            return answers.isEmpty ? .holdOff : answers.removeFirst()
+        }
+    }
 }
 
 /// 编排器报某一声的那一刻，记录里已经有哪些主题（用例在回报的回调里存一次）。
@@ -507,9 +532,10 @@ final class SessionCoordinatorResilienceTests: XCTestCase {
         func run(
             maxReconnects: Int = 3, backoff: TimeSpan = .milliseconds(200), maxBackoff: TimeSpan? = nil,
             stableAfter: TimeSpan = .seconds(10),
-            resolvePeer: (@Sendable (DiscoveredPeer) async -> DiscoveredPeer)? = nil,
+            resolvePeer: (@Sendable (DiscoveredPeer) async -> SessionCoordinator.ReconnectTarget)? = nil,
             locatePeer: (@Sendable (DiscoveredPeer) async -> DiscoveredPeer?)? = nil,
             keepReconnecting: (@Sendable (any Error) -> Bool)? = nil,
+            firstReceiverMustSay: String? = nil,
             coordinator: SessionCoordinator = SessionCoordinator()
         ) -> Run {
             let (source, sink, env, trace) = (self.source, self.sink, self.env, self.trace)
@@ -518,9 +544,10 @@ final class SessionCoordinatorResilienceTests: XCTestCase {
                     source: source, sink: sink, peer: ScriptedSink.peer, env: env,
                     maxReconnects: maxReconnects, backoff: backoff, maxBackoff: maxBackoff,
                     stableAfter: stableAfter, resolvePeer: resolvePeer, locatePeer: locatePeer,
-                    keepReconnecting: keepReconnecting,
+                    keepReconnecting: keepReconnecting, firstReceiverMustSay: firstReceiverMustSay,
                     onEvent: { trace.record($0) },
-                    onReceiverMicrophone: { trace.note("microphone \($0)") })
+                    onReceiverMicrophone: { trace.note("microphone \($0)") },
+                    onReceiverIdentity: { trace.note("identity \($0)") })
             }
         }
 
@@ -977,7 +1004,7 @@ final class SessionCoordinatorResilienceTests: XCTestCase {
         let moved = DiscoveredPeer(
             id: "192.168.43.91:10930", name: "车机", sinkID: rig.sink.id, identity: "HU-1")
         let run = rig.run(resolvePeer: { original in
-            original.identity == "HU-1" ? moved : original
+            .connect(original.identity == "HU-1" ? moved : original)
         })
         try await rig.streamFirstFrame()
         try await rig.breakSession(0, frame: 1)
@@ -986,6 +1013,392 @@ final class SessionCoordinatorResilienceTests: XCTestCase {
 
         XCTAssertEqual(rig.sink.connectAttempts.map(\.id), ["car:10930", "192.168.43.91:10930"])
         XCTAssertTrue(rig.trace.events.contains("connecting 192.168.43.91:10930 #1"))
+        run.cancel()
+    }
+
+    /// 重连之前上层说「这一轮不连」（接收端原来的地址上现在明明是另一台）：不报「正在连接」、不碰接收端，照连不上
+    /// 算一次，退避之后再来问；上层给了地址的那一回才去连。早先上层只能答一台，答不出「别连」。
+    func testARoundTheUpperLayerHoldsOffIsNotConnectedAndIsAskedAgainAfterTheBackoff() async throws {
+        let rig = Rig()
+        let moved = DiscoveredPeer(
+            id: "192.168.43.91:10930", name: "车机", sinkID: rig.sink.id, identity: "HU-1")
+        let answers = ReconnectAnswers([.holdOff, .holdOff, .connect(moved)])
+        let run = rig.run(maxReconnects: 5, resolvePeer: { _ in answers.next() })
+        try await rig.streamFirstFrame()
+        try await rig.breakSession(0, frame: 1)
+
+        for asked in 1...2 {
+            rig.clock.advance(by: .milliseconds(200))
+            try await waitUntil("第 \(asked) 回问过了，又在退避") {
+                answers.asked == asked && rig.clock.pendingCount == 1
+            }
+            XCTAssertEqual(rig.sink.connectAttempts.count, 1, "说了不连：没去连")
+        }
+        rig.clock.advance(by: .milliseconds(200))
+        try await rig.waitUntilStreaming(onSession: 2, "给了地址的那一回连上了")
+
+        XCTAssertEqual(rig.sink.connectAttempts.map(\.id), ["car:10930", "192.168.43.91:10930"])
+        XCTAssertEqual(
+            Array(rig.trace.events.dropFirst(3)),
+            [
+                "interrupted closed",
+                "interrupted ReceiverAddressTaken()",
+                "interrupted ReceiverAddressTaken()",
+                "connecting 192.168.43.91:10930 #3", "connected", "streaming",
+            ])
+        XCTAssertEqual(rig.source.stopCount, 0, "不连的那几轮内容源照旧留着")
+        run.cancel()
+    }
+
+    /// 一直说不连：和一直连不上一样，过了额度这一次投屏以「地址被占了」收场，从头到尾没碰过接收端第二次；
+    /// 上层说接着等的（`keepReconnecting`）就接着问。
+    func testRoundsHeldOffCountTowardsTheReconnectAllowance() async throws {
+        let rig = Rig()
+        let run = rig.run(maxReconnects: 2, resolvePeer: { _ in .holdOff })
+        try await rig.streamFirstFrame()
+        try await rig.breakSession(0, frame: 1)
+        for _ in 1...2 {
+            rig.clock.advance(by: .milliseconds(200))
+            try await waitUntil("又在退避，或者收场了") { rig.clock.pendingCount == 1 || run.isFinished }
+        }
+        rig.clock.advance(by: .milliseconds(200))
+        try await waitUntil("过了额度：收场") { run.isFinished }
+        XCTAssertTrue(
+            run.error is SessionCoordinator.ReceiverAddressTaken, "抛出来的是：\(String(describing: run.error))")
+        XCTAssertEqual(rig.sink.connectAttempts.count, 1)
+        XCTAssertEqual(rig.source.stopCount, 1)
+
+        // 上层说接着等：问到第 6 回还在问。
+        let patient = Rig()
+        let answers = ReconnectAnswers([])
+        let waiting = patient.run(
+            maxReconnects: 2, resolvePeer: { _ in answers.next() },
+            keepReconnecting: { $0 is SessionCoordinator.ReceiverAddressTaken })
+        try await patient.streamFirstFrame()
+        try await patient.breakSession(0, frame: 1)
+        for asked in 1...6 {
+            patient.clock.advance(by: .milliseconds(200))
+            try await waitUntil("第 \(asked) 回问过了，又在退避") {
+                answers.asked == asked && patient.clock.pendingCount == 1
+            }
+        }
+        XCTAssertFalse(waiting.isFinished)
+        XCTAssertEqual(patient.sink.connectAttempts.count, 1)
+        waiting.cancel()
+    }
+
+    // MARK: 头一次连接握上手的不是要的那一台
+
+    /// 上层说了头一条会话握手里报的编号得是哪一个（它在等一台认得的车机，去连的那个地址上是谁事先看不出来）。
+    /// 握上手报的是另一个：这条会话当场拆掉，这一次投屏到此为止——不往上说它是谁、不报「连上了」、内容源不
+    /// 启动、一帧都不发给它。
+    func testAFirstConnectionAnsweredByAnotherReceiverEndsTheCastBeforeAnythingIsSent() async throws {
+        let rig = Rig()
+        rig.sink.sayIdentity("theirs")
+        let run = rig.run(firstReceiverMustSay: "mine")
+        try await waitUntil("这一次投屏到此为止") { run.isFinished }
+
+        let ended = String(describing: run.error)
+        XCTAssertTrue(run.error is SessionCoordinator.AnotherReceiverAnswered, ended)
+        XCTAssertEqual(rig.sink.connectAttempts.count, 1, "只握这一次手")
+        XCTAssertEqual(rig.sink.sessions.count, 1)
+        XCTAssertTrue(rig.sink.sessions[0].isTornDown, "当场拆掉")
+        XCTAssertEqual(rig.sink.sessions[0].sentCount, 0, "一帧都不发给它")
+        XCTAssertFalse(rig.source.isStarted, "内容源不启动")
+        XCTAssertEqual(rig.source.stopCount, 0)
+        XCTAssertEqual(rig.trace.events, ["connecting car:10930 #0"], "不往上说它是谁，也不报「连上了」")
+        XCTAssertEqual(rig.clock.pendingCount, 0, "不退避、不重连")
+    }
+
+    /// 握手里报的正是要的那一个：照常投。
+    func testAFirstConnectionAnsweredByTheExpectedReceiverGoesOn() async throws {
+        let rig = Rig()
+        rig.sink.sayIdentity("mine")
+        let run = rig.run(firstReceiverMustSay: "mine")
+        try await rig.streamFirstFrame()
+        XCTAssertEqual(
+            rig.trace.events, ["connecting car:10930 #0", "identity mine", "connected", "streaming"])
+        XCTAssertFalse(run.isFinished)
+        run.cancel()
+    }
+
+    /// 握手里没报编号的说不出不是它：照常投（有的车机不报）。上层没说要哪一个的，报什么都照常投。
+    func testAFirstConnectionThatCannotBeToldApartIsAccepted() async throws {
+        let silent = Rig()
+        let unnamed = silent.run(firstReceiverMustSay: "mine")
+        try await silent.streamFirstFrame()
+        XCTAssertEqual(silent.trace.events, ["connecting car:10930 #0", "connected", "streaming"])
+        unnamed.cancel()
+
+        let free = Rig()
+        free.sink.sayIdentity("theirs")
+        let unasked = free.run()
+        try await free.streamFirstFrame()
+        XCTAssertEqual(
+            free.trace.events, ["connecting car:10930 #0", "identity theirs", "connected", "streaming"])
+        unasked.cancel()
+    }
+
+    /// 握手里报的是一个空串：等于没报，说不出不是它——头一次连接照常投、不往上说；重连时也一样，不拿空串当成
+    /// 「另一个编号」把原来那一台拆掉，也不把空串记成它的编号（之后报了真编号的那一条照常认）。
+    func testAnEmptyIdentityIsTreatedAsNotReported() async throws {
+        let first = Rig()
+        first.sink.sayIdentity("")
+        let expecting = first.run(firstReceiverMustSay: "mine")
+        try await first.streamFirstFrame()
+        XCTAssertEqual(first.trace.events, ["connecting car:10930 #0", "connected", "streaming"])
+        expecting.cancel()
+
+        let rig = Rig()
+        rig.sink.sayIdentity("mine")
+        let run = rig.run(maxReconnects: 8)
+        try await rig.streamFirstFrame()
+        rig.sink.sayIdentity("")
+        try await rig.breakSession(0, frame: 1)
+        rig.clock.advance(by: .milliseconds(200))
+        try await rig.waitUntilStreaming(onSession: 2, "重连那一条报的是空串：照常连上")
+        rig.sink.sayIdentity("theirs")
+        try await rig.breakSession(1, frame: 2)
+        rig.clock.advance(by: .milliseconds(200))
+        try await waitUntil("之后握到别的编号：照旧拆掉") {
+            rig.sink.sessions.count == 3 && rig.sink.sessions[2].isTornDown && rig.clock.pendingCount == 1
+        }
+        XCTAssertEqual(rig.trace.events.filter { $0.hasPrefix("identity") }, ["identity mine"], "空串不往上说")
+        run.cancel()
+
+        let late = Rig()
+        late.sink.sayIdentity("")
+        let unnamed = late.run(maxReconnects: 8)
+        try await late.streamFirstFrame()
+        late.sink.sayIdentity("mine")
+        try await late.breakSession(0, frame: 1)
+        late.clock.advance(by: .milliseconds(200))
+        try await late.waitUntilStreaming(onSession: 2, "头一条报空串、重连才报编号：照常连上，从这里记起")
+        unnamed.cancel()
+    }
+
+    /// 开投时给的是暂定的一台、网络来了才问出真正去连的那一台（`locatePeer`）：握手里的编号照样核，核的是连上的
+    /// 那一条会话。「这一次投屏开始了」只对接收端说过一次。
+    func testTheExpectationIsCheckedOnTheLocatedReceiverToo() async throws {
+        let rig = Rig()
+        rig.sink.sayIdentity("theirs")
+        let located = DiscoveredPeer(id: "found:10930", name: "找到的", sinkID: SinkID("scripted"))
+        let run = rig.run(locatePeer: { _ in located }, firstReceiverMustSay: "mine")
+        try await waitUntil("这一次投屏到此为止") { run.isFinished }
+        XCTAssertTrue(run.error is SessionCoordinator.AnotherReceiverAnswered)
+        XCTAssertEqual(rig.sink.connectAttempts, [located])
+        XCTAssertTrue(rig.sink.sessions[0].isTornDown)
+        XCTAssertEqual(rig.sink.castsBegun, 1)
+        XCTAssertFalse(rig.source.isStarted)
+        XCTAssertEqual(rig.trace.events, ["connecting found:10930 #0"])
+    }
+
+    /// 头一条会话是要的那一台；之后重连握到别的，照重连那一套办（拆掉、不再去连那个地址），不因为上层说过
+    /// 要哪一个而换成「这一次投屏到此为止」。
+    func testTheExpectationOnlyEndsTheCastAtTheFirstConnection() async throws {
+        let rig = Rig()
+        rig.sink.sayIdentity("mine")
+        let run = rig.run(maxReconnects: 8, firstReceiverMustSay: "mine")
+        try await rig.streamFirstFrame()
+        rig.sink.sayIdentity("theirs")
+        try await rig.breakSession(0, frame: 1)
+        rig.clock.advance(by: .milliseconds(200))
+        try await waitUntil("握上了手、不是它、拆了，又在退避") {
+            rig.sink.sessions.count == 2 && rig.sink.sessions[1].isTornDown && rig.clock.pendingCount == 1
+        }
+        XCTAssertFalse(run.isFinished, "重连握到别的：这一次投屏还在，接着等")
+        XCTAssertEqual(rig.trace.events.last, "interrupted AnotherReceiverAnswered()")
+        run.cancel()
+    }
+
+    // MARK: 重连握上手的是另一台
+
+    /// 重连连上了，可握手里报的编号和这一次投屏先前那条会话报的不一样：原来的地址上换了一台（车机的热点常常是
+    /// 同一个网关地址），它没宣告、上层事先看不出来。这条会话当场拆掉——不报「连上了」、一帧都不发给它、不为它
+    /// 向内容源要关键帧；照连不上算一次。上层还是说不准它在哪的那几轮不再去连这个地址（每连一次，别人的车就被
+    /// 邀请一次），内容源照旧留着。
+    func testAReconnectAnsweredByAnotherReceiverIsTornDownAndItsAddressIsNotTriedAgain() async throws {
+        let rig = Rig()
+        rig.sink.sayIdentity("mine")
+        let run = rig.run(maxReconnects: 8)
+        try await rig.streamFirstFrame()
+        rig.sink.sayIdentity("theirs")
+        try await rig.breakSession(0, frame: 1)
+
+        rig.clock.advance(by: .milliseconds(200))
+        try await waitUntil("握上了手、不是它、拆了，又在退避") {
+            rig.sink.sessions.count == 2 && rig.sink.sessions[1].isTornDown && rig.clock.pendingCount == 1
+        }
+        rig.source.emit(2)
+        for interruptions in 3...5 {
+            rig.clock.advance(by: .milliseconds(200))
+            try await waitUntil("又过了一轮，又在退避") {
+                rig.trace.events.filter { $0.hasPrefix("interrupted") }.count == interruptions
+                    && rig.clock.pendingCount == 1
+            }
+        }
+
+        XCTAssertEqual(rig.sink.connectAttempts.count, 2, "别的接收端：这一次投屏里最多和它握一次手")
+        XCTAssertEqual(rig.sink.sessions[1].sentCount, 0, "一帧都不发给它")
+        XCTAssertFalse(rig.source.injected.contains(.keyframeRequest), "不为它向内容源要关键帧")
+        XCTAssertEqual(rig.source.stopCount, 0, "内容源照旧留着")
+        XCTAssertEqual(
+            rig.trace.events,
+            [
+                "connecting car:10930 #0", "identity mine", "connected", "streaming",
+                "interrupted closed", "connecting car:10930 #1",
+                "interrupted AnotherReceiverAnswered()",
+                "interrupted ReceiverAddressTaken()",
+                "interrupted ReceiverAddressTaken()",
+                "interrupted ReceiverAddressTaken()",
+            ], "别的那一台报的编号不往上说，也不报「连上了」")
+        run.cancel()
+    }
+
+    /// 握到过别的接收端的那个地址，上层认出要的那一台就在那儿了（它又宣告出来了）才再去连；连回来的是原来那一台，
+    /// 照常接着投。
+    func testAnAddressAnotherReceiverAnsweredAtIsTriedAgainOnceTheUpperLayerVouchesForIt() async throws {
+        let rig = Rig()
+        rig.sink.sayIdentity("mine")
+        let answers = ReconnectAnswers([
+            .unconfirmed(ScriptedSink.peer), .unconfirmed(ScriptedSink.peer), .connect(ScriptedSink.peer),
+        ])
+        let run = rig.run(maxReconnects: 8, resolvePeer: { _ in answers.next() })
+        try await rig.streamFirstFrame()
+        rig.sink.sayIdentity("theirs")
+        try await rig.breakSession(0, frame: 1)
+
+        rig.clock.advance(by: .milliseconds(200))
+        try await waitUntil("握上了手、不是它、拆了，又在退避") {
+            rig.sink.sessions.count == 2 && rig.sink.sessions[1].isTornDown && rig.clock.pendingCount == 1
+        }
+        rig.clock.advance(by: .milliseconds(200))
+        try await waitUntil("上层说不准的那一轮没去连，又在退避") {
+            answers.asked == 2 && rig.clock.pendingCount == 1
+        }
+        XCTAssertEqual(rig.sink.connectAttempts.count, 2)
+
+        rig.sink.sayIdentity("mine")
+        rig.clock.advance(by: .milliseconds(200))
+        try await waitUntil("上层认出它回来了：连回去，接着投") {
+            rig.sink.sessions.count == 3 && rig.trace.events.filter { $0 == "streaming" }.count == 2
+        }
+        rig.source.emit(2)
+        try await waitUntil("画面接着送给它") { rig.sink.sessions[2].sentCount == 1 }
+        XCTAssertEqual(rig.sink.sessions[1].sentCount, 0)
+        XCTAssertEqual(rig.source.injected, [.keyframeRequest], "只为连回来的那一条要一次关键帧")
+        XCTAssertEqual(
+            Array(rig.trace.events.dropFirst(6)),
+            [
+                "interrupted AnotherReceiverAnswered()",
+                "interrupted ReceiverAddressTaken()",
+                "connecting car:10930 #3", "identity mine", "connected", "streaming",
+            ])
+        run.cancel()
+    }
+
+    /// 上层一直担保「它就在这儿」（它看到的宣告是原来那一台留下的旧的），握上手却是别的接收端：只信这一回。
+    /// 上层还照样担保着的那几轮不再去连——不然退避一到就连一回，别人的那一台一直被邀请到这一次投屏收场。
+    /// 上层改过口（这里是说不准了）之后再担保，是新的一回：再去连，这回是它，照常接着投。
+    func testAVouchThatTurnedOutWrongIsNotTrustedAgainUntilTheUpperLayerChangesItsAnswer() async throws {
+        let rig = Rig()
+        rig.sink.sayIdentity("mine")
+        let answers = ReconnectAnswers(
+            Array(repeating: .connect(ScriptedSink.peer), count: 5)
+                + [.unconfirmed(ScriptedSink.peer), .connect(ScriptedSink.peer)])
+        let run = rig.run(maxReconnects: 12, resolvePeer: { _ in answers.next() })
+        try await rig.streamFirstFrame()
+        rig.sink.sayIdentity("theirs")
+        try await rig.breakSession(0, frame: 1)
+
+        rig.clock.advance(by: .milliseconds(200))
+        try await waitUntil("担保的那一回握上了手、不是它、拆了，又在退避") {
+            rig.sink.sessions.count == 2 && rig.sink.sessions[1].isTornDown && rig.clock.pendingCount == 1
+        }
+        for asked in 2...5 {
+            rig.clock.advance(by: .milliseconds(200))
+            try await waitUntil("第 \(asked) 回问过了，没去连，又在退避") {
+                answers.asked == asked && rig.clock.pendingCount == 1
+            }
+        }
+        XCTAssertEqual(rig.sink.connectAttempts.count, 2, "上层还照样担保着：别的那一台只被握了这一次手")
+        XCTAssertEqual(rig.sink.sessions[1].sentCount, 0)
+
+        rig.clock.advance(by: .milliseconds(200))
+        try await waitUntil("上层说不准的那一轮也没去连（这个地址上握到过别的）") {
+            answers.asked == 6 && rig.clock.pendingCount == 1
+        }
+        XCTAssertEqual(rig.sink.connectAttempts.count, 2)
+
+        rig.sink.sayIdentity("mine")
+        rig.clock.advance(by: .milliseconds(200))
+        try await waitUntil("上层改过口之后再担保：再信一次，连回来了") {
+            rig.sink.sessions.count == 3 && rig.trace.events.filter { $0 == "streaming" }.count == 2
+        }
+        XCTAssertEqual(rig.sink.connectAttempts.count, 3)
+        XCTAssertEqual(
+            Array(rig.trace.events.filter { $0.hasPrefix("interrupted") }.dropFirst()),
+            ["interrupted AnotherReceiverAnswered()"]
+                + Array(repeating: "interrupted ReceiverAddressTaken()", count: 5))
+        run.cancel()
+    }
+
+    /// 担保的换了一个地址（它搬了）：那是另一处，照常去连，不受原来那个地址的账影响。
+    func testAVouchForAnotherAddressIsTrustedEvenAfterOneTurnedOutWrong() async throws {
+        let rig = Rig()
+        rig.sink.sayIdentity("mine")
+        let moved = DiscoveredPeer(
+            id: "car-moved:10930", name: "车机", sinkID: SinkID("scripted"), identity: "HU-1")
+        let answers = ReconnectAnswers([
+            .connect(ScriptedSink.peer), .connect(ScriptedSink.peer), .connect(moved),
+        ])
+        let run = rig.run(maxReconnects: 8, resolvePeer: { _ in answers.next() })
+        try await rig.streamFirstFrame()
+        rig.sink.sayIdentity("theirs")
+        try await rig.breakSession(0, frame: 1)
+        rig.clock.advance(by: .milliseconds(200))
+        try await waitUntil("担保的那一回握上了手、不是它、拆了") {
+            rig.sink.sessions.count == 2 && rig.sink.sessions[1].isTornDown && rig.clock.pendingCount == 1
+        }
+        rig.clock.advance(by: .milliseconds(200))
+        try await waitUntil("同一个地址再担保：没去连") { answers.asked == 2 && rig.clock.pendingCount == 1 }
+        XCTAssertEqual(rig.sink.connectAttempts.count, 2)
+
+        rig.sink.sayIdentity("mine")
+        rig.clock.advance(by: .milliseconds(200))
+        try await waitUntil("担保的换了地址：去连，连回来了") {
+            rig.sink.sessions.count == 3 && rig.trace.events.filter { $0 == "streaming" }.count == 2
+        }
+        XCTAssertEqual(rig.sink.connectAttempts.last, moved)
+        run.cancel()
+    }
+
+    /// 说不出不是它的照常连回去：重连的那条会话没报编号的；先前一直没报、这一条才报的（头一回知道它是谁，
+    /// 从这里记起——之后换成别的编号就不是它了）。
+    func testReconnectsThatCannotBeToldApartFromTheReceiverAreAccepted() async throws {
+        let rig = Rig()
+        let run = rig.run(maxReconnects: 8)
+        try await rig.streamFirstFrame()
+
+        rig.sink.sayIdentity("mine")
+        try await rig.breakSession(0, frame: 1)
+        rig.clock.advance(by: .milliseconds(200))
+        try await rig.waitUntilStreaming(onSession: 2, "头一回报编号：照常连上")
+
+        rig.sink.sayIdentity(nil)
+        try await rig.breakSession(1, frame: 2)
+        rig.clock.advance(by: .milliseconds(200))
+        try await rig.waitUntilStreaming(onSession: 3, "这一回没报编号：照常连上")
+
+        rig.sink.sayIdentity("theirs")
+        try await rig.breakSession(2, frame: 3)
+        rig.clock.advance(by: .milliseconds(200))
+        try await waitUntil("换了编号：不是它，拆了") {
+            rig.sink.sessions.count == 4 && rig.sink.sessions[3].isTornDown && rig.clock.pendingCount == 1
+        }
+        XCTAssertEqual(rig.trace.events.filter { $0 == "streaming" }.count, 3)
+        XCTAssertEqual(rig.sink.sessions[3].sentCount, 0)
+        XCTAssertEqual(rig.trace.events.filter { $0.hasPrefix("identity") }, ["identity mine"])
         run.cancel()
     }
 
@@ -1021,7 +1434,7 @@ final class SessionCoordinatorResilienceTests: XCTestCase {
         let turnstile = Turnstile()
         let run = rig.run(resolvePeer: { original in
             await turnstile.pass()
-            return original
+            return .connect(original)
         })
         try await rig.streamFirstFrame()
         try await rig.breakSession(0, frame: 1)
@@ -1479,7 +1892,7 @@ final class SessionCoordinatorResilienceTests: XCTestCase {
         let run = rig.run(
             resolvePeer: { current in
                 asked.note("resolve \(current.id)")
-                return current
+                return .connect(current)
             },
             locatePeer: { provisional in
                 asked.note("locate \(provisional.id)")

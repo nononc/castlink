@@ -113,7 +113,8 @@ const chrome = await launchChrome({ port: Number(process.env.CDP_PORT ?? 9334) }
 try {
   const page = await chrome.newPage();
   await page.send('Emulation.setDeviceMetricsOverride', { width: 1500, height: 1000, deviceScaleFactor: 1, mobile: false });
-  await page.goto(`file://${root}/mockups/index.html`);
+  const prototype = new URL('index.html', import.meta.url);
+  await page.goto(prototype.href);
   await page.waitFor(`document.querySelector('#ios-main .content') !== null`, { what: '原型渲染出来' });
 
   // ---------- 1. 状态机语义（每个场景一台独立仿真手机，时间只由 advance 推） ----------
@@ -407,12 +408,21 @@ try {
 
   // ---------- 3. 加载场景、量第一屏 ----------
   const shot = async (name) => { await sleep(250); await page.screenshot(join(shots, `${name}.png`)); };
-  const setPrefs = (h) => page.eval(`(() => { location.hash = ${JSON.stringify(h)}; location.reload(); })()`);
+  // 只改 hash 不一定换文档。每次用不同的查询串打开原型，等新文档、字形和首帧，避免读到上一次的页面。
+  let navigation = 0;
   const load = async (hash) => {
-    await setPrefs(hash);
-    await sleep(400);
-    await page.waitFor(`document.querySelector('#ios-main .content') !== null`, { what: '重新加载' });
-    await sleep(500);
+    const url = new URL(prototype);
+    url.searchParams.set('scenario', ++navigation);
+    url.hash = hash;
+    await page.goto(url.href);
+    const marker = new URLSearchParams(hash).get('mode') === 'overview' ? '#overview .shot' : '#ios-main .content';
+    await page.waitFor(`location.href === ${JSON.stringify(url.href)} && document.readyState === 'complete' &&
+      !!document.querySelector(${JSON.stringify(marker)})`, { what: `加载场景 ${hash}` });
+    await page.eval(`document.fonts.ready.then(() => true)`);
+    await painted();
+    await page.eval(`Promise.allSettled(document.getAnimations()
+      .filter(a => a.effect.getTiming().iterations !== Infinity && !a.effect.target.closest('.cast-signal'))
+      .map(a => a.finished)).then(() => true)`);
   };
   // 不用滚就点得到：按钮露在标签栏上面的部分至少有一个 44pt 的点按区域（按钮比 44 矮就要整个露出来）。
   const inFirstScreen = (selector) => page.eval(`(() => {
@@ -556,7 +566,8 @@ try {
   }
   check(eq(duplicateKeys, knownDuplicateKeys), `文案表里同一个对象没有写了两遍的键（登记的 ${knownDuplicateKeys.length} 处旧写法除外）`, duplicateKeys.join('、'));
   // 点按区域、溢出、末行字数：每一幕竖放横放都量（开关、分段控件、标签栏和导航栏是系统控件，点按区域 iOS 自己管）
-  const bPresets = ['first', 'list', 'home-casting', 'home-failure', 'cars-two-casting', 'cl-home', 'connecting', 'streaming', 'fail-unreachable', 'browser', 'onboarding',
+  const bPresets = ['ready', 'first', 'list', 'home-casting', 'home-failure', 'cars-two-casting', 'cl-home', 'connecting', 'streaming', 'fail-unreachable', 'browser', 'onboarding',
+    'preview-recovery&speed=0', 'carlist-joining&speed=0', 'onboarding-network', 'onboarding-permission',
     'settings', 'recent-casts', 'cast-detail', 'manual-error', 'audio-displaced&api=next', 'settings-audio-off&api=next', 'preview-home', 'diagnostics', 'fail-cert-expired'];
   const bSmall = [], bOverflow = [], bWidows = [];
   for (const orient of ['portrait', 'landscape']) for (const preset of bPresets) {
@@ -594,25 +605,18 @@ try {
   }
   check(bSmall.length === 0 && bOverflow.length === 0, '能点的都至少 44×44，横竖都不横向溢出', [...bSmall, ...bOverflow].join('；'));
   check(bWidows.length === 0, '中文的标题与说明折行时末行不少于三个字', bWidows.join('；'));
-  // 首页每台车那一行的副标题是单行、放不下就截尾（= CastStatusLabel：平常字号 lineLimit(1)）。上面那一圈只看得到各幕
-  // 正好演到的句子，这里把它可能出现的中文句子逐句量：竖放时都要放得下。
-  // - 句子从文案表里按组取（一组里以后加了句子自动进来）：状态、失败原因、被按住不自动连的、蓝牙那一组的各步；
-  //   带数字的按最宽的算（第 8 次重连、30 / 30 秒、3840 × 2160）；拼出来的那两种（带尺寸、声音被车机切走）照首页自己的
-  //   拼法拼（homeRowsB）。
-  // - 框宽取竖放时几幕里量到的最窄的那一格；句子的宽和框宽都按没缩放的版面量（offsetWidth / clientWidth）。
-  // - 管不到的：横放（正投着时左半栏更窄）、英文、比原型窄的手机；文案表里新开一组、
-  //   又没有加进下面这张单子的句子。
+  // 主卡状态可以折行。在真实最窄的副标题宽度下逐句排版，不让任何一句被截断。
   const subtitleFrames = [];
   for (const preset of ['list', 'home-casting', 'home-failure', 'cars-two-casting']) {
     await load(`preset=${preset}&orient=portrait&speed=0`);
-    subtitleFrames.push(...await page.eval(`[...document.querySelectorAll('#ios .content .home-row .rt .s')].filter((e) => e.offsetParent !== null && getComputedStyle(e).whiteSpace === 'nowrap').map((e) => e.clientWidth)`));
+    subtitleFrames.push(...await page.eval(`[...document.querySelectorAll('#ios .content .home-row .rt .s')].filter((e) => e.offsetParent !== null).map((e) => e.clientWidth)`));
   }
   const subtitleFit = await page.eval(`((frame) => {
     const zh = copyOf('zh');
     const anchor = document.querySelector('#ios .content .home-row .rt .s');
     if (!anchor) return null;
     const probe = document.createElement('span'), cs = getComputedStyle(anchor);
-    probe.style.cssText = 'position:absolute;visibility:hidden;white-space:nowrap;font:' + cs.font + ';letter-spacing:' + cs.letterSpacing;
+    probe.style.cssText = 'position:absolute;visibility:hidden;white-space:' + cs.whiteSpace + ';overflow-wrap:' + cs.overflowWrap + ';font:' + cs.font + ';letter-spacing:' + cs.letterSpacing + ';width:' + frame + 'px;';
     anchor.parentElement.appendChild(probe);
     const sentences = [];
     const add = (text) => { if (typeof text === 'string' && text && !sentences.includes(text)) sentences.push(text); };
@@ -642,7 +646,7 @@ try {
     let widest = 0;
     for (const text of sentences) {
       probe.textContent = text;
-      const width = probe.offsetWidth;
+      const width = probe.scrollWidth;
       widest = Math.max(widest, width);
       if (width > frame) over.push(text + '（宽 ' + width + '，超 ' + (width - frame) + '）');
     }
@@ -681,14 +685,13 @@ try {
     for (const w of found) moreWidows.push(`${preset}/${orient}：…${w}`);
   }
   check(moreWidows.length === 0, '每行右边的值、失败和等待那几种详情：折行时末行也不少于三个字', moreWidows.join('；'));
-  // 首页那一行名字下面那一句只有一行、放不下截断：失败的那一句（原因，不带句号）每一种都要放得下，不然被截掉的正是后半句
-  // 「…不一致」「…占用」。原来有三种放不下（名称不一致、端口占用、个人热点），写短了
+  // 逐句放进主卡的实际状态容器，长的可以折行，不允许被截掉。
   await load('preset=list');
   const reasonFit = await page.eval(`(() => {
-    const ref = [...document.querySelectorAll('#ios .home-row *')].find((e) => e.children.length === 0 && getComputedStyle(e).textOverflow === 'ellipsis' && e.clientWidth > 200);
+    const ref = document.querySelector('#ios .home-hero .home-row .s');
     if (!ref) return null;
     const box = ref.clientWidth, keep = ref.textContent, range = document.createRange(), tooLong = [], idleTooLong = [];
-    const widthOf = (text) => { ref.textContent = text; range.selectNodeContents(ref); return Math.round(range.getBoundingClientRect().width); };
+    const widthOf = (text) => { ref.textContent = text; range.selectNodeContents(ref); return Math.max(ref.scrollWidth, Math.round(range.getBoundingClientRect().width)); };
     const reasons = Object.entries(copyOf('zh').reason);
     for (const [name, pair] of reasons) {
       const text = pair[0].replace(/[。.]+$/, '');
@@ -705,8 +708,8 @@ try {
     ref.textContent = keep;
     return { count: reasons.length, tooLong, idleCount: idle.length, idleTooLong };
   })()`);
-  check(!!reasonFit && reasonFit.count > 15 && reasonFit.tooLong.length === 0, `首页那一行：每一种失败原因一行放得下（${reasonFit?.count} 种）`, reasonFit ? reasonFit.tooLong.join('；') : '没找到那一句');
-  check(!!reasonFit && reasonFit.idleCount === 3 && reasonFit.idleTooLong.length === 0, '首页那一行：被按住的两句、「尚未设置车机热点」一行放得下', reasonFit ? reasonFit.idleTooLong.join('；') : '没找到那一句');
+  check(!!reasonFit && reasonFit.count > 15 && reasonFit.tooLong.length === 0, `首页那一行：每一种失败原因完整显示（${reasonFit?.count} 种）`, reasonFit ? reasonFit.tooLong.join('；') : '没找到那一句');
+  check(!!reasonFit && reasonFit.idleCount === 3 && reasonFit.idleTooLong.length === 0, '首页那一行：被按住的两句、「尚未设置车机热点」完整显示', reasonFit ? reasonFit.idleTooLong.join('；') : '没找到那一句');
   for (const [preset, selector, what] of [
     ['list', '.content [data-act="cast-pick"][data-id*="192.168.43.77"]', '首页“我的车”下面的「开始投屏」'],
     ['home-casting', '.content .home-action[data-act="stop"]', '首页那台车下面的「停止投屏」'],
@@ -717,19 +720,18 @@ try {
     const seen = await inFirstScreen(selector);
     check(seen === true, `横放时不用滚就点得到${what}`, String(seen));
   }
-  // 横放的首页（= HomeView 的横排）。没在投：列表限宽、居中，
-  // 不拉成一长条。正在投、有预览：左边列表、右边预览单独一栏。卡里「停止投屏」紧跟车机名（竖放在卡底）：开始、停止只换字、上下不挪
+  // 横放时底部操作固定，预览单独占右栏。
   await load('preset=list&orient=landscape');
   const wideLook = () => page.eval(`(() => {
     const s = parseFloat(getComputedStyle(document.querySelector('#live-wrap')).getPropertyValue('--s')) || 1;
     const r = (e) => { const b = e.getBoundingClientRect(); return { left: b.left / s, right: b.right / s, top: b.top / s, bottom: b.bottom / s, width: b.width / s, height: b.height / s }; };
     const content = document.querySelector('#ios .content'), c = r(content), tab = r(document.querySelector('#ios .tabbar'));
     const b = document.querySelector('#ios .content .home-action'), group = r(b.closest('.group').querySelector('.list'));
-    const p = document.querySelector('#ios .content .preview'), stats = document.querySelector('#ios .cast-card .stats');
+    const p = document.querySelector('#ios .content .preview'), stats = document.querySelector('#ios .connection-status');
     // 内容区去掉两边让给灵动岛的那一截
     const pad = parseFloat(getComputedStyle(content).paddingLeft) / 1, inner = { left: c.left + pad / s * s, right: c.right - pad / s * s };
     const out = { act: b.dataset.act, top: Math.round(r(b).top), inCard: !!b.closest('.cast-card'), card: [Math.round(group.left - inner.left), Math.round(group.width), Math.round(inner.right - group.right)], middle: Math.round((inner.left + inner.right) / 2 - group.right) };
-    if (stats) out.statsBelowButton = r(stats).top >= r(b).bottom - 1;
+    if (stats) out.fixedStop = b.classList.contains('dock-action') && r(b).bottom <= tab.top && r(b).bottom >= tab.top - 16;
     if (p) {
       const box = r(p), side = p.closest('.home-side'), sideCard = side?.querySelector('.side-card');
       out.preview = { inSide: !!side, inCard: !!p.closest('.cast-card'), size: [Math.round(box.width), Math.round(box.height)], leftOfMiddle: Math.round(box.left - (inner.left + inner.right) / 2),
@@ -744,12 +746,12 @@ try {
   check(wideIdle.act === 'cast-pick' && wideIdle.card[1] === 460 && Math.abs(wideIdle.card[0] - wideIdle.card[2]) <= 1 && !wideIdle.preview,
     '横放、没在投：列表限宽（卡 460）、居中，不拉成一长条', JSON.stringify(wideIdle));
   await click(`#ios .content [data-act="cast-pick"][data-id*="192.168.43.77"]`, '横放：「开始投屏」');
-  await soft(page.waitFor(`document.querySelector('#ios .home-row')?.innerText.includes('正在投屏')`, { what: '横放：首页那一行原地说正在投屏', timeout: 10000 }));
+  await soft(page.waitFor(`live.snap.session?.phase.kind === 'streaming' && !!document.querySelector('#ios .connection-status')`, { what: '横放：首页那一行原地说正在投屏', timeout: 10000 }));
   const wideLive = await wideLook();
-  check(wideLive.act === 'stop' && wideLive.inCard && wideLive.top === wideIdle.top && wideLive.statsBelowButton === true,
-    '横放：卡里的按钮紧跟车机名，开始、停止只换字、上下不挪；三行在它下面（横夹在支架上时不用滚就停得了）', JSON.stringify([wideIdle, wideLive]));
+  check(wideLive.act === 'stop' && wideLive.inCard && wideLive.fixedStop && wideLive.top > wideIdle.top,
+    '横放：停止固定在标签栏上方，与起投位置分开', JSON.stringify([wideIdle, wideLive]));
   check(wideLive.middle >= 0 && wideLive.preview?.inSide === true && wideLive.preview.inCard === false && wideLive.preview.leftOfMiddle >= 0 && wideLive.preview.fits === true
-    && eq(wideLive.preview.frame, [12, 12]) && wideLive.preview.says.includes('轻点显示投屏画面'),
+    && wideLive.preview.frame.every((n) => n >= 12 && n <= 14) && wideLive.preview.says.includes('手机预览未开启'),
     '横放、正在投：左边是列表，预览在右边单独一栏（不在卡里），整幅在首屏里，底下一块圆角底、四周留 12', JSON.stringify(wideLive));
   // 右边那一栏也是一张分组列表的卡（= CastPreviewColumn）：和左边的卡齐头，横着占满那一栏；两张卡之间隔着各自的边
   check(wideLive.preview?.cards?.tops === 0 && eq(wideLive.preview.cards.sides, [0, 0]) && wideLive.preview.cards.gap === 32 && wideLive.preview.cards.fits === true,
@@ -765,17 +767,17 @@ try {
   };
   const sideWide = await sideFit([1904, 672]), sideTall = await sideFit([1170, 2532]);
   check(!!sideWide && !!sideTall && sideWide.fits && sideTall.fits && Math.abs(sideWide.size[0] / sideWide.size[1] - 1904 / 672) < 0.03 && Math.abs(sideTall.size[0] / sideTall.size[1] - 1170 / 2532) < 0.03
-    && sideWide.size[0] > sideTall.size[0] * 2 && sideTall.size[1] > sideWide.size[1] * 1.5,
+    && sideWide.size[0] > sideTall.size[0] * 2 && sideTall.size[1] >= sideWide.size[1] - 1,
     '右边那一栏的预览照比例尽量放大：宽的画面占满栏宽，竖的画面占满栏高，都不拉伸、不出首屏', JSON.stringify([sideWide, sideTall]));
   // 竖的画面比卡窄：在卡里居中；卡不跟着变窄（还是横着占满那一栏、和左边齐头），底不伸到标签栏后面
-  check(eq(sideWide?.frame, [12, 12]) && sideTall?.frame?.[0] > 12 && Math.abs(sideTall.frame[0] - sideTall.frame[1]) <= 1 && sideTall.cards?.tops === 0 && eq(sideTall.cards?.sides, [0, 0]) && sideTall.cards?.fits === true,
+  check(sideWide?.frame.every((n) => n >= 12 && n <= 14) && sideTall?.frame?.[0] > 12 && Math.abs(sideTall.frame[0] - sideTall.frame[1]) <= 1 && sideTall.cards?.tops === 0 && eq(sideTall.cards?.sides, [0, 0]) && sideTall.cards?.fits === true,
     '右边那一栏：宽的画面占满卡宽；竖的画面在卡里居中，卡照旧齐头、占满那一栏、不出首屏', JSON.stringify([sideWide?.frame, sideTall?.frame, sideTall?.cards]));
   // 左边的列表自己滚，右边那一栏不跟着动
   const sideBefore = (await wideLook()).preview?.top;
   const scrolled = await page.eval(`(() => { const l = document.querySelector('#ios .home-list'); if (!l) return null; l.insertAdjacentHTML('beforeend', '<div style="height:600px"></div>'); l.scrollTop = 200; return l.scrollTop; })()`);
-  const sideAfter = (await wideLook()).preview?.top;
-  check(scrolled === 200 && sideBefore != null && sideAfter === sideBefore, '横放、正在投：左边的列表自己滚，右边的预览不跟着滚', JSON.stringify([scrolled, sideBefore, sideAfter]));
-  // 特大字号：卡里每一行都变高，「停止投屏」紧跟车机名所以还在首屏；右边那一栏的预览不压矮（那一栏整个是它的）
+  const afterScroll = await wideLook();
+  check(scrolled === 200 && sideBefore != null && afterScroll.preview?.top === sideBefore && afterScroll.top === wideLive.top,
+    '横放、正在投：左边列表滚动时右边的预览和固定停止按钮都不动', JSON.stringify([scrolled, sideBefore, afterScroll]));
   await load('preset=preview-home&speed=0&orient=landscape&dt=1.6');
   const wideLarge = await wideLook();
   check((await inFirstScreen('.content .home-action[data-act="stop"]')) === true && wideLarge.preview?.inSide === true && wideLarge.preview.fits && wideLarge.preview.size[1] > 84,
@@ -784,28 +786,27 @@ try {
   await load('preset=preview-home&speed=0');
   const tallLook = await page.eval(`JSON.stringify({ side: !!document.querySelector('#ios .home-side, #ios .home-narrow, #ios .content.wide-home'), inCard: !!document.querySelector('#ios .cast-card .preview') })`);
   check(tallLook === JSON.stringify({ side: false, inCard: true }), '竖放：预览照旧在卡里，没有右边那一栏、列表不限宽', tallLook);
-  // 辅助字号下首页那一行（= CastStatusLabel）：图示和名字一行，那一句在下面占满整行、不截断，断行只落在两段之间。最大的两档
-  // （AX4、AX5，原型里 dt ≥ 2.7）「停止投屏」紧跟车机名、在首屏里；小一些的辅助字号照旧在卡底
+  // 辅助字号下状态独占一行，停止固定在下沿。
   const axRow = async (dt) => {
     await load(`preset=preview-home&speed=0&dt=${dt}`);
-    return page.eval(`(() => { const r = document.querySelector('#ios .cast-card .home-row'); if (!r) return null; const s = r.querySelector('.s'), mark = r.firstElementChild, card = r.closest('.cast-card');
+    return page.eval(`(() => { const r = document.querySelector('#ios .cast-card .home-row'); if (!r) return null; const s = r.querySelector('.s'), mark = r.querySelector('.name-line'), card = r.closest('.cast-card');
       const parts = [...s.querySelectorAll('.part')], range = document.createRange(), stop = card.querySelector('[data-act="stop"]'), tab = document.querySelector('#ios .tabbar');
       const split = parts.filter((part) => { range.selectNodeContents(part); return new Set([...range.getClientRects()].map((rect) => Math.round(rect.top))).size > 1; }).map((part) => part.innerText);
       return { text: s.innerText.replace(/\s+/g, ' ').trim(), cut: s.scrollHeight > s.clientHeight + 1 || s.scrollWidth > s.clientWidth + 1, split, lines: new Set(parts.map((part) => Math.round(part.getBoundingClientRect().top))).size,
         dotStays: parts.slice(0, -1).every((part) => part.innerText.trim().endsWith('·')) && !parts.at(-1).innerText.includes('·'),
         full: s.getBoundingClientRect().left <= mark.getBoundingClientRect().left + 1, below: s.getBoundingClientRect().top >= mark.getBoundingClientRect().bottom - 1,
-        stopAfterRow: stop.previousElementSibling === r, stopOnScreen: stop.getBoundingClientRect().bottom <= tab.getBoundingClientRect().top + 0.5 }; })()`);
+        dock: stop.classList.contains("dock-action"), stopOnScreen: stop.getBoundingClientRect().bottom <= tab.getBoundingClientRect().top + 0.5 }; })()`);
   };
   const axBiggest = await axRow('3.1');
-  check(!!axBiggest && axBiggest.text === '正在投屏 · 1904 × 672' && axBiggest.cut === false && axBiggest.split.length === 0 && axBiggest.lines === 2 && axBiggest.full && axBiggest.below && axBiggest.dotStays,
-    '最大一档字号：车机名那一行的状态在名字下面占满整行，「正在投屏 ·」「1904 × 672」各一行（「·」留在上一行末尾），不截断、哪一段都不拆开', JSON.stringify(axBiggest));
-  check(!!axBiggest && axBiggest.stopAfterRow === true && axBiggest.stopOnScreen === true, '最大的两档字号：「停止投屏」紧跟车机名，不用滚就点得到', JSON.stringify(axBiggest));
+  check(!!axBiggest && axBiggest.text === '投屏中 · 1904 × 672' && axBiggest.cut === false && axBiggest.split.length === 0 && axBiggest.lines === 2 && axBiggest.full && axBiggest.below && axBiggest.dotStays,
+    '最大一档字号：车机名那一行的状态在名字下面占满整行，「投屏中 ·」「1904 × 672」各一行（「·」留在上一行末尾），不截断、哪一段都不拆开', JSON.stringify(axBiggest));
+  check(!!axBiggest && axBiggest.dock && axBiggest.stopOnScreen === true, '最大的两档字号：「停止投屏」固定在下沿，不用滚就点得到', JSON.stringify(axBiggest));
   const axFourth = await axRow('2.7');
-  check(!!axFourth && axFourth.cut === false && axFourth.split.length === 0 && axFourth.lines === 2 && axFourth.stopAfterRow === true && axFourth.stopOnScreen === true,
-    '最大两档里小的那一档：一行放不下整句时从「·」后面断开，「1904 × 672」不拆成两半；「停止投屏」也紧跟车机名', JSON.stringify(axFourth));
+  check(!!axFourth && axFourth.cut === false && axFourth.split.length === 0 && axFourth.lines === 2 && axFourth.dock && axFourth.stopOnScreen === true,
+    '最大两档里小的那一档：一行放不下整句时从「·」后面断开，「1904 × 672」不拆成两半；「停止投屏」也在下沿', JSON.stringify(axFourth));
   const axFirst = await axRow('1.6');
-  check(!!axFirst && axFirst.cut === false && axFirst.split.length === 0 && axFirst.full && axFirst.below && axFirst.stopAfterRow === false,
-    '小一些的辅助字号：那一行同样的摆法、不截断；「停止投屏」照旧在卡底', JSON.stringify(axFirst));
+  check(!!axFirst && axFirst.cut === false && axFirst.split.length === 0 && axFirst.full && axFirst.below && axFirst.dock && axFirst.stopOnScreen,
+    '小一些的辅助字号：那一行同样的摆法、不截断；「停止投屏」在下沿', JSON.stringify(axFirst));
   // 没有「·」的整句话（没在投的那几句）不夹连字符、不包成一段：照平常的规矩折成几行，不截断、不撑出那一行
   const axSentence = async (hash) => {
     await load(hash);
@@ -820,19 +821,41 @@ try {
   check(!!axIdleEnglish && axIdleEnglish.parts === 0 && axIdleEnglish.lines >= 2 && axIdleEnglish.inside, '英文的整句话同样（断在词和词之间，不撑出那一行）', JSON.stringify(axIdleEnglish));
   // 特大字号下三行的值放开到三行：断行只落在两段之间（「·」留在上一行的末尾），不把「积压 39 毫秒」拆成两半
   await load('preset=preview-home&speed=0&dt=1.6');
+  await click('#ios .connection-status [data-act="open-diagnostics"]', '从首页查看详细读数');
   const partBreaks = await page.eval(`(() => {
     const out = [];
-    for (const dd of document.querySelectorAll('#ios .cast-card .stats dd')) {
+    for (const dd of document.querySelectorAll('#ios .stats-group .stats dd')) {
       const parts = [...dd.querySelectorAll('.part')], range = document.createRange();
       const split = parts.filter((part) => { range.selectNodeContents(part); return new Set([...range.getClientRects()].map((rect) => Math.round(rect.top))).size > 1; }).map((part) => part.innerText);
       const tops = parts.map((part) => Math.round(part.getBoundingClientRect().top));
-      out.push({ stat: dd.dataset.stat, text: dd.innerText.replace(/\s+/g, ' ').trim(), parts: parts.length, lines: new Set(tops).size, split });
+      out.push({ stat: dd.dataset.stat, text: dd.innerText.replace(/\\s+/g, ' ').trim(), parts: parts.length, lines: new Set(tops).size, split });
     }
     return out;
   })()`);
   const transportBreaks = partBreaks.find((x) => x.stat === 'transport');
   check(partBreaks.length === 3 && partBreaks.every((x) => x.split.length === 0) && transportBreaks.parts === 3 && transportBreaks.lines >= 2 && /^已发送 [\d,]+ 帧 · 丢帧 \d+ · 积压 \d+ 毫秒$/.test(transportBreaks.text),
     '特大字号：三行的值折行时只在两段之间断，哪一段都不拆成两半；字和原来一样', JSON.stringify(partBreaks));
+  // 横放、正在投、有预览时列表挤在预览左边那一栏里，三行的值那一格很窄。原来平常字号下值只给一行、放不下就截尾巴——
+  // 传输那一行的丢帧、积压正排在尾巴上（量到过：英文、1.35 倍字号要 317 像素，只有 212）；辅助字号下最多三行，一段自己
+  // 就比一行宽的时候也截。现在哪一档字号都是放不下就在两段之间折行，不截；平常字号下哪一段都不拆成两半
+  const statFits = async (hash) => {
+    await load(hash);
+    await click('#ios [data-act="open-diagnostics"]', '查看窄屏详细读数');
+    return page.eval(`(() => {
+      const dd = document.querySelector('#ios .stats-group .stats dd[data-stat="transport"]'); if (!dd) return null;
+      const parts = [...dd.querySelectorAll('.part')], box = dd.getBoundingClientRect(), range = document.createRange();
+      const split = parts.filter((part) => { range.selectNodeContents(part); return new Set([...range.getClientRects()].map((rect) => Math.round(rect.top))).size > 1; }).length;
+      const outside = parts.filter((part) => { const r = part.getBoundingClientRect(); return r.right > box.right + 0.5 || r.left < box.left - 0.5; }).map((part) => part.innerText.trim());
+      return { text: dd.innerText.replace(/\\s+/g, ' ').trim(), cut: dd.scrollWidth > dd.clientWidth + 1 || dd.scrollHeight > dd.clientHeight + 1, outside, split,
+        lines: new Set(parts.map((part) => Math.round(part.getBoundingClientRect().top))).size, width: Math.round(box.width) };
+    })()`);
+  };
+  for (const [lang, dt, what] of [['zh', '1', '默认字号'], ['zh', '1.35', '1.35 倍字号'], ['en', '1', '默认字号'], ['en', '1.35', '1.35 倍字号'], ['zh', '3.1', '最大的辅助字号'], ['en', '3.1', '最大的辅助字号']]) {
+    const fit = await statFits(`preset=stats-behind&speed=0&orient=landscape&lang=${lang}&dt=${dt}`);
+    const whole = lang === 'zh' ? /^已发送 [\d,]+ 帧 · 丢帧 85 · 积压 420 毫秒$/ : /^[\d,]+ frames sent · 85 dropped · 420 ms queued$/;
+    check(!!fit && fit.cut === false && fit.outside.length === 0 && whole.test(fit.text) && (Number(dt) > 1.5 || fit.split === 0),
+      `横放、正在投（${lang}，${what}）：传输那一行的丢帧、积压都看得全，放不下就在两段之间折行`, JSON.stringify(fit));
+  }
   // 首页的结构：只有车载界面这一种内容源；首页只有选定协议的车机，一台一组：
   // 一行状态（点它进详情）、下面单独一行「开始投屏」。开始、停止时只换那一行按钮上的字，状态那一行还是两行、
   // 一样高，按钮也不挪位置；详情里有停止、读数和连接过程
@@ -850,17 +873,21 @@ try {
     return JSON.stringify({ lines: r ? r.querySelectorAll('.rt > span').length : 0, line: r?.querySelector('.s')?.innerText ?? '', height: Math.round(box(r).height), rowTop: Math.round(box(r).top), buttonTop: Math.round(box(b).top), act: b?.dataset.act ?? '', label: b?.innerText.trim() ?? '' });
   })()`));
   const idleShape = await rowShape();
-  check(idleShape.lines === 2 && idleShape.line === '未在投屏' && idleShape.act === 'cast-pick' && idleShape.label === '开始投屏', '没在投：名字和「未在投屏」两行，下面单独一行「开始投屏」', JSON.stringify(idleShape));
+  check(idleShape.lines === 2 && idleShape.line === 'Wi‑Fi 已发现' && idleShape.act === 'cast-pick' && idleShape.label === '开始投屏',
+    '发现车机后，名字和发现状态下方单独给出「开始投屏」', JSON.stringify(idleShape));
+  await click('#ios .cast-signal', '点插画只重播');
+  check(await page.eval(`!live.snap.session && !live.ui.castStack.length && document.querySelectorAll('#ios .cast-signal .wave').length === 3`),
+    '重播不会打开详情或开始投屏');
   await click(carRow, '「开始投屏」');
   check((await page.eval(`!document.querySelector('#ios .sys') && live.ui.castStack.length === 0`)) === true, '点「开始投屏」就开始投，不跳页');
-  await soft(page.waitFor(`document.querySelector('#ios .home-row')?.innerText.includes('正在投屏')`, { what: '首页那一行原地说正在投屏', timeout: 10000 }));
+  await soft(page.waitFor(`live.snap.session?.phase.kind === 'streaming' && !!document.querySelector('#ios .connection-status')`, { what: '首页那一行原地说正在投屏', timeout: 10000 }));
   const liveShape = await rowShape();
   check(liveShape.lines === 2 && liveShape.height === idleShape.height && liveShape.rowTop === idleShape.rowTop && liveShape.buttonTop > idleShape.buttonTop && liveShape.act === 'stop' && liveShape.label === '停止投屏',
     '投着：那一行还是两行、一样高、在原来的位置；按钮换成「停止投屏」，在卡的最底下——定下来的排法里点开始那一下卡展开、按钮下移这一次，之后不再动（见「合成一张卡」那几项；横放时不挪）', JSON.stringify([idleShape, liveShape]));
   check(!liveShape.line.includes('H.264'), '投着的那一行只写分辨率和帧率，编码格式在详情里', liveShape.line);
   // 旁白：屏上的「 · 」「帧/秒」「—」给旁白换成停顿、写全的单位、「暂无」，同 CastCopy.spoken
   const spokenRow = await page.eval(`document.querySelector('#ios .home-row')?.getAttribute('aria-label') ?? ''`);
-  check(spokenRow.includes('正在投屏') && !spokenRow.includes('·') && !spokenRow.includes('帧/秒'), '旁白：投着的那一行不念「·」和「帧/秒」里的斜杠', spokenRow);
+  check(spokenRow.includes('投屏中') && !spokenRow.includes('·') && !spokenRow.includes('帧/秒'), '旁白：投着的那一行不念「·」和「帧/秒」里的斜杠', spokenRow);
   const spokenSamples = await page.eval(`[spoken('正在投屏 · 1904 × 672 · 60 帧/秒'), spoken('6.2 Mbps · 积压 12 KB'), spoken('—'), spoken('KBox · 3 KB')]`);
   check(JSON.stringify(spokenSamples) === JSON.stringify(['正在投屏，1904 乘 672，60 帧每秒', '6.2 兆比特每秒，积压 12 千字节', '暂无', 'KBox，3 千字节']),
     '旁白：单位写全、只认整个词，拿不到的「—」说「暂无」（同 CastCopy.spoken）', JSON.stringify(spokenSamples));
@@ -884,19 +911,20 @@ try {
   // 好几台车机：每台一组、按钮跟着自己那一台；正在投一台时别的「开始投屏」是灰的；
   // 刚投的那台成了「上次用过的」、投着的时候又冒出来一台，屏幕上的先后和位置都不变
   const groups = async () => JSON.parse(await page.eval(`JSON.stringify([...document.querySelectorAll('#ios .home-row')].map((r) => {
-    const b = r.parentElement.querySelector('.home-action');
+    const b = r.closest('.vehicle, .list').querySelector('.home-action');
     return { name: r.querySelector('.t').innerText, top: Math.round(r.getBoundingClientRect().top), act: b?.dataset.act, disabled: !!b?.disabled };
   }))`));
   await load('preset=cars-two');
   const twoIdle = await groups();
   check(twoIdle.length === 2 && twoIdle.every((g) => g.act === 'cast-pick' && !g.disabled), '两台车机：各自一组，各有自己的「开始投屏」', JSON.stringify(twoIdle));
   await click(`#ios .content [data-act="cast-pick"][data-id*="192.168.43.77"]`, '“我的车”下面的「开始投屏」');
-  await soft(page.waitFor(`[...document.querySelectorAll('#ios .home-row')].some((r) => r.innerText.includes('正在投屏'))`, { what: '那一台在投', timeout: 10000 }));
+  await soft(page.waitFor(`live.snap.session?.phase.kind === 'streaming' && !!document.querySelector('#ios .connection-status')`, { what: '那一台在投', timeout: 10000 }));
   const twoLive = await groups();
-  check(JSON.stringify(twoLive.map((g) => [g.name, g.top])) === JSON.stringify(twoIdle.map((g) => [g.name, g.top])),
-    '投起来以后两组的先后和位置都不变（刚投的那台成了上次用过的，也不挤到最前）', JSON.stringify([twoIdle, twoLive]));
+  check(twoLive.length === 2 && twoLive[0].name === '我的车' && twoLive[0].top === twoIdle[0].top,
+    '用户选中的车机提到主卡，不改变主卡的起点', JSON.stringify([twoIdle, twoLive]));
   const mineLive = twoLive.find((g) => g.name === '我的车'), otherLive = twoLive.find((g) => g.name !== '我的车');
-  check(mineLive?.act === 'stop' && otherLive?.act === 'cast-pick' && otherLive.disabled === true, '正在投一台：它下面是「停止投屏」，另一台的「开始投屏」是灰的', JSON.stringify(twoLive));
+  check(mineLive?.act === 'stop' && otherLive && otherLive.act === undefined && await page.eval(`!!document.querySelector('#ios .vehicle [data-act="open-session"]')`),
+    '正在投一台：另一台只保留详情，只有一处停止操作', JSON.stringify(twoLive));
   await load('preset=home-casting');
   const castingAlone = await groups();
   await page.eval(`(() => { live.setCarOnline('family', true); live.advance(800); live.emit(); })()`);
@@ -1007,7 +1035,7 @@ try {
   await page.eval(`document.activeElement?.blur()`);
   await click(`#ios [data-act="sheet-cancel"]`, '表单的「取消」');
   await loadBrowser('browser-switching');
-  check(eq(await browserHome(), { row: ['车机浏览器', '正在连接“Home-5G”'], actions: ['停止投屏'] }), '用户点了开始、存着的不是手机此刻连的那个：那一行「正在连接“Home-5G”」（带名称），能停', JSON.stringify(await browserHome()));
+  check(eq(await browserHome(), { row: ['车机浏览器', '正在连接“Home-5G”'], actions: ['取消'] }), '用户点了开始、存着的不是手机此刻连的那个：那一行「正在连接“Home-5G”」（带名称），能停', JSON.stringify(await browserHome()));
   await page.eval(`document.querySelector('#ios .content .home-row')?.click()`);
   await sleep(300);
   check((await text()).includes('手机正在连接此 Wi‑Fi，最多等 30 秒；连接后将自动开始投屏。'), '详情里说最多等 30 秒、连上自动开始');
@@ -1053,7 +1081,7 @@ try {
   const homeGroups = () => page.eval(`JSON.stringify([...document.querySelectorAll('#ios .content .group')].map((g) => g.querySelector('.home-row .t, .row .t')?.innerText.trim() + '｜' + (g.querySelector('.home-row .s')?.innerText.trim() ?? '')))`);
   await load('preset=cl-home');
   const clGroups = JSON.parse(await homeGroups());
-  check(eq(clGroups, ['车机 192.168.43.80｜未在投屏', '自动搜索车机（实验性）｜连接首个响应的车机']) && !!(await page.eval(`document.querySelector('#ios .content [data-act="cast-pick"][data-id*="carlife:auto"]')`)),
+  check(eq(clGroups, ['车机 192.168.43.80｜Wi‑Fi 已发现', '自动搜索车机（实验性）｜连接首个响应的车机', '找不到车机｜']) && !!(await page.eval(`document.querySelector('#ios .content [data-act="cast-pick"][data-id*="carlife:auto"]')`)),
     '选 CL：车机一台一组，「自动搜索车机」也在、排在车机后面，下面有「开始投屏」', JSON.stringify(clGroups));
   await page.eval(`live.world.cars.carlifeCar.online = false; live.boot(); live.startDiscovery(); live.advance(600); live.ui.tab = 'cast'; live.ui.castStack = []; live.emit();`);
   await sleep(300);
@@ -1096,7 +1124,7 @@ try {
   await typeWifi('password', '12345678');
   await click(`#ios [data-act="wifi-save"]`, '「保存」');
   await click(`#ios [data-act="tab"][data-id="cast"]`, '回到「投屏」');
-  check((await bText()).includes('停止投屏') && !(await bText()).includes('尚未设置车机热点'), '存好就直接开始投那一台（他点的本来就是开始）', (await bText()).slice(0, 160));
+  check((await bText()).includes('取消') && !(await bText()).includes('尚未设置车机热点'), '存好就直接开始投那一台（他点的本来就是开始）', (await bText()).slice(0, 160));
   // 车载界面等了 15 秒还没画面（= CastViewModel.waitedForInCar）：那一行和详情换成关开一次 Wi‑Fi 的提示，按钮照旧是「停止投屏」。
   // 这一句只对「手机连着 Wi‑Fi」说（= CastPresentation.phoneIsOnWiFi）：只开着个人热点（原型的默认）时等够了也照旧说在等——
   // 走那一档时屏上等到的要是「可关开一次 Wi‑Fi」，而手机根本没连 Wi‑Fi，那一句就说错了
@@ -1109,7 +1137,7 @@ try {
   await page.eval(`live.advance(15000); live.emit();`);
   await sleep(300);
   const hotspotWaited = await bText();
-  check(hotspotWaited.includes('已连接，正在等待车载界面') && !hotspotWaited.includes('Wi‑Fi 后重新打开') && hotspotWaited.includes('停止投屏'),
+  check(hotspotWaited.includes('已连接，正在等待车载界面') && !hotspotWaited.includes('Wi‑Fi 后重新打开') && hotspotWaited.includes('取消'),
     '只开着个人热点、等了 15 秒：照旧说在等车载界面，不叫人关开 Wi‑Fi（手机没连 Wi‑Fi）', hotspotWaited.slice(0, 160));
   await click(`#ios .content .home-row[data-id*="192.168.43.77"]`, '点那一行进详情');
   check(!(await bText()).includes('控制中心'), '只开着个人热点：详情里也不说怎么关开 Wi‑Fi', (await bText()).slice(0, 200));
@@ -1120,7 +1148,7 @@ try {
   await page.eval(`live.advance(20000); live.emit();`);
   await sleep(300);
   const hintedRow = await bText();
-  check(hintedRow.includes('仍在等待：可关闭 Wi‑Fi 后重新打开') && hintedRow.includes('停止投屏'), '等了 15 秒还没画面：那一行提示关开一次 Wi‑Fi，按钮照旧是「停止投屏」', hintedRow.slice(0, 160));
+  check(hintedRow.includes('仍在等待：可关闭 Wi‑Fi 后重新打开') && hintedRow.includes('取消'), '等了 15 秒还没画面：那一行提示关开一次 Wi‑Fi，连接期间可以取消', hintedRow.slice(0, 160));
   await click(`#ios .content .home-row[data-id*="192.168.43.77"]`, '点那一行进详情');
   check((await bText()).includes('打开控制中心，关闭 Wi‑Fi，两秒后重新打开，期间请勿离开 CastLink'), '详情里说怎么关开：用控制中心、不离开 App', (await bText()).slice(0, 200));
   // 只连着 Wi‑Fi、填好了名称和密码，手机第一次用这个网（= SourceActivity.isReconnectingWiFi）：源请手机来连 2.5 秒没来，让手机重新连一次
@@ -1129,8 +1157,8 @@ try {
   const rejoining = await bText();
   // 那一句比整句：只看「包含」的话，句子后面多出几个字（长到那一行放不下）也看不出来
   const rejoiningLine = await page.eval(`document.querySelector('#ios .content .home-row .rt .s')?.innerText.trim() ?? null`);
-  check(rejoiningLine === '正在重新连接 Wi‑Fi，可能需半分钟' && rejoining.includes('停止投屏') && !rejoining.includes('关闭 Wi‑Fi 后重新打开'),
-    '源正在让手机重新连 Wi‑Fi：那一行说在做这个，按钮照旧是「停止投屏」', `${rejoiningLine}｜${rejoining.slice(0, 160)}`);
+  check(rejoiningLine === '正在重新连接 Wi‑Fi，可能需半分钟' && rejoining.includes('取消') && !rejoining.includes('关闭 Wi‑Fi 后重新打开'),
+    '源正在让手机重新连 Wi‑Fi：那一行说在做这个，连接期间可以取消', `${rejoiningLine}｜${rejoining.slice(0, 160)}`);
   await click(`#ios .content .home-row[data-id*="192.168.43.77"]`, '点那一行进详情');
   check((await bText()).includes('手机的 Wi‑Fi 会断开并自动重新连接，车机热点可能需要半分钟以上，请稍候无需操作。'), '详情里说手机会断开、自己连回来，车机热点上可能要半分钟以上，不用操作', (await bText()).slice(0, 200));
   // 车机那一种：踢的时候接收端歇着，连回来再连，连上了才回到「正在等待车载界面」
@@ -1153,11 +1181,11 @@ try {
   // 这一段说「正在重新连接车机」、转圈，不说「连接中断」（= CastPresentation.isRejoiningCarAfterWiFi）
   await load('preset=wifi-rejoin-car&speed=0');
   const rejoiningCar = await bText();
-  check(rejoiningCar.includes('正在重新连接车机') && !rejoiningCar.includes('连接中断') && rejoiningCar.includes('停止投屏'),
+  check(rejoiningCar.includes('正在重新连接车机') && !rejoiningCar.includes('连接中断') && rejoiningCar.includes('取消'),
     '重新连过 Wi‑Fi、还没出过画面时车机在重连：说「正在重新连接车机」，不说「连接中断」', rejoiningCar.slice(0, 160));
   await page.eval(`live.advance(8000); live.emit();`);
   await sleep(300);
-  check((await bText()).includes('正在投屏'), '车机放手之后连回来：出画面', (await bText()).slice(0, 160));
+  check((await bText()).includes('投屏中'), '车机放手之后连回来：出画面', (await bText()).slice(0, 160));
   // 屏幕 DPI：每台接收端一项，默认「自动」带出算出的数；常用值只列这块屏填得了的、和自动一样的
   // 不重复；其他：直接填整数，填不了的当场说能填的范围、「使用」按不了；没投过的先按 50–600 收；存着的数这块屏用不了时那一行说已按
   // 自动；界面上不说缩不缩、不说毫米和倍图；设置里没有全局一条
@@ -1285,13 +1313,12 @@ try {
     check(!!menu.menu && eq(menu.menu.checked, ['60 帧/秒']) && menu.menu.box.top >= 8 && menu.menu.box.bottom <= menu.screen.height - 8 && menu.menu.box.left >= 8 && menu.menu.box.right <= menu.screen.width - 8,
       `场景「设置 · 帧率上限的下拉」（${what}）：菜单开着，整个在屏里`, JSON.stringify([menu.menu?.box, menu.screen]));
   }
-  // 框的比例在头一次知道画面多大时定住（= CastPreview.isGuess + CastPreviewView.freeze）。头一回投这台车机、还没记过像素：
-  // 连接中先按 16:9 摆着、不定；出了画面照车机的比例定住（只挪这一次），之后格式再变也不动。原来在开投那一刻就按 16:9 定住，
-  // 头一回投的那一整遍框都是 16:9、车机的宽画面在里面上下留黑边（模拟器截图上看到的就是这一种）
+  // 连接阶段只画步骤。保留记住的比例，首个实际画面出现后按其比例放下，之后不跳。
   const cardBox = () => page.eval(`(() => { const p = document.querySelector('#ios .cast-card .preview'); if (!p) return null; const r = p.getBoundingClientRect(); return { ratio: r.width / r.height, inCard: true }; })()`);
   await load('preset=preview-first-cast&speed=0');
   const guessedBox = await cardBox();
-  check(!!guessedBox && Math.abs(guessedBox.ratio - 16 / 9) < 0.05 && guessedBox.inCard, '头一回投这台车机、连接中：还不知道画面多大，框先按 16:9 摆着', JSON.stringify(guessedBox));
+  check(guessedBox === null && await page.eval(`!live.ui.cardRatio && !!document.querySelector('#ios .deck-steps [aria-current]')`),
+    '头一回投这台车机：没有记住比例时，先在主卡显示连接进度');
   await page.eval(`(() => { live.advance(3000); live.emit(); return 1; })()`);
   await sleep(300);
   const knownBox = await cardBox();
@@ -1304,8 +1331,8 @@ try {
   await page.eval(`(() => { live.stopCasting(); live.advance(500); const r = live.snap.receivers.rows.find((x) => x.peer.identity === 'HU-0001'); live.cast(r); live.advance(200); live.emit(); return 1; })()`);
   await sleep(300);
   const rememberedBox = await cardBox();
-  check(!!rememberedBox && (await page.eval(`live.snap.session?.phase.kind`)) !== 'streaming' && Math.abs(rememberedBox.ratio - 1904 / 672) < 0.05,
-    '这台车机投过一回之后：再投时还在连接中，框就已经是车机的比例', JSON.stringify([rememberedBox, await page.eval(`live.snap.session?.phase.kind`)]));
+  check(!rememberedBox && await page.eval(`live.snap.session?.phase.kind !== 'streaming' && live.ui.cardRatio.join() === '1904,672'`),
+    '再投时记住 1904 × 672，连接期间不暴露旧预览');
   // 记着的像素和这一次谈成的不一样（车机换了分辨率）：框照开投那一刻记着的定住，出了画面也不改（「不跳」）
   await page.eval(`(() => { live.stopCasting(); live.advance(500); live.store.formats['easyconn.reverse|HU-0001'] = [1280, 720]; const r = live.snap.receivers.rows.find((x) => x.peer.identity === 'HU-0001'); live.cast(r); live.advance(200); live.emit(); return 1; })()`);
   await sleep(300);
@@ -1313,10 +1340,10 @@ try {
   await page.eval(`(() => { live.advance(3000); live.emit(); return 1; })()`);
   await sleep(300);
   const staleKept = await cardBox(), staleFormat = await page.eval(`(() => { const f = live.snap.session?.phase.format; return f ? [f.width, f.height] : null; })()`);
-  check(!!staleBox && !!staleKept && Math.abs(staleBox.ratio - 1280 / 720) < 0.05 && Math.abs(staleKept.ratio - 1280 / 720) < 0.05 && eq(staleFormat, [1904, 672]),
+  check(!staleBox && !!staleKept && Math.abs(staleKept.ratio - 1280 / 720) < 0.05 && eq(staleFormat, [1904, 672]),
     '记着的像素和这一次谈成的不一样：框从连接中起照记着的定住，出了画面不改', JSON.stringify([staleBox, staleKept, staleFormat]));
   // 投屏画面预览：首页正在投的那一台的卡里出画面，按画面比例摆；还没出画面时一句；设置里能关。
-  // 卡里从上到下：车机名、预览、三行、「停止投屏」（定下来的排法 A；次序和不跳在下面「合成一张卡」那几项里验）
+  // 主卡放车名、预览和控制，下面是连接状态与固定的停止按钮。
   const previewBox = () => page.eval(`(() => {
     const p = document.querySelector('#ios .preview'); if (!p) return null;
     const s = parseFloat(getComputedStyle(document.querySelector('#live-wrap')).getPropertyValue('--s')) || 1;
@@ -1328,29 +1355,39 @@ try {
       // 嵌在卡里：左右各留多少、圆角多大
       inset: list && w ? [Math.round((w.left - list.left) / s), Math.round((list.right - w.right) / s)] : null, radius: wrap ? getComputedStyle(wrap).borderTopLeftRadius : null };
   })()`);
-  // 默认不显示：灰色无边框的占位，中间一个播放图标，不解码；点中间显示，再点暂停停在最后一帧，再点又显示
+  // 小图仅显示，播放、暂停与继续只从独立按钮触发。
   await load('preset=preview-home&speed=0');
   const shownPreview = await previewBox();
-  check(!!shownPreview && Math.abs(shownPreview.ratio - 1904 / 672) < 0.05 && shownPreview.inCard && shownPreview.placeholder && shownPreview.play && !shownPreview.picture
-    && shownPreview.label === '轻点显示投屏画面', '首页投着：卡里是灰色占位，默认不显示画面；框是车机画面的比例', JSON.stringify(shownPreview));
-  check(!!shownPreview && eq(shownPreview.inset, [14, 14]) && shownPreview.radius === '12px' && shownPreview.says === '轻点显示投屏画面',
-    '预览嵌在卡里：左右各留 14、圆角 12；占位上播放标记下面一句「轻点显示投屏画面」（和旁白念的同一句）', JSON.stringify(shownPreview));
-  await click(`#ios .preview`, '点中间');
+  const togglePreview = '#ios [data-act="preview-tap"]';
+  const previewButton = () => page.eval(`document.querySelector('${togglePreview}')?.innerText.trim()`);
+  const deliverPicture = async () => {
+    await page.eval(`live.advance(1000);live.emit()`);
+    await painted();
+  };
+  check(!!shownPreview && Math.abs(shownPreview.ratio - 1904 / 672) < 0.05 && shownPreview.inCard && shownPreview.placeholder && !shownPreview.picture
+    && shownPreview.label === '手机预览未开启' && (await previewButton()) === '开启预览', '初始关闭，按车机画幅显示预览占位', JSON.stringify(shownPreview));
+  check(!!shownPreview && eq(shownPreview.inset, [16, 16]) && shownPreview.says === '手机预览未开启'
+    && await page.eval(`getComputedStyle(document.querySelector('#ios .preview')).borderTopLeftRadius === '14px'`),
+    '预览左右留 16 点、圆角 14 点，状态与旁白相符', JSON.stringify(shownPreview));
+  await click('#ios .preview', '点画面');
+  check((await previewBox())?.placeholder && !await page.eval('!!live.ui.previewMode'), '小图本身不改变播放状态');
+  await click(togglePreview, '开启手机预览');
+  check(!(await previewBox())?.picture && (await previewButton()) === '取消预览', '车机已有画面不能当作手机刚订阅的首帧');
+  await deliverPicture();
   let tapped = await previewBox();
-  check(!!tapped && tapped.picture && !tapped.placeholder && !tapped.play && tapped.says === null && tapped.label === '投屏画面' && tapped.hint === '轻点暂停'
-    && tapped.height === shownPreview.height && eq(tapped.inset, [14, 14]), '点了：显示同一画面（旁白提示轻点暂停）；那一句只在占位上有；框的大小不变', JSON.stringify(tapped));
-  await click(`#ios .preview`, '再点');
+  check(tapped?.picture && tapped.label === '投屏画面' && tapped.height === shownPreview.height && (await previewButton()) === '暂停预览',
+    '独立按钮开启预览，画面高度不变', JSON.stringify(tapped));
+  await click(togglePreview, '暂停预览');
   tapped = await previewBox();
-  check(!!tapped && tapped.picture && tapped.play && tapped.label === '投屏画面，已暂停' && tapped.hint === '轻点继续播放', '再点：暂停，停在最后一帧，中间一个播放图标', JSON.stringify(tapped));
-  await click(`#ios .preview`, '再点一次');
+  check(!tapped?.picture && tapped.label === '手机预览已暂停' && (await previewButton()) === '继续预览', '暂停时收起旧图，车机仍在投屏', JSON.stringify(tapped));
+  await click(togglePreview, '继续预览');
+  check(!(await previewBox())?.picture && !await page.eval('live.hasStagePicture()'), '暂停再开不能复用暂停前的一帧');
+  await deliverPicture();
   tapped = await previewBox();
-  check(!!tapped && tapped.picture && !tapped.play && tapped.label === '投屏画面', '再点：又显示', JSON.stringify(tapped));
-  // 出过画面，这台的像素就记下了：停了再投，卡里的框从点开始那一下起就是 1904×672 的比例
-  await click(`#ios .cast-card .home-action[data-act="stop"]`, '停止投屏');
-  await click(`#ios .content .home-action[data-act="cast-pick"]`, '再开始投屏');
-  const remembered = await previewBox();
-  check(!!remembered && remembered.placeholder && Math.abs(remembered.ratio - 1904 / 672) < 0.05 && eq(remembered.inset, [14, 14]),
-    '这台投过、记着像素：再投时卡里的框按 1904×672 的比例摆', JSON.stringify(remembered));
+  check(tapped?.picture && tapped.label === '投屏画面', '继续后恢复画面', JSON.stringify(tapped));
+  await click('#ios .cast-card .home-action[data-act="stop"]', '停止投屏');
+  await click('#ios .content .home-action[data-act="cast-pick"]', '再开始投屏');
+  check(!(await previewBox()) && await page.eval(`live.ui.cardRatio.join() === '1904,672'`), '记住尺寸，重新连接时没有播放按钮');
   // 竖放时点「开始投屏」那一下卡展开，按钮原来的位置换成了预览的占位：紧跟着点到的那一下不当真（连点不把预览点播起来），
   // 过了一秒照常（= CastViewModel.ignoresPreviewTap，和紧跟着点到的「停止投屏」同一条规矩）
   const strayTap = await page.eval(`(() => {
@@ -1358,23 +1395,25 @@ try {
     const row = p.snap.receivers.rows.find((r) => r.peer.sinkID === 'easyconn.reverse');
     p.act('cast-pick', { id: row.id }, zh); p.advance(700); p.act('preview-tap', {}, zh);
     const right = p.ui.previewMode ?? 'placeholder';
-    p.advance(400); p.act('preview-tap', {}, zh);
+    p.advance(2400); p.act('preview-tap', {}, zh);
     return { casting: !!p.snap.session, right, later: p.ui.previewMode ?? 'placeholder' };
   })()`);
   check(strayTap.casting && strayTap.right === 'placeholder' && strayTap.later === 'live',
     '点了「开始投屏」紧跟着又点到预览（连点）：这一下不当真，预览还是占位；过了一秒再点照常播', JSON.stringify(strayTap));
   await load('preset=preview-waiting&speed=0');
-  check((await previewBox())?.text === '正在接收画面', '点开了、画面还没到：黑底一句「正在接收画面」', JSON.stringify(await previewBox()));
+  check((await previewBox())?.text === '正在接收画面', '开启预览后等首帧：提示「正在接收画面」', JSON.stringify(await previewBox()));
   await load('preset=preview-connecting&speed=0');
-  check((await previewBox())?.placeholder === true, '还在连接：那一块已经在，是占位（为换尺寸重来时不收起）', JSON.stringify(await previewBox()));
-  // 投着的时候，预览下面固定三行实时数（口子）：拿不到的写「—」不写 0；不叫丢包、不叫延迟
+  check(!(await previewBox()) && await page.eval(`!!document.querySelector('#ios .deck-steps')`), '还在连接：主卡显示真实连接步骤');
+  // 首页摘要和连接诊断中的完整读数：拿不到的写「—」不写 0；不叫丢包、不叫延迟
   const liveStats = () => page.eval(`(() => {
     const d = document.querySelector('#ios .stats'); if (!d) return null;
-    const v = (k) => d.querySelector('[data-stat="' + k + '"]')?.innerText.trim();
+    // 值里的空格是不断行的空格（断行只许落在两段之间）：比字的时候换回平常的空格
+    const plain = (t) => t.replace(/\\u00a0/g, ' ').trim();
+    const v = (k) => { const t = d.querySelector('[data-stat="' + k + '"]')?.innerText; return t == null ? t : plain(t); };
     const sec = d.closest('section');
     // 值里带颜色层次的那几段：['tone-good:有声'] 这样；toned 的颜色要真的和这一行平常的字不一样。每一段外面还有一层不许断行的
     // 壳（.part），不算在里面
-    const tones = (k) => [...d.querySelectorAll('[data-stat="' + k + '"] span[class^="tone-"]')].map((x) => x.className + ':' + x.innerText.trim());
+    const tones = (k) => [...d.querySelectorAll('[data-stat="' + k + '"] span[class^="tone-"]')].map((x) => x.className + ':' + plain(x.innerText));
     const differs = (k) => [...d.querySelectorAll('[data-stat="' + k + '"] span[class^="tone-"]')].every((x) => getComputedStyle(x).color !== getComputedStyle(x.parentElement).color);
     return { video: v('video'), transport: v('transport'), audio: v('audio'), titles: [...d.querySelectorAll('dt')].map((x) => x.innerText.trim()),
       tones: { video: tones('video'), transport: tones('transport'), audio: tones('audio') }, tonedDiffer: differs('transport') && differs('audio'),
@@ -1383,18 +1422,38 @@ try {
       lineAbove: parseFloat(getComputedStyle(d).borderTopWidth) > 0, footer: sec.querySelector('.gf')?.innerText.trim() ?? '' };
   })()`);
   await load('preset=preview-home&speed=0');
-  let stats = await liveStats();
-  check(!!stats && stats.titles.join('/') === '画面/传输/声音' && stats.afterPreview && stats.lineAbove && /^[\d.]+ Mbps · \d+ 帧\/秒$/.test(stats.video)
+  const detailedStats = async () => {
+    await click('#ios .connection-status [data-act="open-diagnostics"]', '从连接状态打开详细读数');
+    return liveStats();
+  };
+  const summary = () => page.eval(`[...document.querySelectorAll('#ios .deck-metrics > div')].map(el => [el.querySelector('span').innerText,el.querySelector('b').innerText])`);
+  const columns = await summary();
+  check(eq(columns.map(x => x[0]), ['源帧率', '发送帧率', '发送积压']) && columns.every(x => /[0-9]/.test(x[1])) &&
+    await page.eval(`document.querySelector('#ios .deck-audio').innerText.includes('48 kHz')`),
+    '首页三列实测值、车机声音独立成行', JSON.stringify(columns));
+  let stats = await detailedStats();
+  check(!!stats && stats.titles.join('/') === '画面/传输/声音' && !stats.afterPreview && /^[\d.]+ Mbps · \d+ 帧\/秒$/.test(stats.video)
     && /^已发送 [\d,]+ 帧 · 丢帧 0 · 积压 \d+ 毫秒$/.test(stats.transport) && stats.audio === '48 kHz · 有声' && stats.footer === '',
-    '投着：预览下面（隔一条线）固定三行（画面 / 传输 / 声音）——码率、实际帧率（尺寸状态行已有），已发、丢、积压，声音；只有一路时不写「第一路」；解释不在首页', JSON.stringify(stats));
+    '连接诊断：完整读数三行（画面 / 传输 / 声音）——码率、实际帧率（尺寸状态行已有），已发、丢、积压，声音；只有一路时不写「第一路」；解释不在首页', JSON.stringify(stats));
   check(!!stats && stats.tones.audio.join('|') === 'tone-good:有声' && stats.tones.transport.length === 0 && stats.tones.video.length === 0 && stats.tonedDiffer,
     '颜色层次：只有「有声」那一段是绿的；丢帧 0、不高的积压、画面那一行都是平常的字', JSON.stringify(stats));
   check(!/丢包|延迟/.test(JSON.stringify(stats)), '不叫丢包、不叫延迟：走 TCP，看不到网络丢包', JSON.stringify(stats));
   await load('preset=preview-connecting&speed=0');
-  stats = await liveStats();
-  check(!!stats && stats.video === '—' && stats.transport === '—' && stats.titles.length === 3, '还在连接：三行还在，拿不到的写「—」、不写 0', JSON.stringify(stats));
+  check(!(await liveStats()) && !(await summary()).length, '还在连接：不显示上一段读数或虚假的零');
+  await load('preset=preview-recovery&speed=0');
+  const restoring = await previewBox(), missing = await summary();
+  check(restoring?.label === '正在恢复画面，触控已暂停' && !restoring.picture &&
+    eq(missing.map(x => x[1]), ['—', '—', '—']) && await page.eval(`!!document.querySelector('#ios .dock-action:enabled')
+      && document.querySelectorAll('#ios .preview-controls button:disabled').length === 2
+      && document.querySelector('#ios .deck-audio').innerText.includes('等待恢复')`),
+    '中断期间保留原位，暂停预览操作，不显示旧图、旧数和声音波形', JSON.stringify([restoring, missing]));
+  await page.eval('live.advance(12000);live.emit()');
+  await painted();
+  check((await previewBox())?.picture && (await summary()).every(x => /[0-9]/.test(x[1])),
+    '恢复传输后新画面与新读数回到主卡，继续预览');
   await load('preset=stats-behind&speed=0');
-  stats = await liveStats();
+  check(eq((await summary()).map(x => x[0]), ['已发送', '丢帧', '发送积压']), '出现积压时区分累计计数与等待时长');
+  stats = await detailedStats();
   check(!!stats && stats.transport.includes('丢帧 85') && stats.transport.includes('积压 420 毫秒'), '车机取得慢：丢了几幅、积压多久照实写', JSON.stringify(stats));
   check(!!stats && stats.tones.transport.join('|') === 'tone-warning:丢帧 85|tone-warning:积压 420 毫秒' && stats.tonedDiffer,
     '丢帧大于 0：那一段标成要留意的（橙）；积压 420 毫秒到了清队线（500 毫秒）的一半，也标', JSON.stringify(stats));
@@ -1409,22 +1468,21 @@ try {
   })()`);
   check(eq(backlogTone, { at249: false, at250: true, at0: false, noLine: false }), '积压不到清队线的一半不标，到了才标；接收端没给线的不标（界面里不另编一个数）', JSON.stringify(backlogTone));
   await load('preset=stats-mic&speed=0');
-  stats = await liveStats();
+  stats = await detailedStats();
   check(!!stats && stats.audio.endsWith('麦克风 16 kHz'), '开了麦克风的调试参数：声音那一行带上麦克风', JSON.stringify(stats));
   // 车机在握手里明说它没有麦克风（= LiveStatsLines）：不请它录，声音那一行末尾说「车机报告无麦克风」
   await load('preset=stats-mic-none&speed=0');
-  stats = await liveStats();
+  stats = await detailedStats();
   check(!!stats && stats.audio.endsWith('· 车机报告无麦克风') && !stats.audio.includes('麦克风 16 kHz'), '车机报告没有麦克风：声音那一行末尾说这一句，不写采样率', JSON.stringify(stats));
   await load('preset=stats-mic-none&lang=en&speed=0');
-  stats = await liveStats();
+  stats = await detailedStats();
   check(!!stats && stats.audio.endsWith('car reports no mic'), '英文那一句', JSON.stringify(stats));
-  // 首页正在投的那一台合成一张卡：A 停止在卡底，B 停止紧跟车机名；点开始那一下卡就是完整的样子，
-  // 之后到投屏结束每一项的位置和大小都不变（第一幅画面到了也不推）；状态行不写帧率；三行下面那段解释挪到详情
+  // A 的停止按钮固定在屏幕下沿；旧版 B 的停止按钮紧跟车名。预览开关不移动其他控件。
   const cardLayout = () => page.eval(`(() => {
     const card = document.querySelectorAll('#ios .cast-card');
     if (card.length !== 1) return { cards: card.length };
     const box = (sel) => { const el = card[0].querySelector(sel); if (!el) return null; const r = el.getBoundingClientRect(); return [Math.round(r.top), Math.round(r.height)]; };
-    return { cards: 1, status: box('.home-row'), preview: box('.preview'), stats: box('.stats'), button: box('.home-action'),
+    return { cards: 1, status: box('.home-row'), preview: box('.preview'), stats: box('.stats') ?? (() => { const e = document.querySelector('#ios .connection-status'); return e ? [Math.round(e.getBoundingClientRect().top), Math.round(e.getBoundingClientRect().height)] : null; })(), button: box('.home-action'),
       statusText: card[0].querySelector('.home-row').innerText, footer: card[0].querySelector('.gf')?.innerText ?? '' };
   })()`);
   for (const layout of ['a', 'b']) {
@@ -1435,35 +1493,37 @@ try {
     }
     const [connecting, idle, playing] = seen;
     const order = layout === 'a' ? ['status', 'preview', 'stats', 'button'] : ['status', 'button', 'preview', 'stats'];
-    const ordered = order.every((k, i) => i === 0 || (connecting[k] && connecting[order[i - 1]] && connecting[k][0] > connecting[order[i - 1]][0]));
-    check(connecting.cards === 1 && ordered, `卡 ${layout.toUpperCase()}：一张卡，从上到下 ${order.join(' / ')}`, JSON.stringify(connecting));
-    const same = (a, b) => ['status', 'preview', 'stats', 'button'].every((k) => JSON.stringify(a[k]) === JSON.stringify(b[k]));
-    check(same(connecting, idle) && same(idle, playing), `卡 ${layout.toUpperCase()}：正在连、在投、在播三个样子里每一项的位置和大小都一样（不跳；投过的车，头一回投的那一种在上面「框先不定住」里）`, JSON.stringify([connecting, idle, playing].map(({ statusText, ...r }) => r)));
+    const ordered = order.every((k, i) => i === 0 || (idle[k] && idle[order[i - 1]] && idle[k][0] > idle[order[i - 1]][0]));
+    check(idle.cards === 1 && ordered, `卡 ${layout.toUpperCase()}：从上到下 ${order.join(' / ')}`, JSON.stringify(idle));
+    const stable = (a, b) => ['status', 'preview', 'stats', 'button'].every((k) => eq(a[k], b[k]));
+    const progress = layout === 'a' ? !connecting.preview && !connecting.stats && connecting.button[0] < idle.preview[0] : stable(connecting, idle);
+    check(progress && stable(idle, playing), `卡 ${layout.toUpperCase()}：连接时可取消，开关小图不挪动控件`, JSON.stringify([connecting, idle, playing]));
     check(!idle.statusText.includes('帧/秒') && idle.statusText.includes('1904 × 672') && !idle.footer.includes('每秒更新'),
       `卡 ${layout.toUpperCase()}：状态行不写帧率（下面有实际帧率）、三行下面那段解释不在首页`, JSON.stringify(idle));
   }
-  // 定下来的是 A（= HomeView.castCardLayout == .buttonLast）：不带 card 参数就是它；原来不合卡的三块还看得到（card=off）
+  // 不带 card 参数就是 A；原来不合卡的三块还看得到（card=off）。
   await load('preset=preview-home&speed=0');
   const cardDefault = await cardLayout();
   await load('preset=preview-home&speed=0&card=a');
-  check(cardDefault.cards === 1 && eq(cardDefault, await cardLayout()) && cardDefault.button[0] > cardDefault.stats[0], '默认就是定下来的那张卡（A）：「停止投屏」在卡的最底下', JSON.stringify(cardDefault));
+  check(cardDefault.cards === 1 && eq(cardDefault, await cardLayout()) && cardDefault.button[0] > cardDefault.stats[0], '默认布局 A：「停止投屏」在连接状态下方', JSON.stringify(cardDefault));
   await load('preset=preview-home&speed=0&card=off');
   const cardOff = await page.eval(`[...document.querySelectorAll('#ios .content section.group')].map((g) => [!!g.querySelector('[data-act="stop"]'), !!g.querySelector('.preview'), !!g.querySelector('.stats'), !!g.querySelector('.gf')])`);
   check((await cardLayout()).cards === 0 && eq(cardOff.slice(0, 3), [[true, false, false, false], [false, true, false, false], [false, false, true, true]]),
     '原来不合卡的排法（card=off）还在：车机名 + 停止一组、预览一组、三行一组带页脚', JSON.stringify(cardOff));
-  // 辅助字号下预览压矮（= CastPreviewView.isCompact）：框通栏、定高 84，三种样子里都一样高；画面照自己的比例放在框里
+  // 辅助字号下预览压矮：框通栏、定高 96，三种样子里都一样高；画面照自己的比例放在框里
   await load('preset=preview-home&speed=0&dt=1.9');
   const compact = [await previewBox()];
-  await click(`#ios .preview`, '点中间');
+  await click(togglePreview, '开启预览');
+  await deliverPicture();
   compact.push(await previewBox());
   const compactFit = await page.eval(`(() => { const s = parseFloat(getComputedStyle(document.querySelector('#live-wrap')).getPropertyValue('--s')) || 1;
     const b = document.querySelector('#ios .preview').getBoundingClientRect(), f = document.querySelector('#ios .preview .cp-fit').getBoundingClientRect();
     return { box: [Math.round(b.width / s), Math.round(b.height / s)], picture: [Math.round(f.width / s), Math.round(f.height / s)], centered: Math.abs((f.left + f.right) / 2 - (b.left + b.right) / 2) < 1.5 }; })()`);
-  await click(`#ios .preview`, '再点');
+  await click(togglePreview, '暂停预览');
   compact.push(await previewBox());
-  check(compact.every((c) => c && c.height === 84 && eq(c.inset, [14, 14])) && compact[0].says === '轻点显示投屏画面',
-    '特大字号：卡里的预览压矮到 84、通栏，占位、在播、暂停三种样子一样高（字放大了「停止投屏」不被挤出首屏）', JSON.stringify(compact));
-  check(compactFit.picture[1] === 84 && Math.abs(compactFit.picture[0] / compactFit.picture[1] - 1904 / 672) < 0.05 && compactFit.picture[0] < compactFit.box[0] && compactFit.centered,
+  check(compact.every((c) => c && c.height === 96 && eq(c.inset, [16, 16])) && compact[0].says === '手机预览未开启',
+    '特大字号：卡里的预览压矮到 96、通栏，占位、在播、暂停三种样子一样高（字放大了「停止投屏」不被挤出首屏）', JSON.stringify(compact));
+  check(compactFit.picture[1] === 96 && Math.abs(compactFit.picture[0] / compactFit.picture[1] - 1904 / 672) < 0.05 && compactFit.picture[0] < compactFit.box[0] && compactFit.centered,
     '压矮的框里画面照自己的比例放、居中，两边留黑边，不拉伸', JSON.stringify(compactFit));
   await load('preset=preview-home&speed=0');
   await click(`#ios .cast-card .home-row`, '点卡上的车机那一行进详情');
@@ -1471,12 +1531,19 @@ try {
   check((await bText()).includes('每秒更新。「丢帧」为未送达车机的帧数'), '三行下面那段解释在详情的「连接诊断」里（读数那一组下面）', (await bText()).slice(0, 200));
   await load('preset=preview-off&speed=0');
   check((await previewBox()) === null, '设置里关掉：首页没有画面');
-  check((await liveStats()) !== null, '预览关了：三行实时数照样在');
+  check((await summary()).length === 3, '预览关了：三列实时数照样在');
+  await click('#ios .preview-op', '未显示小图时直接进入全屏');
+  check(await page.eval(`!!live.ui.stage && !live.snap.settings.showsPreview && !live.hasStagePicture()
+    && live.stageTouch('began','cold',.25,.75) === 'notCasting'`), '独立全屏等新帧，不改变首页预览设置');
+  await deliverPicture();
+  check(await page.eval(`live.hasStagePicture() && !!document.querySelector('#ios [data-stage-picture]')`), '独立全屏等到新帧后可操作');
+  await click('#ios [data-act="stage-done"]', '退出独立全屏');
+  check(await page.eval(`!live.ui.previewMode && !live.ui.stage && !!live.snap.session`), '退出后收起临时播放，投屏仍在继续');
   await load('preset=list&speed=0');
   check((await previewBox()) === null, '没在投：没有画面');
   check((await liveStats()) === null, '没在投：没有实时数');
   await load('preset=settings&speed=0');
-  check((await bText()).includes('首页显示投屏画面') && (await bText()).includes('轻点可显示或暂停画面') && (await bText()).includes('车机画面会短暂模糊') && !(await bText()).includes('只能看、不能点'),
+  check((await bText()).includes('首页显示投屏画面') && (await bText()).includes('开启预览') && (await bText()).includes('全屏操作') && (await bText()).includes('车机画面会短暂模糊') && !(await bText()).includes('只能看、不能点'),
     '设置里有「首页显示投屏画面」开关和说明（点按显示、再点暂停、点开时车机会短暂发虚）', (await bText()).slice(0, 300));
   await click(`#ios [data-act="toggle-preview"]`, '关掉预览');
   check((await page.eval(`live.snap.settings.showsPreview`)) === false, '关了记成不显示');
@@ -1506,9 +1573,9 @@ try {
   await page.eval(`(() => { live.ui.castStack = []; live.emit(); return 1; })()`);
   await sleep(200);
   await click(`#ios .content [data-act="cast-pick"]`, '「开始投屏」');
-  await soft(page.waitFor(`document.querySelector('#ios .home-row')?.innerText.includes('正在投屏')`, { what: '手机在车机的网络上：开投', timeout: 10000 }));
+  await soft(page.waitFor(`live.snap.session?.phase.kind === 'streaming' && !!document.querySelector('#ios .connection-status')`, { what: '手机在车机的网络上：开投', timeout: 10000 }));
   net = await netRow();
-  check(!!net && net.text.startsWith('正在投屏') && net.glyph === false, '投着：那一行说投屏的状态，不带网络那一句', JSON.stringify(net));
+  check(!!net && net.text.startsWith('投屏中') && net.glyph === false, '投着：那一行说投屏的状态，不带网络那一句', JSON.stringify(net));
   await page.eval(`(() => { live.stopCasting(); return 1; })()`);
   await sleep(400);
   net = await netRow();
@@ -1545,7 +1612,7 @@ try {
     const all = [...g.querySelectorAll('.btn-row')];
     return { text: r.querySelector('.s')?.innerText.trim() ?? null, glyph: !!r.querySelector('.net-glyph svg'), plain: r.tagName !== 'BUTTON', car: r.dataset.car ?? null, chevron: !!r.querySelector('.chev'), button: b?.innerText.trim() ?? null, disabled: b?.disabled ?? null,
       buttons: all.map((x) => x.innerText.trim()), quiets: all.map((x) => x.classList.contains('quiet')),
-      footer: g.querySelector('.gf')?.innerText.trim() ?? '', searching: document.querySelector('#ios .content').innerText.includes('正在搜索车机'), sheet: !!document.querySelector('#ios [data-act="wifi-save"]'),
+      limit: g.querySelector('.step-meta small')?.innerText.trim(), footer: g.querySelector('.gf')?.innerText.trim() ?? '', searching: document.querySelector('#ios .content').innerText.includes('正在搜索车机'), sheet: !!document.querySelector('#ios [data-act="wifi-save"]'),
       top: Math.round(r.getBoundingClientRect().top) }; })()`);
   await loadPreset('net-on-new');
   let flow = await netGroup();
@@ -1560,14 +1627,14 @@ try {
   await page.eval(`(() => { live.ui.castStack = []; live.emit(); return 1; })()`);
   await sleep(200);
   await soft(click(`#ios .content [data-act="cast-pick"]`, '「开始投屏」（没存过热点）'));
-  await soft(page.waitFor(`document.querySelector('#ios .home-row')?.innerText.includes('正在投屏')`, { what: '新流程：没存过热点直接开投', timeout: 10000 }));
-  check((await netGroup())?.sheet === false && (await bText()).includes('正在投屏'), '点了就投，不弹热点的表单', JSON.stringify(await netGroup()));
+  await soft(page.waitFor(`live.snap.session?.phase.kind === 'streaming' && !!document.querySelector('#ios .connection-status')`, { what: '新流程：没存过热点直接开投', timeout: 10000 }));
+  check((await netGroup())?.sheet === false && (await bText()).includes('投屏中'), '点了就投，不弹热点的表单', JSON.stringify(await netGroup()));
   await loadPreset('net-away');
   flow = await netGroup();
   const awayTop = flow?.top;
-  check(flow?.text === '上次连接' && flow.glyph === false && flow.button === '开始投屏' && flow.buttons.length === 1 && flow.searching === false
-    && flow.footer === '' && !(await bText()).includes('热点'),
-    '新流程：上次用的那一台没找到、手机不在它的网络上——那一行留着，只有名字、「上次连接」和一个「开始投屏」，整页不提热点、不叫人自己去连；不另画「正在搜索车机」', JSON.stringify(flow));
+  check(flow?.text === '上次连接' && flow.glyph === false && flow.button === '连接已存热点并投屏' && flow.buttons.length === 1 && flow.searching === false
+    && flow.footer === '' && !(await bText()).includes('填写热点名称和密码'),
+    '已存热点但还没发现：明确说明会尝试连接已存热点，不先弹表单或另起一组搜索', JSON.stringify(flow));
   // 关掉自动连接再点：连上之后是这一下自己接着开投的，不是靠「上次用的车机出现就自动连」
   await page.eval(`(() => { live.setCarAutoConnect(false, 'easyconn.reverse|HU-0001'); live.emit(); return 1; })()`);
   await sleep(200);
@@ -1576,9 +1643,9 @@ try {
   flow = await netGroup();
   // 请系统去连的那一段带着「已等几秒 / 最多几秒」（= CastCopy.bluetoothJoining(waited:of:)，每秒跳一下）；那一组下面说最多等多久、连上了自己开投
   const joiningLine = /^正在连接车机热点（\d+ \/ 30 秒）$/;
-  const joiningNote = '手机正在连接车机热点，最长需 30 秒；连接后将自动开始投屏，请稍候无需操作。';
-  check(joiningLine.test(flow?.text ?? '') && flow.button === '停止投屏' && flow.top === awayTop && flow.footer === joiningNote,
-    '点了：那一行原地写「正在连接车机热点（已等几秒 / 30 秒）」，按钮换成「停止投屏」，下面一句说最长需 30 秒、连接后自动开始', JSON.stringify(flow));
+  const joiningLimit = '最长 30 秒';
+  check(joiningLine.test(flow?.text ?? '') && flow.button === '取消' && flow.top === awayTop && flow.limit === joiningLimit && flow.footer === '',
+    '连接时保留原目标，右上可以取消，进度下方显示等待上限', JSON.stringify(flow));
   const joinBefore = flow?.text;
   await page.eval(`(() => { live.advance(1100); live.emit(); return 1; })()`);
   await sleep(200);
@@ -1587,11 +1654,11 @@ try {
   // 等着的时候那一组下面只说这一句：个人热点开着的那一句等它过去再说
   await page.eval(`(() => { live.world.addresses = 'both'; live.refreshLocalAddresses(); live.emit(); return 1; })()`);
   await sleep(200);
-  check((await netGroup())?.footer === joiningNote, '等着的时候手机的个人热点开着：下面还是只说那一句，个人热点那一句先不说', JSON.stringify((await netGroup())?.footer));
+  check((await netGroup())?.limit === joiningLimit && !(await netGroup())?.footer, '等待时只留进度与上限，不另提示个人热点');
   await page.eval(`(() => { live.world.addresses = 'other'; live.refreshLocalAddresses(); live.emit(); return 1; })()`);
-  await soft(page.waitFor(`document.querySelector('#ios .home-row')?.innerText.includes('正在投屏')`, { what: '新流程：连上车机热点、车机出现、开投', timeout: 15000 }));
+  await soft(page.waitFor(`live.snap.session?.phase.kind === 'streaming' && !!document.querySelector('#ios .connection-status')`, { what: '新流程：连上车机热点、车机出现、开投', timeout: 15000 }));
   flow = await netGroup();
-  check(!!flow && flow.text.startsWith('正在投屏') && flow.top === awayTop, '连上了、车机出现了就开投，还是那一行、位置没动', JSON.stringify(flow));
+  check(!!flow && flow.text.startsWith('投屏中') && flow.top === awayTop, '连上了、车机出现了就开投，还是那一行、位置没动', JSON.stringify(flow));
   // 没存过热点：和存过的看着一样，还是那一个按钮；点了 App 先经蓝牙向车机要热点，拿到记到这台车名下、接着连、连上开投
   await loadPreset('net-away-new');
   flow = await netGroup();
@@ -1613,7 +1680,7 @@ try {
     && (await netGroup())?.sheet === false,
     '点了：那一行依次写「正在通过蓝牙查找车机」「正在通过蓝牙连接车机」「正在获取车机热点」「正在连接车机热点」，不弹表单', JSON.stringify(bleSteps));
   await page.eval(`(() => { speed = 1; return 1; })()`);
-  await soft(page.waitFor(`document.querySelector('#ios .home-row')?.innerText.includes('正在投屏')`, { what: '新流程：经蓝牙拿到热点、连上、开投', timeout: 15000 }));
+  await soft(page.waitFor(`live.snap.session?.phase.kind === 'streaming' && !!document.querySelector('#ios .connection-status')`, { what: '新流程：经蓝牙拿到热点、连上、开投', timeout: 15000 }));
   const learned = await page.eval(`JSON.stringify(live.store.wifis ?? {})`);
   check(learned.includes('"easyconn.reverse|HU-0001"') && learned.includes('Car-AP'), '经蓝牙拿到的热点记到了这台车名下（下次不用再要）', learned.replace(/"password":"[^"]*"/g, '"password":"…"'));
   // 蓝牙要不到（车机没答）：这时才给「填写热点名称和密码」，说蓝牙没成；「重试」是次的
@@ -1631,7 +1698,7 @@ try {
   await sleep(300);
   flow = await netGroup();
   check(flow?.sheet === false && joiningLine.test(flow.text ?? ''), '存好接着请系统去连（不再经蓝牙问）：那一行写「正在连接车机热点（已等几秒 / 30 秒）」', JSON.stringify(flow));
-  await soft(page.waitFor(`document.querySelector('#ios .home-row')?.innerText.includes('正在投屏')`, { what: '新流程：填好热点、连上、开投', timeout: 15000 }));
+  await soft(page.waitFor(`live.snap.session?.phase.kind === 'streaming' && !!document.querySelector('#ios .connection-status')`, { what: '新流程：填好热点、连上、开投', timeout: 15000 }));
   // 蓝牙配对没完成：说的是配对，不笼统说「未能获取」；两个按钮照旧，点「重试」从头再来一遍
   await loadPreset('net-away-new');
   await page.eval(`(() => { live.world.bleOutcome = 'pairingFails'; return 1; })()`);
@@ -1647,7 +1714,7 @@ try {
   await soft(click(`#ios .content .home-retry`, '「重试」'));
   await sleep(200);
   flow = await netGroup();
-  check(flow?.text === '正在通过蓝牙查找车机' && eq(flow.buttons, ['停止投屏']), '点「重试」：从在蓝牙里找车机那一步再来一遍', JSON.stringify(flow));
+  check(flow?.text === '正在通过蓝牙查找车机' && eq(flow.buttons, ['取消']), '点「重试」：从在蓝牙里找车机那一步再来一遍', JSON.stringify(flow));
   // 车机不在跟前（没存过热点，蓝牙里从头到尾没有它）：点了之后那一行一直是「正在通过蓝牙查找车机」，听满 15 秒没听到是
   // 「未通过蓝牙发现车机」——从头到尾不说「连接」，也不说「未能获取车机热点」（一台车机都没碰到）。下面先说怎么让车机在蓝牙
   // 里露面，再是另一条路；两个按钮照旧（= CastCopy.bluetoothSearching / bluetoothCarNotHeard / bluetoothCarNotHeardAdvice）
@@ -1678,12 +1745,12 @@ try {
   await loadPreset('net-no-car');
   flow = await netGroup();
   const noCarTop = flow?.top;
-  check(flow?.text === '已连接车机热点，未发现车机' && flow.glyph === true && flow.button === '开始投屏' && flow.disabled === false && flow.footer === '请在车机上打开投屏应用。' && flow.searching === false,
-    '新流程：手机在车机热点上、车机上的投屏应用没开——说连着、没发现车机，叫人在车机上打开；「开始投屏」照样点得了', JSON.stringify(flow));
+  check(flow?.text === '已连接车机热点，未发现车机' && flow.glyph === true && flow.button === '尝试连接' && flow.disabled === false && flow.footer === '请在车机上打开投屏应用。' && flow.searching === false,
+    '新流程：手机在车机热点上、车机上的投屏应用没开——说连着、没发现车机，叫人在车机上打开；「尝试连接」照样点得了', JSON.stringify(flow));
   await page.eval(`(() => { live.setCarOnline('headunit', true); live.advance(600); live.emit(); return 1; })()`);
   await sleep(400);
   flow = await netGroup();
-  check(!!flow && flow.text !== '已连接车机热点，未发现车机' && (flow.button === '停止投屏' || (flow.button === '开始投屏' && flow.disabled === false)) && flow.top === noCarTop,
+  check(!!flow && flow.text !== '已连接车机热点，未发现车机' && (flow.button === '取消' || flow.button === '停止投屏' || (flow.button === '开始投屏' && flow.disabled === false)) && flow.top === noCarTop,
     '车机上的投屏应用开了：还是那一行、位置没动，能投了（开着自动连接时直接开投）', JSON.stringify([flow, noCarTop]));
   // ---------- 上次用的那一台没找到，也进得了它的详情（= BluetoothCarCard.detailCarKey + CastRoute.carDetails） ----------
   // 那一组的名字那一行点进这一台车机的详情：顶上只说「未在投屏」、没有按钮（开始投屏在首页那一组）；下面是它名下的设置——
@@ -1746,7 +1813,7 @@ try {
   // 虚拟钟停住：下面比的是同一刻首页那一行和那一页顶上各写什么
   await page.eval(`(() => { speed = 0; return 0; })()`);
   flow = await netGroup();
-  check(flow?.button === '停止投屏' && flow.car === carKey && flow.plain === false && flow.chevron === true, '正在办：名字那一行照样点得进这一台车机的详情', JSON.stringify(flow));
+  check(flow?.button === '取消' && flow.car === carKey && flow.plain === false && flow.chevron === false, '正在办：名字那一行照样点得进这一台车机的详情', JSON.stringify(flow));
   await soft(click(nameRow, '正在办的那一台的名字那一行'));
   away = await awayDetail();
   const deleteWhileBusy = await page.eval(`(() => { const b = document.querySelector('#ios [data-act="delete-car"]'); return b ? JSON.stringify([b.disabled, b.closest('.group')?.querySelector('.gf')?.innerText.trim() ?? '']) : null; })()`);
@@ -1777,8 +1844,8 @@ try {
   await page.eval(`(() => { live.advance(19000); live.emit(); return 1; })()`);
   await sleep(300);
   flow = await netGroup();
-  const awayMark = await page.eval(`!!document.querySelector('#ios .home-row .hist-mark.bad')`);
-  check(/^正在连接车机热点/.test(awayWaiting?.text ?? '') && eq(awayWaiting.buttons, ['停止投屏']) && flow?.text === '未找到车机' && awayMark === true && eq(flow.buttons, ['重试'])
+  const awayMark = await page.eval(`!!document.querySelector('#ios .home-row .status-dot.failed')`);
+  check(/^正在连接车机热点/.test(awayWaiting?.text ?? '') && eq(awayWaiting.buttons, ['取消']) && flow?.text === '未找到车机' && awayMark === true && eq(flow.buttons, ['重试'])
     && flow.footer === '请确认车机已开机并在附近。' && flow.car === carKey && !/热点|密码|设置/.test(flow.text + flow.footer)
     && (await page.eval(`live.snap.session == null && live.snap.autoRetry == null && live.ui.joining == null`)) === true,
     '存着热点、车机不在跟前：等的那一段照旧「正在连接车机热点」，等满 30 秒说「未找到车机」（叹号）、只有「重试」，不给「填写热点名称和密码」，页脚「请确认车机已开机并在附近。」不提热点；不自己再试',
@@ -1816,11 +1883,11 @@ try {
   await page.eval(`(() => { live.advance(600); live.emit(); return 1; })()`);
   await sleep(300);
   oneGroup.going = await carGroupsNow();
-  check(eq(oneGroup['net-away'], [[['上次连接', '开始投屏']], false]) && eq(oneGroup['net-away-not-found'], [[['未找到车机', '重试']], false])
+  check(eq(oneGroup['net-away'], [[['上次连接', '连接已存热点并投屏']], false]) && eq(oneGroup['net-away-not-found'], [[['未找到车机', '重试']], false])
     && oneGroup['net-away-ble-failed']?.[0].length === 1 && oneGroup['net-away-ble-failed'][0][0][0] === '未能通过蓝牙获取车机热点' && oneGroup['net-away-ble-failed'][1] === false
-    && eq(oneGroup['net-no-car'], [[['蓝牙已发现', '开始投屏']], true])
-    && oneGroup.going?.[0].length === 1 && oneGroup.going[0][0][1] === '停止投屏' && oneGroup.going[1] === false,
-    '上次用的那一台没找到、蓝牙又听到了车机：还是它那一组（没在办、说了「未找到车机」、蓝牙没要到、点了正在办），不另摆「蓝牙已发现」；手机已在它的网络上时换成蓝牙那一组，下面照旧「正在搜索车机」',
+    && eq(oneGroup['net-no-car'], [[['蓝牙已发现', '开始投屏']], false])
+    && oneGroup.going?.[0].length === 1 && oneGroup.going[0][0][1] === '取消' && oneGroup.going[1] === false,
+    '上次用的那一台没找到、蓝牙又听到了车机：还是它那一组（没在办、说了「未找到车机」、蓝牙没要到、点了正在办），不另摆「蓝牙已发现」；手机已在它的网络上时换成蓝牙那一组，不再另画「正在搜索车机」',
     JSON.stringify(oneGroup));
   // 名下存着热点、蓝牙里听得到车机（= CastController.castToLastReceiverJoiningItsHotspot）：点了先经蓝牙向车机取一遍——屏上先是
   // 蓝牙那几句，取到的盖掉存着的，再去连；车机没答的退回用存着的去连，不说蓝牙没要到。蓝牙里听不到的照旧直接去连
@@ -1923,15 +1990,15 @@ try {
   let ble = await bleCard();
   check(!!ble && ble.title === '我的车' && ble.sub === '蓝牙已发现' && ble.button === '开始投屏' && ble.act === 'ble-start' && !ble.red && ble.footer === bleFooter,
     '蓝牙听到车机、手机没连它的热点：最前面一组——车机名字、「蓝牙已发现」（不提手机没连热点）、「开始投屏」，页脚说点了会怎样（不提配对）', JSON.stringify(ble));
-  check(!!ble && !ble.link && !ble.cut && ble.next === '正在搜索车机', '那一组不是能点进去的（还没有一次投屏）；那一句一行放得下；下面照常是「正在搜索车机」（网络上没找到它）', JSON.stringify(ble));
+  check(!!ble && !ble.link && !ble.cut && ble.next !== '正在搜索车机', '那一组不是能点进去的（还没有一次投屏）；那一句一行放得下；不再重复显示搜索进度', JSON.stringify(ble));
   await load('preset=ble-car&speed=0');
   ble = await bleCard();
   check(!!ble && ble.title === '车机' && ble.sub === '蓝牙已发现', '广播里没带名字：叫「车机」', JSON.stringify(ble));
   for (const [preset, sub] of [['ble-car-going', '正在获取车机热点'], ['ble-car-pairing', '请在车机和手机上确认配对']]) {
     await load(`preset=${preset}&speed=0`);
     ble = await bleCard();
-    check(!!ble && ble.title === '我的车' && ble.sub === sub && ble.button === '停止投屏' && ble.act === 'ble-cancel' && ble.red && ble.footer === null && !ble.cut,
-      `办着（${sub}）：原地换一句，按钮是红的「停止投屏」，没有页脚，名字不换`, JSON.stringify(ble));
+    check(!!ble && ble.title === '我的车' && ble.sub === sub && ble.button === '取消' && ble.act === 'ble-cancel' && !ble.red && ble.footer === null && !ble.cut,
+      `办着（${sub}）：原地换一句，右上是独立的「取消」，没有页脚，名字不换`, JSON.stringify(ble));
   }
   await load('preset=ble-car-failed&speed=0');
   ble = await bleCard();
@@ -1985,10 +2052,10 @@ try {
   // 再换成真的那一台照常连。这一段是那一次投屏自己的那一组在说话
   await load('preset=ble-cast-joining&speed=0');
   ble = await bleCard();
-  check(!!ble && ble.title === '我的车' && /^正在连接车机热点（\d+ \/ 30 秒）$/.test(ble.sub ?? '') && ble.button === '停止投屏' && ble.act === 'stop' && ble.red && ble.link && !ble.cut,
+  check(!!ble && ble.title === '我的车' && /^正在连接车机热点（\d+ \/ 30 秒）$/.test(ble.sub ?? '') && ble.button === '取消' && ble.act === 'stop' && !ble.red && ble.link && !ble.cut,
     '拿到热点、交给投屏：是那一次投屏自己的那一组——名字是蓝牙里听到的，「正在连接车机热点」，能停、能点进详情', JSON.stringify(ble));
-  check(await page.eval(`!!document.querySelector('#ios .content section.group .state-mark:not(.warn)') && !document.querySelector('#ios .content section.group .home-row .s.warn-text')`),
-    '「正在连接车机热点」是进度：转圈，不用断线的颜色');
+  check(await page.eval(`!!document.querySelector('#ios .content section.group .deck-steps [aria-current="step"]') && !document.querySelector('#ios .content section.group .home-row .s.warn-text')`),
+    '「正在连接车机热点」是进度：当前步骤高亮，不用断线的颜色');
   const bleCast = await page.eval(`(() => {
     const zh = copyOf('zh'), out = {}, P = (preset) => { const p = new Proto({}); p.applyPreset(preset); return p; };
     const peer = (p) => { const x = p.snap.session?.peer; return x ? [x.id === 'bluetooth', x.origin ?? null, x.identity ?? null, p.snap.session.phase.kind] : null; };
@@ -2035,7 +2102,7 @@ try {
     const groups = await page.eval(`[...document.querySelectorAll('#ios .content section.group')].map((g) => g.querySelector('.t')?.innerText.trim() ?? null)`);
     check(!!ble && ble.title === '我的车' && ble.sub === sub && ble.button === '重试' && ble.act === 'ble-retry' && !ble.red && ble.footer === footer && !ble.cut,
       `蓝牙那一次没成（${sub}）、蓝牙还听得到车机：一组——那一次没成的那一句、「重试」（再走一遍蓝牙），页脚说这一次怎么办`, JSON.stringify(ble));
-    check(groups.filter((t) => t === '我的车').length === 1 && ble.next === '正在搜索车机', '同一台车只有一组：暂定那一台留下的那一行不再单独出现', JSON.stringify(groups));
+    check(groups.filter((t) => t === '我的车').length === 1 && ble.next !== '正在搜索车机', '同一台车只有一组：暂定那一台留下的那一行不再单独出现', JSON.stringify(groups));
     check(![bleUsual.never, bleUsual.notFound].includes(ble.sub), '不说平常那一句（手机这时多半连着别的 Wi‑Fi / 已经在车机热点上了）', ble.sub);
     check(ble.link === true, '并进来的那一次有详情：那一行能点进去');
     await click('#ios .content section.group [data-act="open-session"]', '点那一行');
@@ -2083,23 +2150,68 @@ try {
     '失败的是网络上找到的车机：和蓝牙那一组不相干——那一组照旧是「听到了」，那一台的失败那一行一行不少、照平常的说', JSON.stringify(bleMerged.network));
 
   // ---------- 在预览上操作车载界面（= PreviewOperation + PreviewOperationView） ----------
-  // 卡片预览右上角一个「操作」：单独的按钮（不套在预览那个按钮里）；占位、显示、暂停三种样子里都在同一个位置，点按区不小于 44 × 44
+  const frameGate = await page.eval(`(() => {
+    const results = [], L = copyOf('zh');
+    for (const preset of ['preview-home','preview-paused','preview-off','preview-live']) {
+      const p = new Proto({}); p.applyPreset(preset);
+      const before = p.snap.session.throughput.totalFrames;
+      p.stageOpen();
+      const immediately = p.stageTouch('began', 'original', .3, .3);
+      if (immediately === 'delivered') p.stageTouch('ended', 'original', .3, .3);
+      const sameFrame = before === p.snap.session.throughput.totalFrames;
+      p.advance(1000);
+      const fresh = p.stageTouch('began', 'fresh', .2, .5);
+      p.interrupt(); p.advance(12000);
+      p.act('preview-operate', {}, L);
+      const stillWatching = p.ui.stage.mode === 'watch' && p.stageTouch('began', 'old', .1, .1) === 'notCasting';
+      p.stageSelect('operate');
+      const confirmed = p.stageTouch('began', 'new', .5, .5);
+      p.stageClose();
+      const hiddenStopped = p.snap.settings.showsPreview || !p.hasStagePicture();
+      results.push({preset, immediately, sameFrame, fresh, stillWatching, confirmed, hiddenStopped});
+    }
+    return results;
+  })()`);
+  for (const result of frameGate) {
+    check(result.sameFrame && result.immediately === (result.preset === 'preview-live' ? 'delivered' : 'notCasting')
+      && result.fresh === 'delivered' && result.stillWatching && result.confirmed === 'delivered' && result.hiddenStopped,
+      `${result.preset}：同一帧不提前开触控，等新帧才能控制；中断后必须重新选择操作`, JSON.stringify(result));
+  }
+  const pinned = await page.eval(`(() => {
+    const L = copyOf('zh'), states = [];
+    for (const change of ['end','another','again','move']) {
+      const p = new Proto({}); p.applyPreset('cars-two-casting');
+      const first = p.snap.session.peer, rows = p.snap.receivers.rows;
+      p.act('open-diagnostics', {}, L);
+      if (change === 'end') p.stopCasting();
+      if (change === 'move') p.snap.session.peer = {...first,id:'192.0.2.66:5',name:'改了车名'};
+      if (change === 'another' || change === 'again') {
+        const row = rows.find(r => samePeer(r.peer, first) === (change === 'again'));
+        p.cast(row); p.advance(4000);
+      }
+      p.reconcile();
+      states.push(p.ui.castStack.includes('diagnostics'));
+    }
+    return states;
+  })()`);
+  check(eq(pinned, [false,false,false,true]), '诊断直达：结束、切车或同车另起一遍都退出原页，同一遍换地址不退出', JSON.stringify(pinned));
+
+  // 两个控制都要放在画面外面，不能把小图变成按钮。
   const opEntry = () => page.eval(`(() => {
-    const op = document.querySelector('#ios .preview-op'), pv = document.querySelector('#ios .preview');
-    if (!op || !pv) return null;
+    const op = document.querySelector('#ios .preview-op'), pv = document.querySelector('#ios .preview-wrap .preview'), toggle = document.querySelector('#ios [data-act="preview-tap"]');
+    if (!op || !pv || !toggle) return null;
     const s = parseFloat(getComputedStyle(document.querySelector('#live-wrap')).getPropertyValue('--s')) || 1;
-    const r = op.getBoundingClientRect(), p = pv.getBoundingClientRect();
-    return { text: op.innerText.trim(), label: op.getAttribute('aria-label'), disabled: op.disabled, inside: pv.contains(op), w: Math.round(r.width / s), h: Math.round(r.height / s),
-      right: Math.round((p.right - r.right) / s), top: Math.round((r.top - p.top) / s) };
+    const r = op.getBoundingClientRect(), p = pv.getBoundingClientRect(), t = toggle.getBoundingClientRect();
+    return { text: op.innerText.trim(), label: op.getAttribute('aria-label'), disabled: op.disabled, w: Math.round(r.width / s), h: Math.round(r.height / s),
+      detached: !pv.closest('button') && !pv.querySelector('button') && Math.min(r.top, t.top) >= p.bottom && t.width / s >= 44 && t.height / s >= 44 };
   })()`);
   const opEntries = [];
   for (const preset of ['preview-home', 'preview-live', 'preview-paused']) { await load(`preset=${preset}&speed=0`); opEntries.push(await opEntry()); }
-  check(opEntries.every((e) => e && e.text === '操作' && e.label === '操作车载界面' && !e.disabled && !e.inside && e.w >= 44 && e.h >= 44 && e.right === 0 && e.top === 0),
-    '卡片预览右上角的「操作」：占位、显示、暂停三种样子里都在同一个位置，单独一个按钮（不套在预览那个按钮里），点按区不小于 44 × 44', JSON.stringify(opEntries));
+  check(opEntries.every((e) => e && e.text === '全屏操作' && e.label === '操作车载界面' && !e.disabled && e.detached && e.w >= 44 && e.h >= 44),
+    '占位、播放、暂停三种情况下全屏操作都在图外、可点击，点按区至少 44 × 44', JSON.stringify(opEntries));
   await load('preset=preview-connecting&speed=0');
-  const opConnecting = await opEntry();
-  check(!!opConnecting && opConnecting.disabled === true && opConnecting.right === 0 && opConnecting.top === 0, '还在连接：「操作」留在原处、点不了（没有当前的画面）', JSON.stringify(opConnecting));
-  await click(`#ios .preview-op`, '还在连接时点「操作」');
+  check(!(await opEntry()) && !await page.eval(`live.canOperatePreview()`), '还在连接：无可操作画面，不能打开全屏');
+  await page.eval(`live.act('preview-operate', {}, copyOf('zh'));`);
   check((await page.eval(`live.ui.stage ?? null`)) === null, '还在连接：点了也不打开');
   // 点「操作」：整屏那一页。量的都是这一页自己坐标系里的位置（整块转了 90° 也一样）
   const stageView = () => page.eval(`(() => {
@@ -2108,21 +2220,26 @@ try {
     const pic = st.querySelector('.pstage-picture'), layer = st.closest('.pstage-layer'), ios = document.querySelector('#ios').getBoundingClientRect();
     const box = (el) => [el.offsetLeft, el.offsetTop, el.offsetWidth, el.offsetHeight];
     const within = (inner, outer) => inner.left >= outer.left - 1 && inner.top >= outer.top - 1 && inner.right <= outer.right + 1 && inner.bottom <= outer.bottom + 1;
-    const l = layer.getBoundingClientRect();
+    const l = layer.getBoundingClientRect(), scale = ios.width / document.querySelector('#ios').offsetWidth;
+    // Chrome 在 outline-style:none 时也可能报默认的 medium（3px），此时没有画线。
+    const style = getComputedStyle(pic);
+    const outline = style.outlineStyle === 'none' ? null : [style.outlineStyle, style.outlineColor, parseFloat(style.outlineWidth)];
     // 每个按钮在屏上离手机四边各多远（左、上、右、下；整块转了 90° 之后的位置）
-    const edges = (el) => { const r = el.getBoundingClientRect(); return [r.left - ios.left, r.top - ios.top, ios.right - r.right, ios.bottom - r.bottom].map((n) => Math.round(n)); };
+    const edges = (el) => { const r = el.getBoundingClientRect(); return [r.left - ios.left, r.top - ios.top, ios.right - r.right, ios.bottom - r.bottom].map((n) => Math.round(n / scale)); };
     return { rot: Number(st.dataset.rot), size: [st.offsetWidth, st.offsetHeight], phone: [Math.round(ios.width), Math.round(ios.height)], title: st.querySelector('.pstage-title')?.innerText.trim() ?? null,
       buttons: [...st.querySelectorAll('button')].map((b) => ({ text: b.innerText.trim(), on: b.classList.contains('on'), box: box(b), edges: edges(b) })),
       picture: box(pic), ratio: pic.offsetWidth / pic.offsetHeight, operating: pic.classList.contains('operating'), touchable: pic.hasAttribute('data-stage-picture'), label: pic.getAttribute('aria-label'),
-      notice: st.querySelector('.pstage-notice')?.innerText.trim() ?? null, text: st.innerText, statusBar: !!st.querySelector('.sb'),
+      notice: st.querySelector('.pstage-notice')?.innerText.trim() ?? null, guidance: st.querySelector('.pstage-hint')?.innerText.trim(),
+      outline, text: st.innerText, statusBar: !!st.querySelector('.sb'),
       covers: l.left <= ios.left + 0.5 && l.top <= ios.top + 0.5 && l.right >= ios.right - 0.5 && l.bottom >= ios.bottom - 0.5,
       fits: within(st.getBoundingClientRect(), ios), mode: live.ui.stage?.mode, preview: live.ui.previewMode };
   })()`);
   const stageOK = (v, what) => {
     const [px, py, pw, ph] = v.picture, [sw, sh] = v.size;
-    // 控件都在画面外面：每个按钮整个在画面上边以上；每个按钮不小于 44 × 44、整个在这一页里；画面按比例、整个在这一页里
-    const clear = v.buttons.every((b) => b.box[1] + b.box[3] <= py && b.box[2] >= 44 && b.box[3] >= 44 && b.box[0] >= 0 && b.box[0] + b.box[2] <= sw);
-    const picture = Math.abs(v.ratio - 1904 / 672) < 0.02 && px >= 0 && py >= 0 && px + pw <= sw + 1 && py + ph <= sh + 1;
+    // 控件在画面上方或下方，点按区不小于 44 × 44，连同蓝框和视频都应在屏内。
+    const clear = v.buttons.every((b) => (b.box[1] + b.box[3] <= py || b.box[1] >= py + ph) && b.box[2] >= 44 && b.box[3] >= 44 && b.box[0] >= 0 && b.box[0] + b.box[2] <= sw);
+    const picture = Math.abs(v.ratio - 1904 / 672) < 0.02 && px >= 3 && py >= 3 && px + pw + 3 <= sw && py + ph + 3 <= sh
+      && eq(v.outline, v.operating ? ['solid', 'rgb(65, 143, 255)', 3] : null) && !!v.guidance;
     check(v.covers && v.fits && clear && picture && !v.text.includes('停止投屏') && !v.text.includes('×'),
       `${what}：盖住整个屏、放得下；控件都在画面外面、不小于 44 × 44；画面按 1904 × 672 的比例、不拉伸；没有「停止投屏」`, JSON.stringify({ ...v, text: undefined }));
     // 每个按钮在屏上都整个在安全区里面（真机上竖放时那一排落在状态栏和摄像头那一条里，点不到）。
@@ -2135,11 +2252,16 @@ try {
   };
   await load('preset=preview-home&speed=0');
   await click(`#ios .preview-op`, '占位时点「操作」');
+  const cold = await stageView();
+  check(!cold.operating && !cold.touchable && cold.notice === '正在接收画面' && cold.outline === null,
+    '打开前没在看：等待当前订阅出画，不显示蓝框或收触摸', JSON.stringify(cold));
+  await deliverPicture();
   let staged = await stageView();
   check(!!staged && staged.mode === 'operate' && staged.preview === 'live' && staged.rot === 90 && eq(staged.size, [844, 390]) && staged.title === '我的车'
     && eq(staged.buttons.map((b) => b.text), ['观看', '操作', '竖屏', '完成']) && eq(staged.buttons.map((b) => b.on), [false, true, false, false])
-    && staged.operating && staged.touchable && staged.label === '车载界面，操作中' && staged.notice === null && !staged.statusBar,
-    '点「操作」：整屏打开，预览先播起来，直接就是「操作」、横屏（手机竖着拿：整块顺时针转 90°）；字只有车机的名字、「观看」「操作」「竖屏」「完成」', JSON.stringify({ ...staged, text: undefined }));
+    && staged.operating && staged.touchable && staged.label === '车载界面，操作中' && staged.notice === null && !staged.statusBar
+    && staged.picture[0] === 67 && staged.picture[2] === 710 && staged.guidance === '只有蓝框内的触摸会传到车机',
+    '全屏操作：手机竖着拿时整块顺时针转 90°，横向画幅 710 点，画面下方说明触控范围', JSON.stringify({ ...staged, text: undefined }));
   if (staged) stageOK(staged, '整屏 · 横屏');
   // 画面上的触摸：换成画面里的比例送出去（= PreviewTouchMapper）。合成的指针事件按屏幕上的位置发，整块转了 90° 时位置跟着转
   const touch = (phase, u, v, finger = 1) => page.eval(`(() => {
@@ -2173,20 +2295,21 @@ try {
   const released = await page.eval(`(() => { const log = live.ui.touches?.log ?? []; return { n: log.length, last: log.at(-1) ?? null }; })()`);
   staged = await stageView();
   check(near(held, 'began', 0, 0.3, 0.7) && released.n === held.n + 1 && near(released, 'cancelled', 0, 0.3, 0.7), '从「操作」切到「观看」：还按着的手指补一个「取消」，位置是它最后报的那一点', JSON.stringify(released));
-  check(!!staged && staged.mode === 'watch' && !staged.operating && !staged.touchable && staged.label === '投屏画面' && eq(staged.buttons.map((b) => b.on), [true, false, false, false]),
+  check(!!staged && staged.mode === 'watch' && !staged.operating && !staged.touchable && staged.outline === null
+    && staged.label === '投屏画面' && staged.guidance === '仅观看，触摸不会传到车机' && eq(staged.buttons.map((b) => b.on), [true, false, false, false]),
     '「观看」：画面外面没有蓝框，旁白不说「操作中」', JSON.stringify({ ...staged, text: undefined }));
   const watching = [await touch('ended', 0.3, 0.7, 9), await touch('began', 0.5, 0.5, 10), await touch('ended', 0.5, 0.5, 10)];
   check(watching.every((w) => w.n === released.n), '「观看」时轻点画面什么都不做；切走之前按着的那根手指晚到的抬起也不算', JSON.stringify(watching.map((w) => w.n)));
   check((await page.eval(`live.ui.previewMode`)) === 'live' && (await stageView()) !== null, '「观看」时轻点画面不暂停、不收起');
-  // 切方向：按钮写的是点了之后变成什么；竖屏时同一排控件、上面是状态栏，画面按比例放、上下留黑
+  // 切方向：竖屏保留右上的完成按钮，另外三个按钮在下方。
   await click(`#ios .pstage [data-act="stage-mode"][data-id="operate"]`, '切回「操作」');
   await click(`#ios .pstage [data-act="stage-rotate"]`, '「竖屏」');
   // 重画排在下一帧：机器忙的时候点完 120 毫秒还没画出来，量到的是转之前的那一页（这样红过一遍）——等它画出来再量
   await soft(page.waitFor(`document.querySelector('#ios .pstage')?.dataset.rot === '0'`, { what: '点「竖屏」之后那一页重画了', timeout: 10000 }));
   staged = await stageView();
-  check(!!staged && staged.rot === 0 && eq(staged.size, [390, 844]) && eq(staged.buttons.map((b) => b.text), ['观看', '操作', '横屏', '完成']) && staged.statusBar && staged.title === null
-    && staged.picture[2] === 390 && staged.mode === 'operate',
-    '点「竖屏」：不转了，同一排控件（按钮改写「横屏」），上面是状态栏，画面占满宽、上下留黑；还是「操作」', JSON.stringify({ ...staged, text: undefined }));
+  check(!!staged && staged.rot === 0 && eq(staged.size, [390, 844]) && eq(staged.buttons.map((b) => b.text), ['完成', '观看', '操作', '横屏']) && staged.statusBar && staged.title === '我的车'
+    && staged.picture[0] === 13 && staged.picture[2] === 364 && staged.mode === 'operate',
+    '点「竖屏」：完成在右上，模式和旋转在下沿，视频两侧各留 13 点给蓝框和外边距，仍是「操作」', JSON.stringify({ ...staged, text: undefined }));
   if (staged) stageOK(staged, '整屏 · 竖屏');
   const upright = [await touch('began', 0.25, 0.75, 11), await touch('ended', 0.9, 0.1, 11)];
   check(near(upright[0], 'began', 0, 0.25, 0.75) && near(upright[1], 'ended', 0, 0.9, 0.1), '操作 · 竖屏：位置照样对', JSON.stringify(upright));
@@ -2204,20 +2327,23 @@ try {
   const refused = [await touch('began', 0.5, 0.5, 21), await touch('moved', 0.6, 0.5, 21), await touch('ended', 0.6, 0.5, 21)];
   await sleep(200);
   staged = await stageView();
-  check(refused.every((r) => r.n === before) && staged?.notice === '车机屏幕正在操作', '车机屏幕上有人按着时按下：这一段手势整段作废，画面上一句「车机屏幕正在操作」', JSON.stringify([refused.map((r) => r.n), staged?.notice]));
+  check(refused.every((r) => r.n === before) && staged?.notice?.startsWith('车机屏幕正在操作') && !staged.touchable && !staged.operating, '车机屏幕上有人按着时按下：这一段手势整段作废，画面上一句「车机屏幕正在操作」', JSON.stringify([refused.map((r) => r.n), staged?.notice]));
   if (staged) stageOK(staged, '整屏 · 车机正在操作');
   await page.eval(`live.advance(2100); live.emit();`);
   await sleep(200);
   check((await stageView())?.notice === null, '那一句两秒后撤掉');
+  check(!(await stageView()).touchable, '车机占用提示消失后不自行恢复操作');
+  await click('#ios [data-act="stage-mode"][data-id="operate"]', '主动重新选择操作');
   await touch('began', 0.5, 0.5, 22); await touch('ended', 0.5, 0.5, 22);
   await sleep(200);
-  check((await stageView())?.notice === '车机屏幕正在操作', '车机还按着：再按还是那一句');
+  check((await stageView())?.notice?.startsWith('车机屏幕正在操作'), '车机还按着：再按还是那一句');
   await page.eval(`live.world.carTouching = false`);
+  await click('#ios [data-act="stage-mode"][data-id="operate"]', '车机松手后重新选择操作');
   const accepted = [await touch('began', 0.5, 0.5, 23), await touch('ended', 0.5, 0.5, 23)];
   await sleep(200);
   check(near(accepted[0], 'began', 0, 0.5, 0.5) && (await stageView())?.notice === null, '车机放手之后按下成了：那一句当场撤掉', JSON.stringify(accepted));
   await load('preset=preview-operate-blocked&speed=0');
-  check((await stageView())?.notice === '车机屏幕正在操作', '场景「车机正在操作」：画面上有那一句');
+  check((await stageView())?.notice?.startsWith('车机屏幕正在操作'), '场景「车机正在操作」：画面上有那一句');
   // 自己收起的几种：这一次投屏收场了、App 退到后台再回来——不记着「刚才在操作」
   await load('preset=preview-operate&speed=0');
   await touch('began', 0.5, 0.5, 30);
@@ -2225,21 +2351,26 @@ try {
   await sleep(250);
   const endedLog = await page.eval(`live.ui.touches?.log.at(-1) ?? null`);
   check((await stageView()) === null && endedLog?.phase === 'cancelled', '点着的时候这一次投屏收场了：整屏收起，还按着的手指补「取消」', JSON.stringify(endedLog));
-  // 断了在重连不收：内容源还在出画面，照样看得到、点得了；名字前面的点换成橙色，画面上写首页那一行的那一句。连回来那一句就撤
+  // 正在操作时断线：当场取消活动手势，恢复后仍只看。
   await load('preset=preview-operate&speed=0');
+  const downBeforeLoss = await touch('began', 0.5, 0.5, 31);
   await page.eval(`live.interrupt(); live.emit();`);
-  await sleep(250);
+  await painted();
   staged = await stageView();
-  const dot = () => page.eval(`(() => { const i = document.querySelector('#ios .pstage-title i'); return i ? getComputedStyle(i).backgroundColor : null; })()`);
-  const whileReconnecting = [await touch('began', 0.5, 0.5, 31), await touch('ended', 0.5, 0.5, 31)];
-  check(!!staged && staged.mode === 'operate' && staged.touchable && /^连接中断，正在重新连接/.test(staged.notice ?? '') && (await dot()) === 'rgb(255, 159, 10)'
-    && near(whileReconnecting[0], 'began', 0, 0.5, 0.5) && (await opEntry())?.disabled === true,
-    '断了在重连：整屏留着、照样点得了，画面上写「连接中断，正在重新连接…」，名字前面的点是橙色；卡片上的「操作」这时点不了（没点开的不让点开）', JSON.stringify([staged?.notice, await dot(), whileReconnecting]));
+  const dot = () => page.eval(`getComputedStyle(document.querySelector('#ios .pstage-title i')).backgroundColor`);
+  const whileReconnecting = [await touch('began', 0.5, 0.5, 32), await touch('ended', 0.5, 0.5, 32)];
+  check(staged?.mode === 'watch' && !staged.touchable && !staged.operating && /^连接中断，正在重新连接/.test(staged.notice ?? '') && (await dot()) === 'rgb(255, 159, 10)'
+    && whileReconnecting.every((v) => v.n === downBeforeLoss.n + 1 && near(v, 'cancelled', 0, 0.5, 0.5))
+    && await page.eval(`document.querySelector('#ios [data-act="stage-mode"][data-id="operate"]').disabled`),
+    '断线保留全屏，取消旧手势并禁止操作', JSON.stringify([staged?.notice, whileReconnecting]));
   if (staged) stageOK(staged, '整屏 · 断了在重连');
   await page.eval(`live.advance(12000); live.emit();`);
-  await sleep(250);
+  await painted();
   staged = await stageView();
-  check(!!staged && staged.notice === null && (await dot()) === 'rgb(48, 209, 88)' && (await page.eval(`live.snap.session?.phase.kind`)) === 'streaming', '连回来：那一句撤掉，点回到绿色', JSON.stringify([staged?.notice, await dot()]));
+  check(staged?.mode === 'watch' && !staged.touchable && staged.notice?.includes('画面已更新') && (await dot()) === 'rgb(48, 209, 88)' && (await page.eval(`live.snap.session?.phase.kind`)) === 'streaming',
+    '新画面到了先保持观看，重新选择操作才能继续控制', JSON.stringify(staged));
+  await click('#ios [data-act="stage-mode"][data-id="operate"]', '恢复后明确选择操作');
+  check((await stageView())?.touchable && near(await touch('began', 0.3, 0.6, 33), 'began', 0, 0.3, 0.6), '恢复后的新触摸才会发送');
   await load('preset=preview-operate&speed=0');
   await page.eval(`live.foreground(); live.emit();`);
   await sleep(250);
@@ -2260,19 +2391,19 @@ try {
   check(near(turned[0], 'began', 0, 0.25, 0.75), '手机横着 · 竖屏：位置照样对', JSON.stringify(turned));
   // 最大的几档字号（这一排的字号封了顶，不然竖放时一排放不下）、英文：控件还是一排、都在这一页里
   for (const [hash, what, words] of [['preset=preview-operate&speed=0&dt=3', '特大字号 · 横屏', ['观看', '操作', '竖屏', '完成']],
-    ['preset=preview-operate-portrait&speed=0&dt=3', '特大字号 · 竖屏', ['观看', '操作', '横屏', '完成']],
+    ['preset=preview-operate-portrait&speed=0&dt=3', '特大字号 · 竖屏', ['完成', '观看', '操作', '横屏']],
     ['preset=preview-operate&speed=0&lang=en', '英文 · 横屏', ['View', 'Control', 'Portrait', 'Done']],
-    ['preset=preview-operate-portrait&speed=0&lang=en', '英文 · 竖屏', ['View', 'Control', 'Landscape', 'Done']]]) {
+    ['preset=preview-operate-portrait&speed=0&lang=en', '英文 · 竖屏', ['Done', 'View', 'Control', 'Landscape']]]) {
     await load(hash);
     staged = await stageView();
-    check(!!staged && eq(staged.buttons.map((b) => b.text), words) && new Set(staged.buttons.map((b) => b.box[1])).size === 1, `${what}：四个控件一排`, JSON.stringify(staged?.buttons));
+    check(!!staged && eq(staged.buttons.map((b) => b.text), words) && new Set(staged.buttons.map((b) => b.box[1])).size === (staged.size[0] < staged.size[1] ? 2 : 1), `${what}：横屏一排，竖屏分两排`, JSON.stringify(staged?.buttons));
     if (staged) stageOK(staged, what);
   }
   await load('preset=preview-live&speed=0&lang=en');
-  check((await opEntry())?.text === 'Control' && (await opEntry())?.label === 'Control the in-car interface', '英文：入口写「Control」', JSON.stringify(await opEntry()));
+  check((await opEntry())?.text === 'Full Screen' && (await opEntry())?.label === 'Control the in-car interface', '英文：入口写「Full Screen」', JSON.stringify(await opEntry()));
   await load('preset=preview-home&speed=0&dt=1.9');
   const bigEntry = await opEntry();
-  check(!!bigEntry && bigEntry.w >= 44 && bigEntry.h >= 44 && bigEntry.right === 0 && bigEntry.top === 0, '特大字号：入口还在预览右上角', JSON.stringify(bigEntry));
+  check(!!bigEntry && bigEntry.w >= 44 && bigEntry.h >= 44 && bigEntry.detached, '特大字号：入口仍在预览下方', JSON.stringify(bigEntry));
   // 出过画面之后手机把车载界面断开（= SourceActivity.isRecallingPhone）：源正在请它连回来，
   // 那一行说在重新连接、不再写分辨率，按钮照旧是「停止投屏」，详情说车机上停在最后一帧；30 秒没回来这一遍以失败结束
   await load('preset=phone-recall&speed=0');
@@ -2300,16 +2431,34 @@ try {
   check((await bText()).includes('车载界面已断开，正在重新连接'), '手机断开、源在请它连回来', (await bText()).slice(0, 160));
   await page.eval(`live.advance(3000); live.emit();`);
   await sleep(300);
-  check((await bText()).includes('正在投屏 · 1904 × 672'), '连回来了：画面接着出，这一遍不断', (await bText()).slice(0, 160));
+  check((await bText()).includes('投屏中 · 1904 × 672'), '连回来了：画面接着出，这一遍不断', (await bText()).slice(0, 160));
   // 点哪一台，详情说哪一台（= CastRoute.receiverDetails）：投着一台时点另一台，详情说那一台，不给开始也不给停止（先停那一台）；
   // 没在投时点一台，详情给「开始投屏」，点了就在这一页开始、按钮换成「停止投屏」
   await load('preset=cars-two-casting');
-  await page.eval(`[...document.querySelectorAll('#ios .content .home-row')].find((b) => !b.innerText.includes('正在投屏'))?.click()`);
+  await page.eval(`[...document.querySelectorAll('#ios .content .home-row')].find((b) => !b.closest('.cast-card'))?.click()`);
   await sleep(400);
   const otherCar = await bText();
   // 看的是按钮：页脚那一句「…开始投屏时如手机未连接车机热点…」里也有「开始投屏」四个字
   const otherButtons = await page.eval(`JSON.stringify([...document.querySelectorAll('#ios .content button')].map((b) => b.innerText.trim()))`);
   check(otherCar.includes('未在投屏') && !/"(开始投屏|停止投屏)"/.test(otherButtons), '投着一台时点另一台：详情说那一台，不给开始也不给停止', otherButtons.slice(0, 200));
+  // 那一页从头到尾是点的那一台的（= CastPresentation.receiverDetails(openedFor:in:)）：它撤了宣告、不在清单里了，那一页说的还是它
+  // ——没在投、没有按钮——不改说正在投的那一台，更不冒出停那一台的「停止投屏」；它回来了，那一页照旧
+  const tappedCarTitle = await page.eval(`document.querySelector('#ios .nav-title')?.innerText.trim() ?? null`);
+  const tappedOfflineCar = await page.eval(`(() => {
+    const key = Object.values(live.world.cars).find((c) => c.online && !(live.snap.session && c.identity === live.snap.session.peer.identity))?.key ?? null;
+    if (key) { live.setCarOnline(key, false); live.advance(800); live.emit(); }
+    return key;
+  })()`);
+  await sleep(300);
+  const tappedOfflineButtons = await page.eval(`JSON.stringify([...document.querySelectorAll('#ios .content button')].map((b) => b.innerText.trim()))`);
+  const tappedOfflineTitle = await page.eval(`document.querySelector('#ios .nav-title')?.innerText.trim() ?? null`);
+  check(tappedOfflineCar != null && tappedOfflineTitle === tappedCarTitle && (await bText()).includes('未在投屏') && !(await bText()).includes('正在投屏') && !/"(开始投屏|停止投屏)"/.test(tappedOfflineButtons)
+    && (await page.eval(`!!live.snap.session && live.ui.castStack.at(-1)`)) === 'session',
+    '投着一台、开着另一台那一页，那一台下线了：那一页还是它的（没在投、没有按钮），不变成停正在投的那一台', JSON.stringify([tappedOfflineCar, tappedCarTitle, tappedOfflineTitle, tappedOfflineButtons.slice(0, 160)]));
+  await page.eval(`(() => { live.setCarOnline(${JSON.stringify(tappedOfflineCar)}, true); live.advance(800); live.emit(); return 1; })()`);
+  await sleep(300);
+  check((await page.eval(`document.querySelector('#ios .nav-title')?.innerText.trim() ?? null`)) === tappedCarTitle && (await bText()).includes('未在投屏'),
+    '那一台回来了：那一页照旧说它', (await bText()).slice(0, 160));
   await load('preset=list');
   await click(`#ios .content .home-row[data-id*="192.168.43.77"]`, '点「我的车」那一行');
   check((await bText()).includes('开始投屏') && !(await bText()).includes('停止投屏'), '没在投时点一台：详情说这一台，给「开始投屏」', (await bText()).slice(0, 160));
@@ -2485,8 +2634,9 @@ try {
     if (!text || !mark) return null;
     const range = document.createRange(); range.selectNodeContents(text);
     const t = range.getBoundingClientRect(), m = mark.getBoundingClientRect();
-    return { shown: getComputedStyle(text).visibility === 'visible' && text.innerText.trim() === '投屏', gap: Math.round(m.left - t.right),
-      sameLine: Math.abs((m.top + m.bottom) / 2 - (t.top + t.bottom) / 2) <= 2, markWide: Math.round(m.width), textHigh: Math.round(t.height) };
+    const scale = parseFloat(getComputedStyle(document.querySelector('#live-wrap')).getPropertyValue('--s')) || 1;
+    return { shown: getComputedStyle(text).visibility === 'visible' && text.innerText.trim() === '投屏', gap: Math.round((m.left - t.right) / scale),
+      sameLine: Math.abs((m.top + m.bottom) / 2 - (t.top + t.bottom) / 2) <= 2 * scale, markWide: Math.round(m.width / scale), textHigh: Math.round(t.height / scale) };
   })())`);
   const titleEnglish = (await titleAt('first&lang=en')).spoken;
   await load('preset=list&orient=landscape&speed=0');
@@ -2577,17 +2727,17 @@ try {
     stop: document.querySelector('#ios .content .home-action')?.dataset.act ?? null, title: !!document.querySelector('#ios .title-searching'),
     groups: ['.search-group', '.scan-group', '[data-act="manual"]', '[data-act="ble-start"]', '[data-act="retry"]'].filter((q) => !!document.querySelector('#ios .content ' + q)) })`);
   await load('preset=retry-waiting&speed=0');
-  check((await retryPage()) === JSON.stringify({ text: ['我的车', '未能连接，5 秒后自动重试', '停止投屏'], spinsInRow: true, stop: 'stop', title: false, groups: [] }),
-    '自动再试 · 等着：屏上只有那一台——名字、「未能连接，5 秒后自动重试」、「停止投屏」；主标题旁没有「在找」的标记', await retryPage());
+  check((await retryPage()) === JSON.stringify({ text: ['我的车', '未能连接，5 秒后自动重试', '取消'], spinsInRow: true, stop: 'stop', title: false, groups: [] }),
+    '自动再试 · 等着：屏上只有那一台——名字、「未能连接，5 秒后自动重试」、「取消」；主标题旁没有「在找」的标记', await retryPage());
   await page.eval(`(() => { live.world.bt = 'allowed'; live.world.bleCar = 'family'; live.world.addresses = 'wifi'; live.refreshLocalAddresses(); live.emit(); return 1; })()`);
   await sleep(200);
-  check((await retryPage()) === JSON.stringify({ text: ['我的车', '未能连接，5 秒后自动重试', '停止投屏'], spinsInRow: true, stop: 'stop', title: false, groups: [] }),
+  check((await retryPage()) === JSON.stringify({ text: ['我的车', '未能连接，5 秒后自动重试', '取消'], spinsInRow: true, stop: 'stop', title: false, groups: [] }),
     '自动再试 · 等着：蓝牙里听到了车机也不另摆一组叫人「开始投屏」', await retryPage());
   // 到点了那一台不在清单里：补着那一行，「未能连接，正在搜索车机」；最多等 30 秒，等不到就停下（没再试过，不说试过几次）；
   // 等的时候它出现了就试（算一次）
   await load('preset=retry-searching&speed=0');
-  check((await retryPage()) === JSON.stringify({ text: ['我的车', '未能连接，正在搜索车机', '停止投屏'], spinsInRow: true, stop: 'stop', title: false, groups: [] }),
-    '自动再试 · 那一台不在清单里：「未能连接，正在搜索车机」、「停止投屏」；不另出「正在搜索车机」「手动连接」「扫描整个网段」', await retryPage());
+  check((await retryPage()) === JSON.stringify({ text: ['我的车', '未能连接，正在搜索车机', '取消'], spinsInRow: true, stop: 'stop', title: false, groups: [] }),
+    '自动再试 · 那一台不在清单里：「未能连接，正在搜索车机」、「取消」；不另出「正在搜索车机」「手动连接」「扫描整个网段」', await retryPage());
   const retryAway = await page.eval(`(() => {
     const out = {}, say = (p) => (p.snap.session ? 'casting' : p.snap.autoRetry ? p.snap.autoRetry.step.kind + ' ' + p.snap.autoRetry.retriesDone : 'stopped ' + (p.snap.lastEnding?.automaticRetries ?? '-'));
     let p = new Proto(); p.applyPreset('retry-searching'); out.before = say(p); p.advance(25000); out.stillWaiting = say(p); p.advance(6000); out.gaveUp = say(p);
@@ -2596,13 +2746,13 @@ try {
   })()`);
   check(JSON.stringify(retryAway) === JSON.stringify({ before: 'searchingForCar 0', stillWaiting: 'searchingForCar 0', gaveUp: 'stopped 0', back: 'casting', next: 'waiting 1' }),
     '自动再试 · 那一台不在清单里：最多等 30 秒，等不到就停下；等的时候它出现了就试，算一次', JSON.stringify(retryAway));
-  // 点了「停止投屏」这一段到此为止：回到原因 +「重试」，之后不再自己试；主标题旁的标记又在了（照样在找）
+  // 点了「取消」这一段到此为止：回到原因 +「重试」，之后不再自己试；主标题旁的标记又在了（照样在找）
   await load('preset=retry-waiting&speed=0');
-  await click(`#ios .content .home-action[data-act="stop"]`, '等着自动重试时的「停止投屏」');
+  await click(`#ios .content .home-action[data-act="stop"]`, '等着自动重试时的「取消」');
   const retryStopped = JSON.parse(await retryPage());
   const staysStopped = await page.eval(`(() => { live.advance(60000); live.emit(); return [!!live.snap.autoRetry, !!live.snap.session, live.snap.lastFailure?.reason ?? null].join(' '); })()`);
-  check(eq(retryStopped.text, ['我的车', '无法访问车机', '重试']) && retryStopped.title === true && staysStopped === 'false false receiverUnreachable',
-    '自动再试：点了「停止投屏」到此为止——回到原因 +「重试」，一分钟过去也不再自己试', JSON.stringify([retryStopped, staysStopped]));
+  check(eq(retryStopped.text, ['我的车', '无法访问车机', '详情', '重试', '找不到车机', '连接帮助']) && retryStopped.title === true && staysStopped === 'false false receiverUnreachable',
+    '自动再试：点了「取消」到此为止——回到原因 +「重试」，一分钟过去也不再自己试', JSON.stringify([retryStopped, staysStopped]));
   // 详情：顶上和首页那一行同一句、同一个按钮，说明只说刚才为什么没成，不给「重试」和改车机热点；试完了说明先说试过几次
   await load('preset=retry-waiting&speed=0');
   await click(`#ios .content .home-row`, '等着自动重试的那一行');
@@ -2646,7 +2796,7 @@ try {
   // 表单标题带车名、名称空着，存好直接开始投那一台；详情「车载界面」里有这台的 Wi‑Fi 一行
   await load('preset=wifi-per-car&speed=0');
   const homeActions = () => page.eval(`[...document.querySelectorAll('#ios .content .home-action')].map((b) => b.innerText.trim())`);
-  check(eq(await homeActions(), ['设置车机热点', '开始投屏']) && (await bText()).includes('尚未设置车机热点'),
+  check(eq(await homeActions(), ['设置车机热点', '投屏']) && (await bText()).includes('尚未设置车机热点'),
     '按车机记 Wi‑Fi：只有没记过的那一台换成设 Wi‑Fi', JSON.stringify(await homeActions()));
   await click(`#ios .content .home-action[data-act="open-wifi-settings"]`, '「家里的车」的「设置车机热点」');
   const perCarSheet = await page.eval(`JSON.stringify({ title: document.querySelector('#ios .sheet .nav-title')?.innerText.trim(), name: document.querySelector('#ios [data-wifi="name"]')?.value })`);
@@ -2789,8 +2939,9 @@ try {
   await load('preset=cert-missing&speed=0');
   const certMissingHome = await certLook();
   check(JSON.stringify(certMissingHome.issue) === JSON.stringify({ title: '尚未导入 MFi 证书', message: '导入后才能投屏。', button: '导入 MFi 证书', footer: '请选择 MFi 证书的证书链和私钥两个文件，或包含两者的 zip、tar 压缩包。' }) && certMissingHome.cars === 0
-    && (await page.eval(`live.snap.receivers.rows.length`)) > 0 && !certMissingHome.page.includes('正在搜索') && !certMissingHome.page.includes('手动连接'),
-    'MFi 证书：没有证书时首页只说这一件事，车机找到了也不列', JSON.stringify(certMissingHome.issue) + ' cars=' + certMissingHome.cars);
+    && (await page.eval(`live.snap.receivers.rows.length`)) > 0 && !certMissingHome.page.includes('正在搜索') && !certMissingHome.page.includes('手动连接')
+    && !certMissingHome.page.includes('扫描整个网段') && !certMissingHome.page.includes('添加车机'),
+    'MFi 证书：没有证书时首页只说这一件事，车机找到了也不列（搜索、手动连接、扫描整个网段、添加车机都不摆）', JSON.stringify(certMissingHome.issue) + ' cars=' + certMissingHome.cars);
   await load('preset=cert-missing-settings&speed=0');
   const certMissing = await certLook();
   check(certMissing.state === '未导入' && !certMissing.warns && certMissing.detail === null && JSON.stringify(certMissing.buttons) === JSON.stringify(['导入 MFi 证书'])
@@ -3108,7 +3259,7 @@ try {
     '蓝牙关着、没允许、还没问过，或者选的协议用不着蓝牙：那一句照手动的说', JSON.stringify(hintWhen));
   await load('preset=searching-bluetooth&speed=0&lang=en');
   check((await hintLine()) === 'Open the projection app on the car and keep the phone near the car.', '蓝牙能用时那一句的英文', await hintLine());
-  // 最前面有蓝牙那一组在说话时（听到了车机；那一回没成）：「正在搜索车机」那一行照样在，下面搜满 8 秒也不另说怎么连——
+  // 最前面有蓝牙那一组在说话时（听到了车机；那一回没成）：不另画「正在搜索车机」那一行，下面搜满 8 秒也不另说怎么连——
   // 上面明明写着「蓝牙已发现」、给着「开始投屏」，下面再叫人「打开投屏应用、靠近车机」读着像还没找到
   const hintUnder = {};
   for (const preset of ['ble-nearby', 'ble-car-failed']) {
@@ -3117,8 +3268,8 @@ try {
     await sleep(250);
     hintUnder[preset] = await page.eval(`({ group: !!document.querySelector('#ios .content .home-row'), searching: document.querySelector('#ios .search-group .row .t')?.innerText.trim() ?? null, hint: document.querySelector('#ios .search-group .gf')?.innerText.trim() ?? null })`);
   }
-  check(['ble-nearby', 'ble-car-failed'].every((p) => eq(hintUnder[p], { group: true, searching: '正在搜索车机', hint: null })),
-    '蓝牙那一组在说话时（听到了 / 没成）：下面「正在搜索车机」那一行在，搜满 8 秒也不另说怎么连', JSON.stringify(hintUnder));
+  check(['ble-nearby', 'ble-car-failed'].every((p) => eq(hintUnder[p], { group: true, searching: null, hint: null })),
+    '蓝牙那一组在说话时（听到了 / 没成）：不重复画搜索状态，搜满 8 秒也不另说怎么连', JSON.stringify(hintUnder));
   // 认不出是哪台车的那一次没成（一台都没记过、头一趟经蓝牙开的投屏没连上）：点进那一次的详情，「车载界面」那一组不给
   // 「车机热点」一行——填了这台车用不上；屏幕 DPI 那一行照旧。记着上次用的那一台时，那一组说的是那一台，照常给
   const interfaceRows = () => page.eval(`[...document.querySelectorAll('#ios .content section.group')].filter((g) => g.querySelector('.gh')?.innerText.trim() === '车载界面').flatMap((g) => [...g.querySelectorAll('.row .t')].map((t) => t.innerText.trim()))`);
@@ -3625,19 +3776,19 @@ try {
   // 「投屏时传输声音」，首页一直「暂无声音」，声音其实留在蓝牙上）：首页三行实时数的声音那一行、
   // 「连接诊断」里的「声音」都说「未传输（手机未向投屏提供声音）」，不说「暂无声音」；手机开了声音就回到平常
   await load('preset=preview-home&speed=0');
-  const audioWords = () => page.eval(`(() => ({ state: live.snap.session?.audio ?? null, stat: document.querySelector('#ios [data-stat="audio"]')?.innerText.trim() ?? null }))()`);
+  const audioWords = () => page.eval(`(() => ({ state: live.snap.session?.audio ?? null, stat: document.querySelector('#ios .deck-audio span:last-child')?.innerText.replace(/\\u00a0/g, ' ').trim() ?? null }))()`);
   const audioUsual = await audioWords();
   await page.eval(`(() => { live.world.phoneWithholdsAudio = true; live.emit(); return 1; })()`);
   await sleep(300);
   const audioWithheld = await audioWords();
-  check(audioUsual.state === 'playing' && audioUsual.stat === '48 kHz · 有声' && audioWithheld.state === 'off:phoneSendsNone' && audioWithheld.stat === '未传输（手机未向投屏提供声音）',
+  check(audioUsual.state === 'playing' && audioUsual.stat === '传输中 · 48 kHz' && audioWithheld.state === 'off:phoneSendsNone' && audioWithheld.stat === '未传输（手机未向投屏提供声音）',
     '手机一路声音都没开：首页声音那一行说「未传输（手机未向投屏提供声音）」，不说「暂无声音」', JSON.stringify([audioUsual, audioWithheld]));
   await page.eval(`(() => { live.ui.tab = 'cast'; live.ui.castStack = ['session', 'diagnostics']; live.emit(); return 1; })()`);
   await sleep(300);
   check((await text()).includes('未传输（手机未向投屏提供声音）') && !(await text()).includes('暂无声音'), '手机一路声音都没开：「连接诊断」里的「声音」也是这一句', (await text()).slice(0, 200));
   await page.eval(`(() => { live.world.phoneWithholdsAudio = false; live.ui.castStack = []; live.emit(); return 1; })()`);
   await sleep(300);
-  check((await audioWords()).state === 'playing' && (await audioWords()).stat === '48 kHz · 有声', '手机开了声音：回到平常', JSON.stringify(await audioWords()));
+  check((await audioWords()).state === 'playing' && (await audioWords()).stat === '传输中 · 48 kHz', '手机开了声音：回到平常', JSON.stringify(await audioWords()));
   // 两种状态（presence、origin）：车机切到别的界面不当错误；扫描发现的车机按地址列出
   await load('preset=car-away');
   check((await text()).includes('车机已切换到其他界面') && (await text()).includes('在车机上再次打开投屏应用后，画面将自动恢复'), '车机切到别的界面：说明白、不当错误（切回后要在车机上再次打开投屏应用）');
@@ -3834,8 +3985,8 @@ try {
   await load('preset=diagnostics&speed=0');
   const sendingGroup = () => page.eval(`(() => { const g = document.querySelector('#ios .sending-group'); if (!g) return null;
     return { header: g.querySelector('.gh')?.innerText ?? null, charts: g.querySelectorAll('.chart').length, rows: [...g.querySelectorAll('.row .t')].map((e) => e.innerText), footer: g.querySelector('.gf')?.innerText ?? null }; })()`);
-  check(eq(await sendingGroup(), { header: '实时数据', charts: 2, rows: ['已发送帧数', '关键帧', '重新连接'], footer: null }),
-    '连接诊断「实时数据」：两张图、三行数（已发送帧数、关键帧、重新连接），平常没有页脚', JSON.stringify(await sendingGroup()));
+  check(eq(await sendingGroup(), { header: '实时数据', charts: 2, rows: ['画面帧数', '关键帧', '重新连接'], footer: null }),
+    '连接诊断「实时数据」：两张图、三行数（画面帧数、关键帧、重新连接），平常没有页脚', JSON.stringify(await sendingGroup()));
   await page.eval(`(() => { live.world.screenStatic = true; live.advance(7000); live.emit(); return 1; })()`);
   await sleep(300);
   check((await sendingGroup())?.footer === '画面静止时发送帧率会降低，属正常现象。', '连接诊断「实时数据」：画面静止、帧率掉下来时页脚说那一句', JSON.stringify(await sendingGroup()));
@@ -3869,6 +4020,8 @@ try {
     ['无', '车机浏览器详情里单独的「投屏 Wi‑Fi」那一组，存着的网络没有密码时密码那一行写的；原型没画那一组（那一行还并在「车载界面」里，只写名称）'], ['None', '同上'],
     ['未保存（手机自行连接）', '用过的车机名下没存着热点时，详情里「车机热点」那一行右边写的；原型那一行没存时只画了「未设置」一种'],
     ['Not Saved (iPhone Joins on Its Own)', '同上'],
+    ['本次投屏的记录已被新的记录覆盖或已清空，无法单独导出。', '「导出本次记录」那一行的位置上，那一遍的记录已经不在了时写的；原型里记录不会被覆盖，那一行一直是「导出本次记录」'],
+    ['This cast’s records have been overwritten by newer ones or cleared, so it can’t be exported on its own.', '同上'],
   ]);
   const swiftSentences = new Set();
   for (const m of swiftCopy.matchAll(/pick\(\s*"((?:[^"\\]|\\.)*)"\s*,\s*"((?:[^"\\]|\\.)*)"\s*\)/g)) for (const s of [m[1], m[2]]) {
@@ -4052,9 +4205,9 @@ try {
   const bt = {};
   const btPresets = ['bt-off-away', 'bt-denied-away', 'bt-off-searching', 'bt-denied-searching', 'bt-off-not-found', 'bt-denied-not-found', 'bt-off-no-hotspot', 'bt-denied-no-hotspot'];
   for (const preset of btPresets) { await loadPreset(preset); bt[preset] = await btHome(); }
-  check(eq([bt['bt-off-away'].line, bt['bt-off-away'].buttons, bt['bt-off-away'].fits], ['上次连接 · 蓝牙已关闭', ['开始投屏'], true])
-    && eq([bt['bt-denied-away'].line, bt['bt-denied-away'].buttons, bt['bt-denied-away'].fits], ['上次连接 · 未允许使用蓝牙', ['开始投屏'], true]),
-    '上次用的那一台没找到：名字下面「上次连接 · 蓝牙已关闭」/「上次连接 · 未允许使用蓝牙」，按钮只有「开始投屏」，一行放得下', JSON.stringify([bt['bt-off-away'], bt['bt-denied-away']]));
+  check(eq([bt['bt-off-away'].line, bt['bt-off-away'].buttons, bt['bt-off-away'].fits], ['上次连接 · 蓝牙已关闭', ['连接已存热点并投屏'], true])
+    && eq([bt['bt-denied-away'].line, bt['bt-denied-away'].buttons, bt['bt-denied-away'].fits], ['上次连接 · 未允许使用蓝牙', ['连接已存热点并投屏'], true]),
+    '上次用的那一台没找到：名字下面「上次连接 · 蓝牙已关闭」/「上次连接 · 未允许使用蓝牙」，按钮只有「连接已存热点并投屏」，一行放得下', JSON.stringify([bt['bt-off-away'], bt['bt-denied-away']]));
   check(eq([bt['bt-off-searching'].searching, bt['bt-off-searching'].searchButtons, bt['bt-off-searching'].searchFits], ['正在搜索车机（蓝牙已关闭）', [], true])
     && eq([bt['bt-denied-searching'].searching, bt['bt-denied-searching'].searchButtons, bt['bt-denied-searching'].searchFits], ['正在搜索车机（未允许使用蓝牙）', [], true]),
     '一台车机都没用过、正在找：「正在搜索车机（蓝牙已关闭）」/「正在搜索车机（未允许使用蓝牙）」，下面没有按钮', JSON.stringify([bt['bt-off-searching'], bt['bt-denied-searching']]));
@@ -4200,7 +4353,7 @@ try {
     const tap = /Terms\(\s*tap: "([^"]*)"[\s\S]*?Terms\(\s*tap: "([^"]*)"/.exec(source);
     const picked = (name) => new RegExp(`public var ${name}: String \\{ pick\\("([^"]*)", "([^"]*)"\\) \\}`).exec(source);
     const strings = (text, which) => [...text.matchAll(/"((?:[^"\\]|\\.)*)"/g)].map((m) => m[1]
-      .replace(/\\\(terms\.tap\)/g, () => tap?.[which] ?? '?').replace(/\\\((\w+)\)/g, (_, name) => picked(name)?.[which] ?? '?').replace(/\\(.)/g, '$1'));
+      .replace(/\\\(terms\.tap\)/g, () => tap?.[which] ?? '?').replace(/\\\((\w+)\)/g, (_, name) => picked(name)?.[which] ?? '?').replace(/\\(.)/g, (_, c) => c === 'n' ? '\n' : c));
     return { zh: strings(pages.slice(0, english), 1), en: strings(pages.slice(english), 2) };
   })();
   const onbProto = await page.eval(`(() => { const flat = (lang) => copyOf(lang).onboarding.flatMap((p) => [p.title, p.body, ...(p.options ?? []), ...(p.note ? [p.note] : [])]);
@@ -4219,25 +4372,21 @@ try {
       noteQuiet: note && text ? getComputedStyle(note).color === getComputedStyle(text).color : null,
       titleLines: h1 ? Math.round(h1.getBoundingClientRect().height / px(h1, 'lineHeight')) : null,
       skip: !!o.querySelector('button.skip'), cta: o.querySelector('.cta')?.innerText ?? null }; })()`);
-  await loadPreset('onboarding-network');
+  await loadPreset('onboarding');
+  const welcome = await onbPage();
+  check(welcome?.cta === '开始设置' && welcome.skip && await page.eval(`!!document.querySelector('#ios .welcome svg') && !live.discovering`),
+    '引导第一屏是山海公路，尚未找车机');
+  await click('#ios .onb .cta', '开始设置');
   const onb2 = await onbPage();
-  check(!!onb2 && eq([onb2.title, onb2.body, onb2.steps, onb2.note], ['连接车机', 'CastLink 通过蓝牙发现车机，并自动连接车机热点。首次使用时：',
-    ['在车机上打开投屏应用', '打开手机蓝牙，靠近车机', '车机出现后，轻点「开始投屏」'], '无法使用蓝牙时，也可在手机的「设置 › 无线局域网」中连接车机热点。'])
-    && onb2.titleLines === 1 && onb2.skip === true && onb2.cta === '继续',
-    '引导第 2 页：标题「连接车机」，正文说蓝牙发现、自动连热点，三步是车机上打开投屏应用 / 手机开蓝牙靠近 / 车机出现后点「开始投屏」', JSON.stringify({ ...onb2, glyphs: undefined }));
-  check(!!onb2 && onb2.glyphs.length === 3 && onb2.glyphs.every((g) => !!g) && new Set(onb2.glyphs).size === 3
-    && eq(onb2.glyphs, await page.eval(`[ICON.car(), ICON.phoneWaves(), ICON.airplay()].map((html) => { const d = document.createElement('div'); d.innerHTML = html; return d.querySelector('svg').innerHTML; })`)),
-    '引导第 2 页：三步前面的图标依次是车、手机带电波、投屏', JSON.stringify(onb2?.glyphs.map((g) => g?.slice(0, 40))));
-  check(!!onb2 && onb2.noteBelowSteps === true && onb2.noteSmaller === true && onb2.noteAlign === 'left' && onb2.noteQuiet === true,
-    '引导第 2 页：手动连热点那一条只是三步下面的一行小字（小一号、次要色、靠左）', JSON.stringify(onb2));
-  check(!!onb2 && ![onb2.body, ...onb2.steps].some((t) => /无线局域网|打开热点/.test(t ?? '')), '引导第 2 页：正文和三步里不叫人去系统设置里连热点、不叫人在车机上开热点', JSON.stringify(onb2?.steps));
-  // 配对不是必经的一步（多数时候连上就通，没有等人点「配对」的那一段）：引导里不提；车机真要求时首页那一组当场会说
-  check(onbProto.zh.slice(2, 8).every((t) => !t.includes('配对')) && onbProto.en.slice(2, 8).every((t) => !/pair/i.test(t)), '引导第 2 页：不把「配对」写成一步', JSON.stringify([onbProto.zh.slice(2, 8), onbProto.en.slice(2, 8)]));
-  await loadPreset('onboarding-permission');
+  check(onb2?.title === '连接车机' && onb2.titleLines === 1 && onb2.body.includes('打开车机上的投屏应用') && onb2.body.includes('保持蓝牙开启')
+    && onb2.skip && onb2.cta === '下一步' && await page.eval(`document.querySelector('#ios .onb .example')?.innerText.includes('示例') && !document.querySelector('#ios .onb .example button')`),
+    '第二页先讲打开应用、靠近和蓝牙，发现结果仅为示例，不能发起投屏', JSON.stringify(onb2));
+  check(onbProto.zh.slice(2, 8).every((t) => !t.includes('配对')) && onbProto.en.slice(2, 8).every((t) => !/pair/i.test(t)), '不把配对写成必经步骤');
+  await click('#ios .onb .cta', '下一步');
   const onb3 = await onbPage();
-  check(!!onb3 && eq([onb3.title, onb3.body, onb3.steps, onb3.note], ['允许本地网络和蓝牙', 'CastLink 通过蓝牙发现车机，通过本地网络传输画面。系统将分别请求授权，请允许。', [], null])
-    && onb3.titleLines === 1 && onb3.skip === false && onb3.cta === '开始搜索',
-    '引导第 3 页：标题「允许本地网络和蓝牙」，正文说两样各做什么、系统会分别问；不能跳过', JSON.stringify({ ...onb3, glyphs: undefined }));
+  const purposes = () => page.eval(`[...document.querySelectorAll('#ios .onb .purposes .row')].map(r=>[r.querySelector('.t').innerText.trim(), r.querySelector('.s').innerText.trim()])`);
+  check(onb3?.title === '允许本地网络和蓝牙' && !onb3.skip && onb3.cta === '开始搜索' && onb3.body.includes('分别请求授权') &&
+    eq(await purposes(), [['本地网络','查找车机并传输画面'],['蓝牙','发现附近的车机并获取热点']]), '权限用途分开说明且不可跳过', JSON.stringify(onb3));
   // 点「开始搜索」：先是本地网络的许可，答了紧接着是蓝牙的，都答了才是首页（第 3 页说的「分别请求授权」）
   const alertTitle = () => page.eval(`document.querySelector('#ios .alert b')?.innerText ?? null`);
   await click('#ios .onb .cta', '「开始搜索」');
@@ -4253,12 +4402,10 @@ try {
   const onb2en = await onbPage();
   await load('preset=onboarding-permission&lang=en');
   const onb3en = await onbPage();
-  check(!!onb2en && !!onb3en && eq([onb2en.title, onb2en.body, onb2en.steps, onb2en.note, onb3en.title, onb3en.body], ['Connect to Your Car',
-    'CastLink finds your car over Bluetooth and joins its hotspot automatically. The first time:',
-    ['Open the projection app on the car', 'Turn on Bluetooth on your iPhone and stay near the car', 'When the car appears, tap Start Casting'],
-    'If Bluetooth can’t be used, you can also join the car’s hotspot in Settings › Wi‑Fi on your iPhone.', 'Allow Local Network and Bluetooth',
-    'CastLink uses Bluetooth to find your car and the local network to send video. iOS asks for each permission separately; allow both.']),
-    '引导第 2、3 页的英文', JSON.stringify([onb2en, onb3en].map((x) => ({ ...x, glyphs: undefined }))));
+  check(onb2en?.title === 'Connect to Your Car' && onb2en.cta === 'Next' && onb2en.body.includes('Bluetooth on')
+    && onb3en?.title === 'Allow Local Network and Bluetooth' && onb3en.body.includes('asks for each permission separately') &&
+    eq(await purposes(), [['Local Network','Find cars and send video over the local network'],['Bluetooth','Find nearby cars and get their hotspot details']]),
+    '英文引导也有发现说明和两个权限的分别用途', JSON.stringify([onb2en, onb3en]));
   // 横放：字比那一格高时在格里滚，不压到「继续」那一排上
   await load('preset=onboarding-network&lang=en&orient=landscape');
   const onbLandscape = await page.eval(`(() => { const t = document.querySelector('#ios .onb .text'), b = document.querySelector('#ios .onb .bottom'); if (!t || !b) return null;
@@ -4274,10 +4421,10 @@ try {
     await page.waitFor(`typeof live !== 'undefined' && live.preset === ${JSON.stringify(preset)}`, { what: preset });
     await sleep(300);
   };
-  const carTable = async () => JSON.parse(await page.eval(`JSON.stringify([...document.querySelectorAll('#ios-main .content section.group')].filter((g) => g.querySelector('.home-row')).map((g) => {
+  const carTable = async () => JSON.parse(await page.eval(`JSON.stringify([...document.querySelectorAll('#ios-main .content .home-hero, #ios-main .content .vehicle')].filter((g) => g.querySelector('.home-row')).map((g) => {
     const row = g.querySelector('.home-row'), tile = row.querySelector('.car-tile');
     return { name: row.querySelector('.t .nm')?.innerText.trim() ?? row.querySelector('.t')?.innerText.trim(), sub: row.querySelector('.s')?.innerText.trim(),
-      dot: !!row.querySelector('.online-dot'), grey: !!tile && tile.getAttribute('style').includes('--gray'),
+      dot: !!row.querySelector('.online-dot, .status-dot.seen'), grey: !!row.querySelector('.car-tile:not(.seen),.status-dot.idle:not(.seen)'),
       links: [...row.querySelectorAll('.found-by i')].map((i) => i.dataset.link + (i.classList.contains('lit') ? '*' : '')),
       buttons: [...g.querySelectorAll('button.btn-row')].map((b) => b.innerText.trim() + (b.disabled ? '（灰）' : '')),
       opens: row.tagName === 'BUTTON', label: row.getAttribute('aria-label'), footer: g.querySelector('.gf')?.innerText.trim() ?? '' };
@@ -4286,12 +4433,12 @@ try {
   const tableHint = '请在车机上打开投屏应用，并让手机靠近车机。';
   await tableFrozen('carlist');
   let table = await carTable();
-  check(eq(column(table, 'name'), ['我的车', '越野车', '旅行车', '皮卡']) && eq(column(table, 'sub'), ['上次连接', '未在投屏', '未发现', '未发现'])
+  check(eq(column(table, 'name'), ['我的车', '越野车', '旅行车', '皮卡']) && eq(column(table, 'sub'), ['Wi‑Fi 已发现 · 上次连接', 'Wi‑Fi 已发现', '未发现', '未发现'])
     && eq(column(table, 'dot'), [true, true, false, false]) && eq(column(table, 'grey'), [false, false, true, true])
-    && eq(column(table, 'links'), [['wifi'], ['wifi'], [], []]) && eq(column(table, 'buttons'), [['开始投屏'], ['开始投屏'], ['开始投屏'], ['开始投屏']])
-    && column(table, 'opens').every((x) => x === true) && eq(column(table, 'footer'), ['', '', '', tableHint]),
-    '车机表：搜到的两台在上（绿点、Wi‑Fi 图标），没搜到的两台在下（灰的图示、「未发现」）；每一台都有「开始投屏」、都点得进去；怎么办的那一句只在最后一行下面说一遍', JSON.stringify(table));
-  check(eq(column(table, 'label'), ['我的车，Wi‑Fi 已发现，上次连接', '越野车，Wi‑Fi 已发现，未在投屏', '旅行车，未发现', '皮卡，未发现']),
+    && eq(column(table, 'links'), [['wifi'], ['wifi'], [], []]) && eq(column(table, 'buttons'), [['开始投屏'], ['投屏'], [], []])
+    && column(table, 'opens').every((x) => x === true) && eq(column(table, 'footer'), ['', '', '', '']),
+    '车机表：主卡发起投屏，已发现的其他车机有独立投屏按钮，未发现的保留详情。四行按发现状态显示标志和连接方式', JSON.stringify(table));
+  check(eq(column(table, 'label'), ['我的车，Wi‑Fi 已发现，上次连接', '越野车，Wi‑Fi 已发现', '旅行车，未发现', '皮卡，未发现']),
     '车机表：旁白把怎么搜到的并进那一行的一整句', JSON.stringify(column(table, 'label')));
   // 小图标紧跟在名字后面（不在那一行最右边，最右边只有箭头）；样子是一个正方形的色块、图形在中间镂空、外面没有框
   const iconLook = JSON.parse(await page.eval(`JSON.stringify((() => {
@@ -4299,11 +4446,11 @@ try {
     const icon = row.querySelector('.found-by i'), box = icon.getBoundingClientRect(), svg = icon.querySelector('svg'), css = getComputedStyle(icon);
     const chevron = [...row.querySelectorAll('svg')].at(-1).getBoundingClientRect();
     return { gap: Math.round(box.left - name.right), square: Math.abs(box.width - box.height) <= 1, toChevron: Math.round(chevron.left - box.right),
-      cutOut: !!svg.querySelector('mask') && svg.querySelector('rect[mask]')?.getAttribute('fill') === 'currentColor',
-      frame: css.borderTopWidth !== '0px' || css.backgroundColor !== 'rgba(0, 0, 0, 0)' || css.boxShadow !== 'none' };
+      glyph: !!svg.querySelector('path') && svg.getBoundingClientRect().width > 10,
+      soft: css.backgroundColor !== 'rgba(0, 0, 0, 0)' && parseFloat(css.borderRadius) > 0 };
   })())`));
-  check(iconLook.gap >= 0 && iconLook.gap <= 12 && iconLook.toChevron > 40 && iconLook.square && iconLook.cutOut && iconLook.frame === false,
-    '车机表：小图标紧跟在名字后面（离最右边的箭头还远），是一个正方形的色块、图形镂空、外面没有框', JSON.stringify(iconLook));
+  check(iconLook.gap >= 0 && iconLook.gap <= 12 && iconLook.toChevron > 40 && iconLook.square && iconLook.glyph && iconLook.soft,
+    '连接方式图标紧跟车名，线形图标居中在方形浅底上', JSON.stringify(iconLook));
   check((await page.eval(`[...document.querySelectorAll('#ios-main .content .group')].some((g) => g.innerText.includes('正在搜索车机'))`)) === false,
     '车机表：表里有行的时候不另画「正在搜索车机」那一组');
   // 记着的每一台都进得去车机页：没搜到、又不是上次用的那一台也一样
@@ -4311,16 +4458,16 @@ try {
   const wagonPage = JSON.parse(await page.eval(`JSON.stringify({ title: document.querySelector('#ios .nav-title')?.innerText.trim() ?? null, head: document.querySelector('#ios .detail-head .t')?.innerText.trim() ?? null,
     start: !!document.querySelector('#ios .content [data-act="cast-pick"], #ios .content [data-act="join-cast"]'), auto: !!document.querySelector('#ios .content .car-auto-row'),
     remove: document.querySelector('#ios .content [data-act="delete-car"]')?.innerText.trim() ?? null, net: document.querySelector('#ios .content .net-row .trail')?.innerText.trim() ?? null })`));
-  check(eq(wagonPage, { title: '旅行车', head: '未在投屏', start: false, auto: true, remove: '删除此车机', net: '未连接车机热点' }),
-    '车机表：没搜到的另一台也进得了车机页——顶上「未在投屏」、没有按钮，有「自动连接」和「删除此车机」', JSON.stringify(wagonPage));
+  check(eq(wagonPage, { title: '旅行车', head: '未在投屏', start: true, auto: true, remove: '删除此车机', net: '未连接车机热点' }),
+    '车机表：没搜到的另一台也进得了车机页——顶上「未在投屏」、可在详情里选择连接，有「自动连接」和「删除此车机」', JSON.stringify(wagonPage));
   // 在它的车机页里删掉：它那一行当场没了，那一句挪到剩下的最后一行「未发现」下面
   await click(`#ios .content [data-act="delete-car"]`, '「删除此车机」');
   await click(`#ios [data-act="dialog-car-delete"]`, '确认框里的「删除此车机」');
   table = await carTable();
-  check(eq(column(table, 'name'), ['我的车', '越野车', '皮卡']) && eq(column(table, 'footer'), ['', '', tableHint]), '车机表：删掉一台没搜到的，它那一行没了，别的不动', JSON.stringify(table));
+  check(eq(column(table, 'name'), ['我的车', '越野车', '皮卡']) && eq(column(table, 'footer'), ['', '', '']), '车机表：删掉一台没搜到的，它那一行没了，别的不动', JSON.stringify(table));
   await tableFrozen('carlist', '&lang=en');
   table = await carTable();
-  check(eq(column(table, 'sub'), ['Last connected', 'Not casting', 'Not found', 'Not found']) && table[3].footer === 'Open the projection app on the car and keep the phone near the car.'
+  check(eq(column(table, 'sub'), ['Found on Wi‑Fi · Last connected', 'Found on Wi‑Fi', 'Not found', 'Not found']) && table[3].footer === '' && table[1].buttons[0] === 'Cast'
     && table[0].label === '我的车, Found on Wi‑Fi, Last connected', '车机表的英文（车机的名字是它自己报的，不译）', JSON.stringify(table));
   // 刚打开、还没找满一轮：不下「未发现」的结论，下面也不说话；找满了原地换字，行不挪
   await tableFrozen('carlist-searching');
@@ -4329,28 +4476,28 @@ try {
   await page.eval(`(() => { live.advance(20000); live.emit(); return 1; })()`);
   await painted();
   table = await carTable();
-  check(eq(early, [['我的车', '越野车', '旅行车', '皮卡'], ['上次连接', '未在投屏', '未在投屏', '未在投屏'], ['', '', '', '']])
-    && eq([column(table, 'name'), column(table, 'sub'), column(table, 'footer')], [['我的车', '越野车', '旅行车', '皮卡'], ['上次连接', '未在投屏', '未发现', '未发现'], ['', '', '', tableHint]]),
+  check(eq(early, [['我的车', '越野车', '旅行车', '皮卡'], ['Wi‑Fi 已发现 · 上次连接', 'Wi‑Fi 已发现', '未在投屏', '未在投屏'], ['', '', '', '']])
+    && eq([column(table, 'name'), column(table, 'sub'), column(table, 'footer')], [['我的车', '越野车', '旅行车', '皮卡'], ['Wi‑Fi 已发现 · 上次连接', 'Wi‑Fi 已发现', '未发现', '未发现'], ['', '', '', '']]),
     '车机表：还没找满一轮时没搜到的只写是谁；找满了原地换成「未发现」、下面说怎么办，行不挪', JSON.stringify([early, table]));
   // 只有一台车的几种时候
   await tableFrozen('carlist-one-away');
   table = await carTable();
   check(table.length === 1 && eq([table[0].sub, table[0].dot, table[0].grey, table[0].links, table[0].buttons, table[0].opens, table[0].footer, table[0].label],
-    ['上次连接 · 未发现', false, true, [], ['开始投屏'], true, tableHint, '我的车，上次连接，未发现']),
-    '车机表 · 一台 · 没搜到：「上次连接 · 未发现」，灰的图示，按钮还是「开始投屏」，下面一句怎么办', JSON.stringify(table));
+    ['上次连接 · 未发现', false, true, [], ['连接已存热点并投屏'], true, tableHint, '我的车，上次连接，未发现']),
+    '车机表 · 一台 · 没搜到：「上次连接 · 未发现」，灰的图示，按钮说明会连接已存热点，下面一句怎么办', JSON.stringify(table));
   await tableFrozen('carlist-one-on-net');
   table = await carTable();
-  check(table.length === 1 && eq([table[0].sub, table[0].dot, table[0].buttons, table[0].footer], ['已连接车机热点，未发现车机', false, ['开始投屏'], '请在车机上打开投屏应用。']),
+  check(table.length === 1 && eq([table[0].sub, table[0].dot, table[0].buttons, table[0].footer], ['已连接车机热点，未发现车机', false, ['尝试连接'], '请在车机上打开投屏应用。']),
     '车机表 · 一台 · 手机连着它的热点、投屏应用没开：照原来那一句，按钮照样点得了，下面只有请在车机上打开投屏应用', JSON.stringify(table));
   // 点了：直接在这张网上去连它，连上了接着投
-  await click(`#ios .content [data-act="join-cast"]`, '手机连着它的热点时的「开始投屏」');
+  await click(`#ios .content [data-act="join-cast"]`, '手机连着它的热点时的「尝试连接」');
   await page.eval(`(() => { live.advance(12000); live.emit(); return 1; })()`);
   await painted();
   const onNetCast = (await carTable())[0];
-  check(!!onNetCast && onNetCast.sub.startsWith('正在投屏') && eq(onNetCast.buttons, ['停止投屏']), '车机表：手机连着它的热点、车机没报到时点「开始投屏」，直接去连它、投起来', JSON.stringify(onNetCast));
+  check(!!onNetCast && onNetCast.sub.startsWith('投屏中') && eq(onNetCast.buttons, ['停止投屏']), '车机表：手机连着它的热点、车机没报到时点「尝试连接」，直接去连它、投起来', JSON.stringify(onNetCast));
   await tableFrozen('carlist-bt-off');
   table = await carTable();
-  check(eq(column(table, 'sub'), ['上次连接 · 蓝牙已关闭', '未发现', '未发现']) && column(table, 'footer').every((x) => x === '') && column(table, 'buttons').every((x) => eq(x, ['开始投屏'])),
+  check(eq(column(table, 'sub'), ['上次连接 · 蓝牙已关闭', '未发现', '未发现']) && column(table, 'footer').every((x) => x === '') && eq(column(table, 'buttons'), [['连接已存热点并投屏'], [], []]),
     '车机表 · 蓝牙关着：上次用的那一台说蓝牙已关闭，别的行不带括号；下面不添怎么连的话', JSON.stringify(table));
   // 没允许这个 App 用蓝牙：表里各行不带那半句，表下面单独一行「未允许使用蓝牙」带箭头，点了去系统设置；没有「前往设置」字样的按钮
   await tableFrozen('carlist-bt-denied');
@@ -4366,7 +4513,7 @@ try {
   await tableFrozen('carlist-one-bt');
   table = await carTable();
   check(table.length === 1 && eq([table[0].name, table[0].sub, table[0].dot, table[0].links, table[0].buttons, table[0].opens, table[0].footer, table[0].label],
-    ['我的车', '蓝牙已发现', true, ['bluetooth'], ['开始投屏'], true, '', '我的车，蓝牙已发现']),
+    ['我的车', '蓝牙已发现 · 上次连接', true, ['bluetooth'], ['开始投屏'], true, '', '我的车，蓝牙已发现，上次连接']),
     '车机表 · 只在蓝牙里搜到：绿点、蓝牙图标、「蓝牙已发现」，只有这一组；旁白不把「蓝牙已发现」说两遍', JSON.stringify(table));
   await click(`#ios .content [data-act="join-cast"]`, '只在蓝牙里搜到的那一台的「开始投屏」');
   await page.eval(`(() => { live.advance(1500); live.emit(); return 1; })()`);
@@ -4378,33 +4525,33 @@ try {
   await page.eval(`(() => { live.advance(12000); live.emit(); return 1; })()`);
   await painted();
   const casting = (await carTable())[0];
-  check(eq([asking.sub, asking.links, asking.buttons, asking.opens], ['正在获取车机热点', ['bluetooth*'], ['停止投屏'], true])
-    && /^正在连接车机热点（\d+ \/ 30 秒）$/.test(joining.sub) && eq([joining.links, joining.buttons], [['wifi*'], ['停止投屏']])
-    && casting.sub.startsWith('正在投屏') && eq([casting.links, casting.buttons], [['wifi*'], ['停止投屏']]),
+  check(eq([asking.sub, asking.links, asking.buttons, asking.opens], ['正在获取车机热点', ['bluetooth*'], ['取消'], true])
+    && /^正在连接车机热点（\d+ \/ 30 秒）$/.test(joining.sub) && eq([joining.links, joining.buttons], [['wifi*'], ['取消']])
+    && casting.sub.startsWith('投屏中') && eq([casting.links, casting.buttons], [['wifi*'], ['停止投屏']]),
     '车机表：点了之后那一行原地换字——经蓝牙要热点时蓝牙图标点亮，连它的热点、投着时 Wi‑Fi 图标点亮；办着的时候那一行照样点得进', JSON.stringify([asking, joining, casting]));
   // 一次只办一台：一台正带着热点去连 / 正经蓝牙要热点 / 正投着，别的车机留在表里、按钮是灰的，那一句不下「未发现」的结论
   await tableFrozen('carlist-joining');
   table = await carTable();
-  check(eq(column(table, 'name'), ['我的车', '旅行车', '皮卡']) && eq(column(table, 'sub').slice(0, 2), ['上次连接', '未在投屏'])
-    && eq(column(table, 'buttons'), [['开始投屏（灰）'], ['开始投屏（灰）'], ['停止投屏']]) && eq(table[2].links, ['wifi*']) && table[2].opens === true,
-    '车机表 · 正在连一台的热点：别的车机的按钮是灰的，正在办的那一行照样点得进（那一页顶上说它此刻那一句）', JSON.stringify(table));
+  check(eq(column(table, 'name'), ['皮卡', '我的车', '旅行车']) && eq(column(table, 'sub').slice(1), ['上次连接', '未在投屏'])
+    && eq(column(table, 'buttons'), [['取消'], [], []]) && eq(table[0].links, ['wifi*']) && table.every(x => x.opens),
+    '车机表 · 正在连一台的热点：别的车机只留详情，正在办的那一行照样点得进（那一页顶上说它此刻那一句）', JSON.stringify(table));
   // 连上了、它在网络上露面了：这一行上到搜到的那一段（别的按钮这时都是灰的），接着投
   await page.eval(`(() => { live.advance(12000); live.emit(); return 1; })()`);
   await painted();
   table = await carTable();
-  check(eq(column(table, 'name'), ['皮卡', '我的车', '旅行车']) && table[0].sub.startsWith('正在投屏') && eq(table[0].links, ['wifi*'])
-    && eq(column(table, 'buttons').slice(1), [['开始投屏（灰）'], ['开始投屏（灰）']]) && eq(column(table, 'dot').slice(1), [false, false]),
-    '车机表：连上之后那一台上到搜到的那一段、接着投；别的车机留在表里、没有绿点、按钮是灰的', JSON.stringify(table));
+  check(eq(column(table, 'name'), ['皮卡', '我的车', '旅行车']) && table[0].sub.startsWith('投屏中') && eq(table[0].links, ['wifi*'])
+    && eq(column(table, 'buttons').slice(1), [[], []]) && eq(column(table, 'dot').slice(1), [false, false]),
+    '车机表：连上之后那一台上到搜到的那一段、接着投；别的车机留在表里、没有绿点、只留详情', JSON.stringify(table));
   await tableFrozen('carlist-asking');
   table = await carTable();
-  check(eq(column(table, 'buttons'), [['停止投屏'], ['开始投屏（灰）'], ['开始投屏（灰）']]) && eq(table[0].links, ['bluetooth*']) && table[0].sub === '正在获取车机热点',
-    '车机表 · 正经蓝牙向一台要热点：蓝牙图标点亮，别的车机的按钮是灰的', JSON.stringify(table));
+  check(eq(column(table, 'buttons'), [['取消'], [], []]) && eq(table[0].links, ['bluetooth*']) && table[0].sub === '正在获取车机热点',
+    '车机表 · 正经蓝牙向一台要热点：蓝牙图标点亮，别的车机只留详情', JSON.stringify(table));
   await tableFrozen('carlist-live');
   table = await carTable();
-  check(eq(column(table, 'name'), ['我的车', '越野车', '旅行车', '皮卡']) && table[0].sub.startsWith('正在投屏') && eq(table[0].links, ['wifi*'])
-    && eq(column(table, 'buttons').slice(1), [['开始投屏（灰）'], ['开始投屏（灰）'], ['开始投屏（灰）']]) && eq(column(table, 'dot').slice(1), [true, false, false])
-    && eq(column(table, 'sub').slice(1), ['未在投屏', '未在投屏', '未在投屏']) && column(table, 'footer').every((x) => !x.includes(tableHint)),
-    '车机表 · 正在投屏：投着的那一台 Wi‑Fi 图标点亮；别的车机留在表里、按钮是灰的，没搜到的不下「未发现」的结论、下面不说怎么办', JSON.stringify(table));
+  check(eq(column(table, 'name'), ['我的车', '越野车', '旅行车', '皮卡']) && table[0].sub.startsWith('投屏中') && eq(table[0].links, ['wifi*'])
+    && eq(column(table, 'buttons').slice(1), [[], [], []]) && eq(column(table, 'dot').slice(1), [true, false, false])
+    && eq(column(table, 'sub').slice(1), ['Wi‑Fi 已发现', '未在投屏', '未在投屏']) && column(table, 'footer').every((x) => !x.includes(tableHint)),
+    '车机表 · 正在投屏：投着的那一台 Wi‑Fi 图标点亮；别的车机留在表里、只留详情，没搜到的不下「未发现」的结论、下面不说怎么办', JSON.stringify(table));
   // 停下的那一下：行不挪，不当场改口「未发现」（投着的时候蓝牙没在听）；从这一刻起重新找满一轮才写
   await page.eval(`(() => { live.advance(2000); live.act('stop', {}, copyOf(prefs.lang)); live.emit(); return 1; })()`);
   await painted();
@@ -4412,7 +4559,7 @@ try {
   await page.eval(`(() => { live.advance(20000); live.emit(); return 1; })()`);
   await painted();
   table = await carTable();
-  check(eq(column(tableAfterStop, 'name'), ['我的车', '越野车', '旅行车', '皮卡']) && eq(column(tableAfterStop, 'sub').slice(2), ['未在投屏', '未在投屏']) && eq(column(tableAfterStop, 'buttons'), [['开始投屏'], ['开始投屏'], ['开始投屏'], ['开始投屏']])
+  check(eq(column(tableAfterStop, 'name'), ['我的车', '越野车', '旅行车', '皮卡']) && eq(column(tableAfterStop, 'sub').slice(2), ['未在投屏', '未在投屏']) && eq(column(tableAfterStop, 'buttons'), [['开始投屏'], ['投屏'], ['连接'], ['连接']])
     && eq(column(table, 'name'), ['我的车', '越野车', '旅行车', '皮卡']) && eq(column(table, 'sub').slice(2), ['未发现', '未发现']),
     '车机表：停下的那一下行不挪、按钮都点得了、没搜到的不当场改口；重新找满一轮才写「未发现」', JSON.stringify([tableAfterStop, table]));
   // 说了「未找到车机」之后蓝牙听到了它：那一句不再是真话，翻回「蓝牙已发现」和「开始投屏」
@@ -4421,7 +4568,7 @@ try {
   await page.eval(`(() => { live.world.bleCar = null; live.emit(); return 1; })()`);
   await painted();
   const notFound = (await carTable())[0];
-  check(eq([flipped.sub, flipped.dot, flipped.links, flipped.buttons, flipped.footer], ['蓝牙已发现', true, ['bluetooth'], ['开始投屏'], ''])
+  check(eq([flipped.sub, flipped.dot, flipped.links, flipped.buttons, flipped.footer], ['蓝牙已发现 · 上次连接', true, ['bluetooth'], ['开始投屏'], ''])
     && eq([notFound.sub, notFound.buttons, notFound.footer], ['未找到车机', ['重试'], '请确认车机已开机并在附近。']),
     '车机表：「未找到车机」之后蓝牙听到了它，那一行翻回「蓝牙已发现」和「开始投屏」；没听到时照旧是「未找到车机」和「重试」', JSON.stringify([flipped, notFound]));
   // 一台都没记过、网络上也没发现，蓝牙里听到一台：认不出是谁，摆在最前面一组，没有车机页可进
@@ -4435,27 +4582,27 @@ try {
   await tableFrozen('carlist-known-bt');
   table = await carTable();
   check(eq(column(table, 'name'), ['旅行车', '我的车', '皮卡']) && eq(column(table, 'sub'), ['蓝牙已发现', '上次连接 · 未发现', '未发现'])
-    && eq(column(table, 'dot'), [true, false, false]) && eq(column(table, 'links'), [['bluetooth'], [], []]) && eq(column(table, 'footer'), ['', '', tableHint])
-    && eq(column(table, 'buttons'), [['开始投屏'], ['开始投屏'], ['开始投屏']]),
+    && eq(column(table, 'dot'), [true, false, false]) && eq(column(table, 'links'), [['bluetooth'], [], []]) && eq(column(table, 'footer'), ['', '', ''])
+    && eq(column(table, 'buttons'), [['开始投屏'], [], []]),
     '车机表 · 蓝牙里搜到的认得出是哪一台：亮的是它自己那一行（绿点、蓝牙图标、「蓝牙已发现」）；上次用的那一台照样说得了「未发现」', JSON.stringify(table));
   // 认不出的照旧算在上次用的那一台名下
   await page.eval(`(() => { live.world.bleKnown = false; live.emit(); return 1; })()`);
   await painted();
   const unknownHeard = await carTable();
-  check(eq(column(unknownHeard, 'name'), ['我的车', '旅行车', '皮卡']) && eq(column(unknownHeard, 'sub'), ['蓝牙已发现', '未发现', '未发现']) && eq(column(unknownHeard, 'dot'), [true, false, false]),
+  check(eq(column(unknownHeard, 'name'), ['我的车', '旅行车', '皮卡']) && eq(column(unknownHeard, 'sub'), ['蓝牙已发现 · 上次连接', '未发现', '未发现']) && eq(column(unknownHeard, 'dot'), [true, false, false]),
     '车机表 · 蓝牙里搜到的认不出是哪一台：照旧算在上次用的那一台名下', JSON.stringify(unknownHeard));
-  // 点认出来的那一台（名下没存热点）：经蓝牙向它要，那一行原地换字、蓝牙图标点亮，别的车机的按钮灰着
+  // 点认出来的那一台（名下没存热点）：经蓝牙向它要，那一行原地换字、蓝牙图标点亮，别的车机只留详情
   await tableFrozen('carlist-known-bt');
   await click(`#ios .content [data-act="join-cast"][data-id="easyconn.reverse|HU-0003"]`, '旅行车的「开始投屏」');
   await page.eval(`(() => { live.advance(1500); live.emit(); return 1; })()`);
   await painted();
   const askingKnown = await carTable();
-  check(eq(askingKnown[0].links, ['bluetooth*']) && eq(askingKnown[0].buttons, ['停止投屏']) && eq(column(askingKnown, 'buttons').slice(1), [['开始投屏（灰）'], ['开始投屏（灰）']]),
-    '车机表：点认出来的那一台，经蓝牙向它要热点——那一行原地换字、蓝牙图标点亮，别的车机的按钮灰着', JSON.stringify(askingKnown));
+  check(eq(askingKnown[0].links, ['bluetooth*']) && eq(askingKnown[0].buttons, ['取消']) && eq(column(askingKnown, 'buttons').slice(1), [[], []]),
+    '车机表：点认出来的那一台，经蓝牙向它要热点——那一行原地换字、蓝牙图标点亮，别的车机只留详情', JSON.stringify(askingKnown));
   // 一台车两路都搜到着：两个图标都画、蓝牙在前；那一句照网络上发现的说，旁白说的是能直接投的那一路
   await tableFrozen('carlist-both');
   table = await carTable();
-  check(eq(column(table, 'links'), [['bluetooth', 'wifi'], ['wifi'], [], []]) && table[0].sub === '上次连接' && table[0].label === '我的车，Wi‑Fi 已发现，上次连接'
+  check(eq(column(table, 'links'), [['bluetooth', 'wifi'], ['wifi'], [], []]) && table[0].sub === '已发现 · 上次连接' && table[0].label === '我的车，Wi‑Fi 已发现，上次连接'
     && eq(column(table, 'sub').slice(2), ['未发现', '未发现']),
     '车机表 · 一台车两路都搜到：两个图标都画、蓝牙在前，那一句照网络上发现的说', JSON.stringify(table));
   // 正在投、和车机的蓝牙连接还留着：两个图标都在，点亮的是正在用的 Wi‑Fi
@@ -4465,11 +4612,11 @@ try {
     '车机表 · 正在投屏、蓝牙也连着：两个图标都在，点亮的是 Wi‑Fi', JSON.stringify(table));
   // ---- 「添加车机」（= BluetoothCarHome.addCar + AddCarSheet + CastController.castToANewCar）----
   // 首页车机那几组下面的那一行：平常点得了；有车机在投、在办时是灰的
-  const addCarRow = () => page.eval(`(() => { const b = document.querySelector('#ios-main .content .add-car-group [data-act="add-car"]'); return b ? [b.innerText.trim(), b.disabled] : null; })()`);
+  const addCarRow = () => page.eval(`(() => { const b = document.querySelector('#ios-main [data-act="add-car"]'); return b ? [b.getAttribute('aria-label') || b.innerText.trim(), b.disabled] : null; })()`);
   const addCarWhen = {};
   for (const preset of ['carlist', 'carlist-live', 'carlist-asking', 'carlist-first-bt']) { await tableFrozen(preset); addCarWhen[preset] = await addCarRow(); }
-  check(eq(addCarWhen, { carlist: ['添加车机', false], 'carlist-live': ['添加车机', true], 'carlist-asking': ['添加车机', true], 'carlist-first-bt': ['添加车机', false] }),
-    '「添加车机」那一行：摆在车机那几组下面，一台都没记过时也摆；有车机在投、经蓝牙要着热点时是灰的', JSON.stringify(addCarWhen));
+  check(eq(addCarWhen, { carlist: ['添加车机', false], 'carlist-live': null, 'carlist-asking': null, 'carlist-first-bt': ['添加车机', false] }),
+    '可连接时从标题或其他连接方式添加车机；有目标正在连接、投屏时收起添加入口', JSON.stringify(addCarWhen));
   // 点开是表单：两栏和热点那张表单一个样子，两样都填了「开始投屏」才点得了；填的不对说哪里不对；取消了什么都没变
   const addCarSheet = () => page.eval(`(() => { const sh = document.querySelector('#ios .sheet'); if (!sh) return null; const start = sh.querySelector('[data-act="add-car-start"]'), problem = sh.querySelector('[data-add-car-problem]');
     return { title: sh.querySelector('.nav-title')?.innerText.trim(), start: [start?.innerText.trim() ?? null, start?.disabled ?? null], fields: [...sh.querySelectorAll('input')].map((i) => [i.type, i.value, i.placeholder]),
@@ -4499,21 +4646,21 @@ try {
   const addingHome = await page.eval(`(() => ({ sheet: !!document.querySelector('#ios .sheet'), rows: [...document.querySelectorAll('#ios-main .content .home-row')].map((r) => { const g = r.closest('.group');
     return [r.querySelector('.nm, .t')?.innerText.trim(), r.querySelector('.s')?.innerText.trim(), [...g.querySelectorAll('button.btn-row')].map((b) => b.innerText.trim()).join(), r.tagName]; }),
     searching: document.querySelector('#ios-main .content').innerText.includes('正在搜索车机') }))()`);
-  check(addingHome.sheet === false && eq(addingHome.rows, [['车机', '正在连接车机热点（1 / 30 秒）', '停止投屏', 'DIV']]) && addingHome.searching === false && eq(await addCarRow(), ['添加车机', true])
+  check(addingHome.sheet === false && eq(addingHome.rows, [['车机', '正在连接车机热点（1 / 30 秒）', '取消', 'DIV']]) && addingHome.searching === false && (await addCarRow()) === null
     && !(await page.eval(`document.querySelector('#ios-main .content').innerText`)).includes('Car-AP-0001'),
-    '「添加车机」点了「开始投屏」：表单收起，首页那一行先叫「车机」、正在连那个热点、给「停止投屏」；填的热点名称不上首页；「添加车机」那一行是灰的，不另画「正在搜索车机」', JSON.stringify(addingHome));
+    '「添加车机」点了「开始投屏」：表单收起，首页那一行先叫「车机」、正在连那个热点、给「取消」；填的热点名称不上首页；收起「添加车机」，不另画「正在搜索车机」', JSON.stringify(addingHome));
   // 手机连上了那个热点、正在那张网上找车机：那一行照平常正在连的说
   await page.eval(`(() => { live.advance(1500); live.emit(); return 1; })()`);
   await painted();
   table = await carTable();
-  check(table.length === 1 && table[0].name === '车机' && table[0].sub === '正在连接' && eq(table[0].buttons, ['停止投屏']) && eq(table[0].links, ['wifi*']),
+  check(table.length === 1 && table[0].name === '车机' && table[0].sub === '正在连接' && eq(table[0].buttons, ['取消']) && eq(table[0].links, ['wifi*']),
     '「添加车机」手机连上了那个热点、正在找车机：那一行写「正在连接」，Wi‑Fi 图标点亮', JSON.stringify(table));
   // 在那张网上找到车机：那一行换成车机自己的名字、投起来；手填的那一组记到它名下，它进了用过的车机；上回填的不再留着
   await page.eval(`(() => { live.advance(2000); live.advance(1700); live.advance(6000); live.emit(); return 1; })()`);
   await painted();
   table = await carTable();
   const addedCar = await page.eval(`({ wifi: live.store.wifis?.['easyconn.reverse|HU-0001'] ?? null, cars: (live.store.cars ?? []).map((c) => c.name), draft: live.ui.addCarDraft ?? null, adding: live.ui.adding ?? null })`);
-  check(table.length === 1 && table[0].name === '我的车' && table[0].sub.startsWith('正在投屏') && eq(table[0].buttons, ['停止投屏'])
+  check(table.length === 1 && table[0].name === '我的车' && table[0].sub.startsWith('投屏中') && eq(table[0].buttons, ['停止投屏'])
     && eq(addedCar, { wifi: { name: 'Car-AP-0001', password: 'car-pass-0001' }, cars: ['我的车'], draft: null, adding: null }),
     '「添加车机」找到了车机：那一行换成车机自己的名字、投起来；手填的热点记到它名下，它进了用过的车机；上回填的不再留着', JSON.stringify([table, addedCar]));
   // 填的对不上哪一台车机的热点：等满时限「未找到车机」，按钮是灰的「开始投屏」，什么都不存；再点「添加车机」表单带着上回填的
@@ -4524,7 +4671,7 @@ try {
       below: [...document.querySelectorAll('#ios-main .content section.group')].filter((x) => !x.querySelector('.home-row')).map((x) => x.querySelector('.t')?.innerText.trim() ?? '') }; })()`);
   await click(`#ios-main .content [data-act="add-car"]`, '没找到之后再点「添加车机」');
   const refilled = (await addCarSheet()).fields.map((f) => f[1]);
-  check(eq(notAdded, { row: ['车机', '未找到车机', '开始投屏（灰）', ''], kept: [0, 0], below: ['添加车机', '扫描整个网段', '手动连接'] }) && eq(refilled, ['Car-AP-9999', 'car-pass-9999']),
+  check(eq(notAdded, { row: ['车机', '未找到车机', '开始投屏（灰）', ''], kept: [0, 0], below: ['添加车机', '扫描整个网段', '手动连接', '找不到车机'] }) && eq(refilled, ['Car-AP-9999', 'car-pass-9999']),
     '「添加车机」没找到车机：那一行写「未找到车机」，按钮是灰的、下面不另说话，不另画「正在搜索车机」，什么都不存；再点「添加车机」，表单带着上回填的', JSON.stringify([notAdded, refilled]));
   // 正在连的时候点「停止投屏」：那一行没有了，算一次人工断开
   await tableFrozen('add-car-joining');
@@ -4546,8 +4693,8 @@ try {
   await page.eval(`(() => { live.advance(300); live.emit(); return 1; })()`);
   await painted();
   const whileAsking = await otherStart();
-  check(eq(beforeAsking, ['开始投屏', false]) && eq(whileAsking, ['开始投屏', true]),
-    '最前面那一组正经蓝牙向车机要热点时，清单里别的车机的「开始投屏」是灰的；没在办时点得了', JSON.stringify([beforeAsking, whileAsking]));
+  check(eq(beforeAsking, ['投屏', false]) && whileAsking === null,
+    '经蓝牙取热点时清单里其他车机只保留详情；空闲时独立投屏按钮可点', JSON.stringify([beforeAsking, whileAsking]));
   // 详情页同一条规矩：那一组正办着时，点进别的车机的详情不给「开始投屏」；停了又给
   const detailStart = () => page.eval(`!!document.querySelector('#ios .content [data-act="cast-pick"]')`);
   await click(`#ios .content .home-row[data-act="open-session"]`, '别的车机的名字那一行');

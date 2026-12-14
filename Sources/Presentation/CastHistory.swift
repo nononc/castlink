@@ -8,6 +8,8 @@ import Foundation
 /// 屏幕上只写这里起的中性步骤名和代号；原始主题名和字段只进「复制」出去的文字，和导出的文件一样。
 public struct CastHistoryEntry: Sendable, Equatable, Identifiable {
     public let id: Int
+    fileprivate let peer: DiagnosticsRecord.Peer?
+    fileprivate let number: Int?
     /// 投到哪：车机名、「车机浏览器」。
     public let title: String
     /// 「21:04 · 停在：控制连接」。
@@ -15,6 +17,43 @@ public struct CastHistoryEntry: Sendable, Equatable, Identifiable {
     /// 没走到出画面、或者以失败结束。
     public let failed: Bool
     public let detail: CastHistoryDetail
+}
+
+/// 首页直达诊断绑定启动编号；读到记录后再固定开始时刻，文件滚动或清空都不能改指另一次。
+/// 不向诊断文件添加任何未脱敏的信息。
+public struct CastHistoryTarget: Equatable, Sendable {
+    public let peer: DiscoveredPeer?
+    public let number: Int?
+    public private(set) var started: Date?
+
+    public init(peer: DiscoveredPeer?, number: Int? = nil) {
+        self.peer = peer
+        self.number = number
+    }
+
+    public mutating func pin(_ entry: CastHistoryEntry) {
+        if started == nil && includes(entry) { started = entry.detail.started }
+    }
+
+    public func includes(_ entry: CastHistoryEntry) -> Bool {
+        matches(entry.peer, number: entry.number, started: entry.detail.started)
+    }
+
+    public func follows(_ session: SessionSnapshot?) -> Bool {
+        // 从历史记录打开的页面没有当时的实时会话，不能接上下一遍投屏的读数。
+        guard let session, let number, number == session.castNumber else { return false }
+        guard let peer else { return true }
+        return peer.identity == session.peer.identity && CastPresentation.isSameReceiver(peer, session.peer)
+    }
+
+    fileprivate func matches(_ recorded: DiagnosticsRecord.Peer?, number: Int?, started: Date) -> Bool {
+        if let pinned = self.started, pinned != started { return false }
+        if let expected = self.number, number != expected { return false }
+        guard let peer else { return true }
+        guard let recorded, recorded.sink == peer.sinkID.raw else { return false }
+        if let identity = peer.identity { return recorded.identity == IdentityDigest.of(identity) }
+        return recorded.identity == nil && !peer.id.isEmpty && recorded.id == peer.id
+    }
 }
 
 public struct CastHistoryDetail: Sendable, Equatable {
@@ -113,12 +152,41 @@ extension CastPresentation {
         }
     }
 
+    /// 在原始分段里定位后再生成详情；不按名字猜，也不把全局最近一条当作这台车的记录。
+    public func historyEntry(
+        in records: [DiagnosticsRecord], target: CastHistoryTarget, now: Date, timeZone: TimeZone = .current
+    ) -> CastHistoryEntry? {
+        let launch = records.lazy.filter { $0.kind == .launched }.map(\.time).max()
+        let found = CastHistoryParser.casts(in: records).last { cast in
+            if target.number != nil, target.started == nil, let launch, cast.started < launch { return false }
+            return target.matches(cast.recordedPeer, number: cast.number, started: cast.started)
+        }
+        return found.map { entry($0, now: now, timeZone: timeZone) }
+    }
+
     /// 「导出本次记录」要带的记录：`started` 时刻开始的那一遍，连同它前后那一段（见
     /// `CastHistoryParser.exportRecords`）。按时间排好；记录里已经没有这一遍了（文件写满挪掉了、被清空了）给空的。
     public func castExport(_ records: [DiagnosticsRecord], startedAt started: Date) -> [DiagnosticsRecord] {
         let casts = CastHistoryParser.casts(in: records)
-        guard let index = casts.firstIndex(where: { $0.started == started }) else { return [] }
+        guard let index = casts.firstIndex(where: { $0.started == started }),
+            !casts.dropFirst(index + 1).contains(where: { $0.started == started })
+        else { return [] }
         return CastHistoryParser.exportRecords(of: casts[index], after: index > 0 ? casts[index - 1] : nil)
+    }
+
+    /// 「导出本次记录」这一刻导出来的文件：内容和文件名。**那一遍的记录已经不在了为 nil**，不拿存着的全部记录
+    /// 顶替：用户要的是这一遍，全部记录里是别的投屏（界面上写的也是「仅导出该次投屏」）。要全部得他自己另点
+    /// 「导出全部诊断信息」。
+    public func castExportFile(
+        _ records: [DiagnosticsRecord], startedAt started: Date, info: DiagnosticsInfo, at now: Date,
+        timeZone: TimeZone = .current
+    ) -> (bundle: DiagnosticsBundle, name: String)? {
+        let kept = castExport(records, startedAt: started)
+        guard !kept.isEmpty else { return nil }
+        return (
+            DiagnosticsBundle(exportedAt: now, info: info, records: kept),
+            DiagnosticsBundle.fileName(at: now, castStartedAt: started, timeZone: timeZone)
+        )
     }
 
     private func entry(_ cast: HistoryCast, now: Date, timeZone: TimeZone) -> CastHistoryEntry {
@@ -176,7 +244,7 @@ extension CastPresentation {
             rawText: CastHistoryParser.rawText(cast),
             logLines: CastHistoryParser.logLines(cast, timeZone: timeZone))
         return CastHistoryEntry(
-            id: cast.index, title: title,
+            id: cast.index, peer: cast.recordedPeer, number: cast.number, title: title,
             subtitle: [copy.historyTime(cast.started, now: now, timeZone: timeZone), result].joined(
                 separator: " · "),
             failed: failed, detail: detail)
@@ -355,6 +423,15 @@ struct HistoryCast {
 
     func note(_ topic: String) -> HistoryNote? { notes.first { $0.topic == topic } }
     func notes(_ topic: String) -> [HistoryNote] { notes.filter { $0.topic == topic } }
+
+    var number: Int? { note("cast.start")?["n"].flatMap(Int.init) }
+
+    /// 蓝牙起投时第一笔可能还没有身份；同一段里后来确认的编号才是这台车。
+    var recordedPeer: DiagnosticsRecord.Peer? {
+        guard let peer, peer.identity == nil else { return peer }
+        return records.lazy.compactMap { $0.session?.peer }
+            .first { $0.sink == peer.sink && $0.identity != nil } ?? peer
+    }
 
     var isInCarInterface: Bool { note("cast.start")?["source"] == "carplay.same-device" }
 

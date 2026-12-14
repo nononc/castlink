@@ -294,6 +294,8 @@ public enum ManualReceiverError: Error, Sendable, Equatable {
 /// 一次投屏在界面上的样子。
 public struct SessionSnapshot: Sendable, Equatable {
     public var peer: DiscoveredPeer
+    /// 本次运行内与 cast.start 的 n 同步。排队尚未开始时为 nil；同一遍重连、换地址不变。
+    public var castNumber: Int? = nil
     /// 这一次投屏用的内容源。投屏中改 `selectedSource` 只影响下一次，这里不变。
     public var source: SourceID
     public var phase: SessionPhase
@@ -492,6 +494,8 @@ public actor CastController {
     private let carRecords: CarDataRegistry
     /// 正在异步删除中（等待钥匙串等慢存储返回）的车机键：删除完成或失败前，不允许对这台车机发起任何手动或自动连接。
     private var deletingCars: Set<String> = []
+    /// 删掉了一台车机、正等蓝牙那一头把替它要着的那一回停下（`deleteCar`）的有几处。
+    private var stoppingAsksOfDeletedCars = 0
     /// 这一次投屏里接收端已经报过「跟不上」了（一次投屏只认头一回：重连出来的新会话会再报）。为换画面格式
     /// 重新开始的那一趟还是同一次投屏，不从头算。
     private var fellBehindInThisCast = false
@@ -563,7 +567,7 @@ public actor CastController {
     private var teardown: (id: Int, task: Task<Void, Never>)?
     private var nextTeardown = 0
     /// 用户点了投这一台，正等上一次投屏收尾。这期间快照里先显示成「正在连接」它。
-    private var queued: DiscoveredPeer?
+    private var queued: (peer: DiscoveredPeer, stand: StandIn?)?
     /// 用过的车机出现时要不要自动连（连哪几台、挑哪一台见 `autoConnectIfAUsedCarIsListed`）。一把，不分车：
     /// 连上过、人工断开过、或者用户在设置里换了投屏协议，就解除；上次用的那一台下线之后重新上膛，下次上车又能
     /// 自动连——人工断开解除的除外，那一种见 `manualDisconnect`。
@@ -787,6 +791,31 @@ public actor CastController {
     static let receiverReappearLimit: TimeSpan = .seconds(60)
     /// 正等着的那一台是从什么时候起等的、到点的定时器。没有在等（含等到了点的）为 nil。
     private var awaiting: (since: Instant, timer: any CancelToken, round: Int)?
+    /// 这一次等待里握到过别的接收端的那几行（`theStandInWasAnotherReceiver`；记的是 `rowKey`：地址连同那一行
+    /// 宣告的编号）：同样的一行不再去连——每连一次，那一台就被邀请一次。同一个地址上换了一种样子的照常去
+    /// （握到别人的是一行没有编号的，之后它自己带着编号在那儿宣告出来了）。不等了就清空。
+    private var awaitedIsNotAt: Set<String> = []
+
+    /// 清单里的一行在 `awaitedIsNotAt` 里记成什么：地址，连同它宣告的编号（没有编号的是空的）。
+    private static func rowKey(_ peer: DiscoveredPeer) -> String { "\(peer.id)|\(peer.identity ?? "")" }
+
+    /// 等着的那一台（`castWhenListed`）握手里报的编号和它的身份对上过（`RememberedCar.identityHeardInHandshake`）；
+    /// 清单里认作它的那一行——**没有编号**的（没人宣告、试连到的，是不是它连之前看不出来），或者宣告的是它的
+    /// 编号的（宣告可能是它留下的旧的，那个地址上已经换了一台）——上面开始的这一次投屏是替它试的：握上手报的
+    /// 编号不是它的，当场拆掉、接着等它。
+    ///
+    /// 没对上过的车机不这样认：握手里的编号和宣告出来的身份是不是同一串，各家车机不一定一样，只在一台车上
+    /// 对过；那一行照旧投（原来就是这样）。
+    private struct StandIn: Sendable {
+        /// 等着的那一台。
+        let awaited: DiscoveredPeer
+        /// 下一次等待（即使随后取消）不能被这一次的迟到结果覆盖。
+        let round: Int
+        /// 从什么时候起等它的：拆掉之后接着等，等的还是原来那一段。
+        let since: Instant
+        /// 起这一次时已经握到过别的接收端的那几行（`awaitedIsNotAt`）：接着等时带回去。
+        let notAt: Set<String>
+    }
     /// 「在后台开始投屏」先点起来的那一段保活正在走的那一遍（`holdTheKeepAliveForTheBackgroundRun`）：第几遍、
     /// 几时起的、起头时投屏的编号数到几（之后变了就是来过一次投屏）、下一次问的那只闹钟。没在保为 nil。
     private var shortcutProbe: (round: Int, started: Instant, casts: Int, timer: (any CancelToken)?)?
@@ -800,6 +829,9 @@ public actor CastController {
     /// （`applicationDidEnterBackground`）都算。人之后真的打开 App 的那一下还是「从后台回来」
     /// （`applicationWillEnterForeground`）；这一回过后再听到「退到后台了」照平常办，这个记号清掉。
     private var actsInFrontWhileInBackground = false
+    /// 「在后台开始投屏」这一回到时限的那只闹钟，和它是第几回挂的（`armTheBackgroundRunLimit`）。
+    private var backgroundRunLimit: (run: Int, timer: any CancelToken)?
+    private var backgroundRuns = 0
     private var shortcutProbeRounds = 0
     private var awaitRounds = 0
 
@@ -990,6 +1022,13 @@ public actor CastController {
         var receiverLostAt: Instant?
         /// 同一刻墙上的钟：程序的钟在 App 被挂起、手机睡着时不走，回到前台时拿这一只看是不是早过了期限。
         var receiverLostOnTheWall: Date?
+        /// 重连时发现它原来的地址被另一台占了、这一轮没去连，记过那一笔了（`reconnectTarget`）。
+        var addressTakenNoted = false
+        /// 这一次握手里接收端报的编号就是它的身份（对上了）：出画面记进「用过的车机」时带上
+        /// （`RememberedCar.identityHeardInHandshake`）。
+        var identityHeardInHandshake = false
+        /// 这一次是替等着的那一台在清单里认作它的那一行上试的（`StandIn`）；不是为 nil。
+        var standsIn: StandIn?
     }
 
     /// 最近一次送进 `environment.experimentsChanged`（即 `CurrentExperiments` 盒子）的值：
@@ -1583,9 +1622,11 @@ public actor CastController {
 
     /// 这台车机投出了画面：记进「用过的车机」（名字、此刻、端点）。清单不拼的协议、没有稳定身份的不记。表满了
     /// 被挤掉的那一台整台删掉（和「删除此车机」同一个动作），记一笔 `cars.forgotten why=limit`。
-    private func rememberTheCar(_ peer: DiscoveredPeer) {
+    /// - Parameter identityHeardInHandshake: 这一次握手里它报的编号就是它的身份，一起记上。
+    private func rememberTheCar(_ peer: DiscoveredPeer, identityHeardInHandshake: Bool) {
         guard environment.carListProtocols.contains(peer.sinkID),
-            let pushedOut = rememberedCars.used(peer, at: environment.wallClock())
+            let pushedOut = rememberedCars.used(
+                peer, at: environment.wallClock(), identityHeardInHandshake: identityHeardInHandshake)
         else { return }
         carsTable = rememberedCars.all()
         reloadCarMarks()
@@ -1661,6 +1702,8 @@ public actor CastController {
     /// （`resumeTheUsersAskCalledOffInBackground`；叫蓝牙那一头的那一句要等，所以这个入口是 `async`）。
     public func applicationWillEnterForeground() async {
         backgroundShortcutUntil = nil
+        backgroundRunLimit?.timer.cancel()
+        backgroundRunLimit = nil
         // 「在后台开始投屏」办事时照前台的规矩走过一遍，可 App 一直在后台：这一下才是真的回来。
         theAppWasInBackgroundAllAlong()
         theAppCameToTheFront()
@@ -2014,23 +2057,41 @@ public actor CastController {
     ///   （去系统设置里连 Wi‑Fi 再回来的那种）：回来时没到点照样等，到了点就是到点。
     /// - 没在找接收端的话顺手开始找。
     ///
+    /// - 它原来的地址上是一行**没有编号**的（没人宣告、试连到的）：是不是它，握上手才知道。清单里宣告着它的
+    ///   编号的那一行也不一定是它（宣告是它留下的旧的、那个地址上换了一台）。它握手里报的编号和它的身份对上过的
+    ///   （`StandIn`），认作它的那一行握上手不是它就当场拆掉、照「不在」接着等，这一次等待里不再去连那一行
+    ///   ——正等着它时又调一次本方法也不去（重新等满一段）。没对上过的照旧当它投。
+    ///
     /// 记录 `cast.await`：`status=waiting`、`status=appeared waitedMs=`、`status=timed_out`、
-    /// `status=cancelled`。
+    /// `status=cancelled`；试的那一行不是它、接着等的那一下是 `status=waiting after=another_receiver`。
     public func castWhenListed(_ peer: DiscoveredPeer) async {
-        guard peer.sinkID == state.selectedReceiverProtocol else { return }
-        if let listed = state.receivers.current(of: peer) {
-            await begin(listed)
+        guard peer.sinkID == state.selectedReceiverProtocol, !isDeleting(peer) else { return }
+        // 正等着的就是它（认编号——界面再给一遍时名字、地址可能不一样了），而这一次等待里在它那一行上握到过
+        // 别的接收端：那一行不是它，不再去连。
+        var notAt: Set<String> = []
+        if awaiting != nil, let awaited = state.awaitedReceiver?.peer, awaited.sinkID == peer.sinkID,
+            let identity = awaited.identity, identity == peer.identity
+        {
+            notAt = awaitedIsNotAt
+        }
+        if let listed = state.receivers.current(of: peer), !notAt.contains(Self.rowKey(listed)) {
+            // 它握手里的编号对上过：清单里认作它的那一行上开始的这一次是替它试的，握上手不是它就拆掉、
+            // 照「不在」等它（`StandIn`）。
+            let stand = standIn(for: peer, on: listed, since: environment.runtime.clock.now(), notAt: notAt)
+            await begin(listed, standingIn: stand)
             return
+        }
+        // 上一次等到的车可能还在排队等收尾。改等另一台也是新的点按：当场撤队并作废
+        // carryOut 手里的号，否则它一开投就会清掉新等待。已经在投的会话不在这里拆。
+        if queued != nil {
+            intent += 1
+            queued = nil
+            if active == nil { state.session = nil }
         }
         theUserTookOver()
         stopAwaiting(noting: "cancelled")
-        awaitRounds += 1
-        let round = awaitRounds
-        let timer = environment.runtime.clock.schedule(after: Self.receiverReappearLimit) { [weak self] in
-            Task { await self?.awaitedReceiverDidNotAppear(round) }
-        }
-        awaiting = (environment.runtime.clock.now(), timer, round)
-        state.awaitedReceiver = AwaitedReceiver(peer: peer, state: .waiting)
+        awaitedIsNotAt = notAt
+        awaitTheReceiver(peer, since: environment.runtime.clock.now(), for: Self.receiverReappearLimit)
         environment.runtime.note("cast.await", ["status": "waiting"])
         // 没在找的话它永远不会出现：开始找（`startDiscovery` 自己会发布快照）。
         if discoveryIsRunningFine { publish() } else { startDiscovery() }
@@ -2048,6 +2109,18 @@ public actor CastController {
         publish()
     }
 
+    /// 等这一台：挂上到点的那只闹钟（再过 `limit`），快照里摆上「正等着」。`since` 是这一次等待从什么时候算起
+    /// ——头一回是此刻；试了一行不是它的、接着等的那一回是原来那一刻（`theStandInWasAnotherReceiver`）。
+    private func awaitTheReceiver(_ peer: DiscoveredPeer, since: Instant, for limit: TimeSpan) {
+        awaitRounds += 1
+        let round = awaitRounds
+        let timer = environment.runtime.clock.schedule(after: limit) { [weak self] in
+            Task { await self?.awaitedReceiverDidNotAppear(round) }
+        }
+        awaiting = (since, timer, round)
+        state.awaitedReceiver = AwaitedReceiver(peer: peer, state: .waiting)
+    }
+
     /// 把等着的那一台清掉（不发布快照）。正等着的才记一笔；等到了点留在快照里的那一种只是拿掉。
     private func stopAwaiting(noting status: String?) {
         if let waiting = awaiting {
@@ -2056,6 +2129,7 @@ public actor CastController {
             if let status { environment.runtime.note("cast.await", ["status": status]) }
         }
         state.awaitedReceiver = nil
+        awaitedIsNotAt = []
     }
 
     private func awaitedReceiverDidNotAppear(_ round: Int) {
@@ -2063,6 +2137,7 @@ public actor CastController {
             return
         }
         awaiting = nil
+        awaitedIsNotAt = []
         state.awaitedReceiver = AwaitedReceiver(peer: awaited.peer, state: .timedOut)
         environment.runtime.note("cast.await", ["status": "timed_out"])
         publish()
@@ -2075,6 +2150,7 @@ public actor CastController {
         guard waited >= Self.receiverReappearLimit.nanos else { return }
         waiting.timer.cancel()
         awaiting = nil
+        awaitedIsNotAt = []
         state.awaitedReceiver = AwaitedReceiver(peer: awaited.peer, state: .timedOut)
         environment.runtime.note("cast.await", ["status": "timed_out"])
         publish()
@@ -2082,7 +2158,10 @@ public actor CastController {
 
     /// 列表刚变过：等着的那一台在不在里面了。不发布快照（调用方随后会发布）。
     private func awaitedReceiverMayHaveAppeared() {
-        guard let awaited = state.awaitedReceiver, let listed = state.receivers.current(of: awaited.peer)
+        // 必须先检查真正的目标，不能拿原地址上尚未确认身份的那一行判断是否正在删除。
+        // 这里不消费等待或取消闹钟：删除失败时仍按原期限重查，成功时由删除流程清掉。
+        guard let awaited = state.awaitedReceiver, !isDeleting(awaited.peer),
+            let listed = state.receivers.current(of: awaited.peer)
         else {
             return
         }
@@ -2091,26 +2170,82 @@ public actor CastController {
             state.awaitedReceiver = nil
             return
         }
+        // 这一次等待里在这一行上握到过别的接收端：不是它，接着等，不再去连（`theStandInWasAnotherReceiver`）。
+        // 同一个地址上换了一种样子的（原来没有编号、现在带着它的编号宣告出来了）是另一行，照常往下走。
+        if awaitedIsNotAt.contains(Self.rowKey(listed)) { return }
         let waited = environment.runtime.clock.now().nanos &- waiting.since.nanos
         // 到了点、定时器的那一下还没轮到（App 被挂起过，回来时两件事一起到）：按到点算，不自动投。
         guard waited < Self.receiverReappearLimit.nanos else {
             waiting.timer.cancel()
             awaiting = nil
+            awaitedIsNotAt = []
             state.awaitedReceiver = nil
             environment.runtime.note("cast.await", ["status": "timed_out"])
             return
         }
+        // 先看这一次是不是替它试的（它对上过）：要带着这一次等待到此刻握到过别人的那几行，下面清掉之前取。
+        let stand = standIn(for: awaited.peer, on: listed, since: waiting.since, notAt: awaitedIsNotAt)
         waiting.timer.cancel()
         awaiting = nil
+        awaitedIsNotAt = []
         state.awaitedReceiver = nil
         environment.runtime.note("cast.await", ["status": "appeared", "waitedMs": "\(waited / 1_000_000)"])
         if active == nil, teardown == nil, queued == nil {
-            start(listed)
-        } else if let mine = claim(listed) {
+            start(listed, standingIn: stand)
+        } else if let mine = claim(listed, standingIn: stand) {
             // 少见：这当口正有一次投屏在投、或者收尾在途。照用户点它那样排队，等收尾完了再开始——占位在这里
             // 当场做（见 `claim`），要等的那一半另起任务去办。
-            Task { [weak self] in await self?.carryOut(mine, listed) }
+            Task { [weak self] in await self?.carryOut(mine) }
         }
+    }
+
+    /// 等着的那一台此刻在清单里的那一行（`listed`）上开始的投屏，是不是替它试的（`StandIn`）：等着的那一台有
+    /// 编号、握手里报的编号和它的身份对上过，那一行没有编号或者宣告的就是它的编号。不是为 nil——那一行照平常投。
+    private func standIn(
+        for awaited: DiscoveredPeer, on listed: DiscoveredPeer, since: Instant, notAt: Set<String>
+    ) -> StandIn? {
+        guard let identity = awaited.identity, listed.identity == nil || listed.identity == identity,
+            carsTable.first(where: { $0.matches(awaited) })?.identityHeardInHandshake == true
+        else { return nil }
+        return StandIn(awaited: awaited, round: awaitRounds, since: since, notAt: notAt)
+    }
+
+    /// 替等着的那一台在一行没有编号的上面试的那一次，握上手报的编号不是它的（编排器当场拆了，
+    /// `SessionCoordinator.AnotherReceiverAnswered`）：那是另一台。这不是一次投屏的失败——不出失败卡、不自动
+    /// 再试、不按着它不自动连；接着等原来那一台，等的还是原来那一段（从点保存接着重试的那一下算起
+    /// `receiverReappearLimit`），过了点的照「没等到」留着。这个地址记下，这一次等待里那上面没有编号的那一行
+    /// 不再去连。
+    ///
+    /// 记录：`cast.end n= cause=withdrawn why=another_receiver`——这一次没有 `SessionEnding`，诊断记录里跟着快照
+    /// 记的那一条也是「撤回」（`DiagnosticsRecorder`），「投屏记录」里是「开始前已取消」；`cast.await status=waiting
+    /// after=another_receiver`，或者过了点的 `status=timed_out`。不发布快照（调用方随后会发布）。
+    private func theStandInWasAnotherReceiver(_ session: ActiveSession, _ stand: StandIn) {
+        let now = environment.runtime.clock.now()
+        environment.runtime.note(
+            "cast.end",
+            [
+                "n": "\(session.number)", "cause": "withdrawn", "why": "another_receiver",
+                "frames": "\(session.probe.reading().totalFrames)",
+                "afterMs": "\((now.nanos - session.startedAt.nanos) / 1_000_000)",
+            ])
+        // 试的那一会儿里用户又去等别的一台了（给它存了热点、点了保存接着重试）：等的是他后点的那一台，不回头
+        // 换成原来这一台。后点的后来又取消了也一样，所以还要核对等待轮次。
+        guard awaiting == nil, state.awaitedReceiver == nil, stand.round == awaitRounds,
+            !isDeleting(stand.awaited)
+        else { return }
+        let waited = now.nanos &- stand.since.nanos
+        let left = Self.receiverReappearLimit.nanos &- waited
+        guard left > 0 else {
+            awaitedIsNotAt = []
+            state.awaitedReceiver = AwaitedReceiver(peer: stand.awaited, state: .timedOut)
+            environment.runtime.note("cast.await", ["status": "timed_out"])
+            return
+        }
+        awaitedIsNotAt = stand.notAt.union([Self.rowKey(session.progress.peer)])
+        awaitTheReceiver(stand.awaited, since: stand.since, for: TimeSpan(nanos: left))
+        environment.runtime.note("cast.await", ["status": "waiting", "after": "another_receiver"])
+        // 试的那一会儿里它要是已经按编号在清单里露面了：这就投它。
+        awaitedReceiverMayHaveAppeared()
     }
 
     // MARK: 蓝牙上听到的车机一键开投（默认关）
@@ -2183,10 +2318,10 @@ public actor CastController {
     /// `stage=car_located afterMs=`、
     /// `stage=fallback reason=car_not_found afterMs=`；`ble.cast.saved ok=0|1`。都不带名称、密码、是哪一台。
     ///
-    /// - Returns: 这一次投屏开始了没有（`.taken`）。没开始的五种各记一笔 `stage=not_taken reason=`：`off`（没
+    /// - Returns: 这一次投屏开始了没有（`.taken`）。没开始的六种各记一笔 `stage=not_taken reason=`：`off`（没
     ///   打开）、`other_protocol`（用户此刻选的投屏协议不是这一种）、`already_casting`（已经有一次投屏了，见下）、
     ///   `superseded`（等上一次投屏收干净的工夫，用户又点了别的）、`called_off`（这一回是控制器自己去要、又被它
-    ///   自己叫停的）。叫的那一头（`BluetoothCarConnector`）拿它知道
+    ///   自己叫停的）、`deleting`（这一回是替清单里一台要的，而那一台正在删）。叫的那一头（`BluetoothCarConnector`）拿它知道
     ///   该不该说「交出去了」；`already_casting` 那一种答的是 `.alreadyCasting`，那一头不说「没成」。
     ///
     /// 已经有一次投屏了（在投的、正在连的、排着队的）就不接：首页那一行是清单空着、没在投的时候才有的，用户点
@@ -2204,6 +2339,8 @@ public actor CastController {
             bluetoothAskIsFor = nil
             return bluetoothCastNotTaken("called_off")
         }
+        // 这一回是替一台刚删掉的车机要的，蓝牙那一头正被叫停、还没停下：不接。
+        if stoppingAsksOfDeletedCars > 0 { return bluetoothCastNotTaken("deleting") }
         // 这一回是「带着存着的去连之前先取一遍」取来的，可车机给的那一组没有密码：名下那一份带着密码，库里不拿
         // 空的盖它（`saveBluetoothWiFi`），这一次去连也用存着的那一份——拿空密码去连系统当场不认。
         if wifi.password.isEmpty, let pending = fetchingFirst {
@@ -2229,6 +2366,12 @@ public actor CastController {
             wifi, named: name, via: sink, savingIt: true, carWasHeard: true, for: carID)
     }
 
+    /// 带着热点去连的这一次是替清单里这一台起的，而它正在删（等钥匙串回话的那一下，`deletingCars`）：不接。
+    /// 接了的话投屏替它连了起来，随后删除又答「删掉了」——同一台车机又是删掉了、又正在连。别的车机的照接。
+    private func isBeingDeleted(carID: String?) -> Bool {
+        carID.map { deletingCars.contains($0) } ?? false
+    }
+
     /// - Parameter savingIt: 这一组要不要记到找到的那台车机名下。蓝牙里车机刚给的要记；库里取出来的那一组
     ///   （`castToLastReceiverJoiningItsHotspot`）本来就存着，不再存一遍（`ble.cast.saved` 那一笔只说蓝牙拿来的）。
     /// - Parameter carWasHeard: 起这一次的时候蓝牙里听没听到车机（听得到、向它要过热点——要没要到都算）。记到
@@ -2240,6 +2383,7 @@ public actor CastController {
     ) async -> BluetoothCarCastAnswer {
         guard environment.allowsBluetoothCast else { return bluetoothCastNotTaken("off") }
         guard sink == state.selectedReceiverProtocol else { return bluetoothCastNotTaken("other_protocol") }
+        guard !isBeingDeleted(carID: carID) else { return bluetoothCastNotTaken("deleting") }
         guard state.session == nil else {
             _ = bluetoothCastNotTaken("already_casting")
             return .alreadyCasting
@@ -2248,7 +2392,7 @@ public actor CastController {
         stopAwaiting(noting: "cancelled")
         intent += 1
         let mine = intent
-        queued = peer
+        queued = (peer, nil)
         let route: CarRoute = savingIt && !typed ? .hotspotFromBluetooth : .savedHotspot
         pendingJoin = (peer, carID, route)
         await quiesce(mine)
@@ -2468,6 +2612,7 @@ public actor CastController {
         let holds = holdTheKeepAliveForTheBackgroundRun()
         let now = environment.runtime.clock.now()
         backgroundShortcutUntil = Instant(nanos: now.nanos &+ Self.shortcutProbeLimit.nanos)
+        armTheBackgroundRunLimit()
         let answer = await shortcutCast(inBackground: true)
         if answer.isFailure {
             if holds { endTheShortcutProbe(noting: "released") }
@@ -2644,12 +2789,63 @@ public actor CastController {
     /// （`cast.retry state=gave_up why=background_run_over`）——闹钟留着的话，要到进程下一次被叫醒才响，抢在
     /// 下一回操作前面去连一台多半早就不在的车。平常在后台没成的本来就不再试（`whyNotRetried`）。App 不是照这个
     /// 操作的规矩在后台办事的（`actsInFrontWhileInBackground`）不动。
+    ///
+    /// 控制器也不再当自己在前台（`leaveTheFrontIfTheBackgroundRunIsOver`）。
     private func theBackgroundRunIsOver() {
         backgroundShortcutUntil = nil
-        guard actsInFrontWhileInBackground, active == nil, let round = retryRound,
+        backgroundRunLimit?.timer.cancel()
+        backgroundRunLimit = nil
+        if actsInFrontWhileInBackground, active == nil, let round = retryRound,
             round.timer != nil || round.tick != nil
-        else { return }
-        endTheRetryRound(why: "background_run_over")
+        {
+            endTheRetryRound(why: "background_run_over")
+        }
+        leaveTheFrontIfTheBackgroundRunIsOver()
+    }
+
+    /// 「在后台开始投屏」这一回的时限挂一只闹钟。先点起来的那一段保活平常数到同一个点、自己说「到头了」
+    /// （`shortcutProbeAnswered`）；可这期间投屏起来过的那一回保活早让给了那一次投屏、不再数，组合根没接保活的
+    /// 根本没有那一段——到点没人说，控制器就一直当自己在前台。这只闹钟补上这一声。
+    private func armTheBackgroundRunLimit() {
+        backgroundRunLimit?.timer.cancel()
+        backgroundRuns += 1
+        let run = backgroundRuns
+        let timer = environment.runtime.clock.schedule(after: Self.shortcutProbeLimit) { [weak self] in
+            // 另起的任务（照 Tools/ci/tasks-baseline.txt 开头那三条看过）：① 不属于哪一次投屏，没有人取消它，
+            // 所以不看取消；② 句柄不留——它只换回控制器线程说一声就结束；③ 回来先对 `run`：这一回早到头了、
+            // 又运行了新的一回，这一声不算数。
+            Task { await self?.theBackgroundRunReachedItsLimit(run) }
+        }
+        backgroundRunLimit = (run, timer)
+    }
+
+    private func theBackgroundRunReachedItsLimit(_ run: Int) {
+        guard backgroundRunLimit?.run == run else { return }
+        backgroundRunLimit = nil
+        // 先点起来的那一段保活还在数（经蓝牙向车机要的那一回没收场，多保一阵）：它收的时候自己说这一回到头了。
+        // 有一次投屏正走着的不动：它收场时再看（`leaveTheFrontIfTheBackgroundRunIsOver`）。
+        guard shortcutProbe == nil, active == nil else { return }
+        theBackgroundRunIsOver()
+    }
+
+    /// 「在后台开始投屏」那一回到头了（没有可办的、到了时限、被停了）而没有投屏在走：控制器不再当自己在前台
+    /// （`actsInFrontWhileInBackground`），照「退到后台」办——找接收端停掉、不扫描、排着的事停表。
+    ///
+    /// 不这样的话它一直当自己在前台、发现一直开着：别的用过的车机一出现就自动投上去，保活跟着又点起来。出过：
+    /// 上次用的那一台删掉之后运行这个操作，答「没有车机」，另一台随后出现、投了起来。
+    ///
+    /// 这一回还没到头的不动；正走着一次投屏的不动（它收场时再来叫）；人真的打开过 App 的（那个记号在那一下清了，
+    /// `applicationWillEnterForeground`）不动——他在前台，发现照常开着。
+    private func leaveTheFrontIfTheBackgroundRunIsOver() {
+        guard actsInFrontWhileInBackground, !backgroundShortcutIsUnderWay, active == nil else { return }
+        actsInFrontWhileInBackground = false
+        guard !inBackground else { return }
+        inBackground = true
+        theUsersAskMeetsTheBackground()
+        stopScanning(why: "background")
+        joinWaitPauses()
+        retryPauses()
+        stopDiscoveryIfIdleInBackground()
     }
 
     private func shortcutProbeIsReady(_ round: Int) {
@@ -3382,9 +3578,10 @@ public actor CastController {
     }
 
     /// 一次「投这一台」的点按：先把别的都停掉、等它们拆完，再开始。
-    private func begin(_ peer: DiscoveredPeer) async {
-        guard let mine = claim(peer) else { return }
-        await carryOut(mine, peer)
+    /// - Parameter stand: 这一次是替等着的那一台在一行没有编号的上面试的（`StandIn`）；平常为 nil。
+    private func begin(_ peer: DiscoveredPeer, standingIn stand: StandIn? = nil) async {
+        guard let mine = claim(peer, standingIn: stand) else { return }
+        await carryOut(mine)
     }
 
     /// 「投这一台」当场办的那一半：占住「最新的一次点按」。之后用户再点别的（停止、改投另一台），这一次就
@@ -3393,29 +3590,30 @@ public actor CastController {
     /// 和 `carryOut` 分开，是因为有一处不是用户点的、而是另起任务去办的（等着的那一台出现时正有收尾在途）：
     /// 占位要在决定去投的那一刻当场做。留到那个任务里才占的话，这中间用户点的停止反而排在它前面，被它盖掉
     /// ——用户点了停止，却又投上了。
-    private func claim(_ peer: DiscoveredPeer) -> Int? {
-        guard !isDeleting(peer) else { return nil }
+    private func claim(_ peer: DiscoveredPeer, standingIn stand: StandIn? = nil) -> Int? {
+        guard !isDeleting(peer), stand.map({ !isDeleting($0.awaited) }) ?? true else { return nil }
         // 只投选定的那一种投屏协议的接收端。别的协议的行只可能是界面慢了一拍留下的，不理它。
         guard peer.sinkID == state.selectedReceiverProtocol else { return nil }
         // 用户点了要投哪一台：原来等着的那一台不等了（不然它在下面等收尾的工夫里出现，会来抢这一下点按）。
         stopAwaiting(noting: "cancelled")
         intent += 1
-        queued = peer
+        queued = (peer, stand)
         return intent
     }
 
     /// 「投这一台」要等的那一半：把别的都停掉、等它们拆完，再开始。这当口用户又点了别的就不开始。
-    private func carryOut(_ mine: Int, _ peer: DiscoveredPeer) async {
+    /// 转去经蓝牙向车机要热点的那一种不带试连目标（那一次连的是车机给的网络）。
+    private func carryOut(_ mine: Int) async {
         await quiesce(mine)
-        guard mine == intent else { return }
+        guard mine == intent, let (peer, stand) = queued else { return }
         queued = nil
         // 等的时候快照里显示的是「正在连接」；真开始之前先收掉，开始不了（没有可用的源）就不会留着它。
         state.session = nil
         switch hotspotPlan(for: peer) {
         case .asUsual:
-            start(peer)
+            start(peer, standingIn: stand)
         case .probe:
-            start(peer, probing: true)
+            start(peer, probing: true, standingIn: stand)
         case .askCar(let ask):
             // 这台车机名下没存着热点、手机也不在它的网段上：不带凭据请不来，直接经蓝牙向车机要。
             // 等上一次收尾的工夫里 App 退到了后台的不要：蓝牙那一头「退后台就收」的那一下已经过去了，这时新起
@@ -3515,6 +3713,7 @@ public actor CastController {
         // 经蓝牙向车机要到一半的也停（见 `HotspotFlow.stopAsking`）。排在等收尾前面：停止要当场管用。
         await environment.hotspotFlow?.stopAsking?()
         await quiesce(mine)
+        leaveTheFrontIfTheBackgroundRunIsOver()
         stopDiscoveryIfIdleInBackground()
     }
 
@@ -3642,7 +3841,7 @@ public actor CastController {
 
     /// 排着队等上一次收尾的那一台，在快照里的样子：正在连接。没有在排队的（或这一台根本开始不了）为 nil。
     private func queuedSnapshot() -> SessionSnapshot? {
-        guard let peer = queued, environment.sinks.contains(where: { $0.id == peer.sinkID }),
+        guard let peer = queued?.peer, environment.sinks.contains(where: { $0.id == peer.sinkID }),
             let selected = state.selectedSource,
             let option = environment.sources.first(where: { $0.id == selected })
         else { return nil }
@@ -3695,11 +3894,16 @@ public actor CastController {
     /// - Parameter probing: 这一次是「不带凭据、只请手机来连」的试投（`hotspotPlan`）。
     /// - Parameter carKey: 带着热点去连的那一次（起头在暂定的那一台上，它没有身份）是替清单里哪一台用过的车机
     ///   起的（`RememberedCar.key`）；不知道、别的起法为 nil。内容源照那一台名下记着的起，见 `run` 的 `knownAs`。
+    /// - Parameter stand: 这一次是替等着的那一台在一行没有编号的上面试的（`StandIn`）：握上手报的编号不是它的
+    ///   就当场拆掉、接着等它。平常为 nil。
     private func start(
         _ peer: DiscoveredPeer, automatic: Bool = false, joining: CarWiFiCredentials? = nil,
-        probing: Bool = false, becauseHeard: Bool = false, standingFor carKey: String? = nil
+        probing: Bool = false, becauseHeard: Bool = false, standingFor carKey: String? = nil,
+        standingIn stand: StandIn? = nil
     ) {
-        guard !isDeleting(peer) else { return }
+        guard !isDeleting(peer), !isBeingDeleted(carID: carKey),
+            stand.map({ $0.round == awaitRounds && !isDeleting($0.awaited) }) ?? true
+        else { return }
         guard let sink = environment.sinks.first(where: { $0.id == peer.sinkID }),
             let selected = state.selectedSource,
             let option = environment.sources.first(where: { $0.id == selected })
@@ -3797,7 +4001,7 @@ public actor CastController {
             carriesAudio: state.settings.sendsAudio,
             inheritsDisplacedAudio: inheritsDisplacedAudio,
             keepAliveReady: keepAliveLane?.castWillStart(), joining: joining, probing: probing,
-            knownAs: knownAs)
+            knownAs: knownAs, standingIn: stand)
         // 等手机连上车机热点的那一段：每秒报一次已经等了几秒（界面上那个数要在跳，见 `SessionSnapshot.joinWait`）。
         if joining != nil { joinWaitTicks(nextSessionNumber) }
         // 少见：这一次是 App 已经在后台时才开始的（点了投屏马上切走，而上一次还在收尾）。进后台的那一下
@@ -3824,12 +4028,15 @@ public actor CastController {
     ///   画面格式和像素。照暂定的那一台查什么都查不到——先起的那一个只能照猜的格式起，车机连上之后对不上、
     ///   拆了重起，手机的车载界面正连到一半被打断（真机上一回慢了十来秒，一回以「未提供车载界面」收场，再点
     ///   一次才成）。别的起法为 nil：照 `peer` 自己查。
+    /// - Parameter stand: 这一次是替等着的那一台在一行没有编号的上面试的（`StandIn`）：头一条会话握手里报的编号
+    ///   得是它的（交给编排器，`firstReceiverMustSay`），不是就当场拆掉——收场时接着等它（`sessionEnded`）。
+    ///   换布局重来的那一趟不带：那时已经握过手、认过了。
     private func run(
         _ option: SourceOption, to peer: DiscoveredPeer, via sink: any ProjectionSink,
         number: Int, startedBy: String, carriesAudio: Bool, inheritsDisplacedAudio: Bool = false,
         keepAliveReady: AsyncStream<Never>? = nil, receiverSaidNight: Bool? = nil,
         joining: CarWiFiCredentials? = nil, probing: Bool = false, probeSettled: Bool = false,
-        allowsWiFiSwitch: Bool = false, knownAs: DiscoveredPeer? = nil
+        allowsWiFiSwitch: Bool = false, knownAs: DiscoveredPeer? = nil, standingIn stand: StandIn? = nil
     ) {
         let sourceID = option.id
         // 按接收端记着的那几样照哪一台查。
@@ -3967,6 +4174,8 @@ public actor CastController {
             }
         }
         let keepReconnecting = keepReconnectingClosure
+        // 替等着的那一台在一行没有编号的上面试的：头一条会话握手里报的编号得是它的。
+        let mustSay = stand?.awaited.identity
         let audio = SessionAudioTracker(
             sourceProvides: content.capabilities.providesAudio, receiverTakes: sink.capabilities.wantsAudio,
             leftToPhone: !carriesAudio, inheritedDisplacement: inheritsDisplacedAudio)
@@ -4046,10 +4255,12 @@ public actor CastController {
                             maxBackoff: policy.maxBackoff, stableAfter: policy.stableAfter,
                             linkWaitAtStart: linkWaitAtStart, relaysMicrophone: relaysMicrophone,
                             resolvePeer: { [weak self] original in
-                                await self?.currentPeer(of: original) ?? original
+                                await self?.reconnectTarget(for: original, castNumber: number)
+                                    ?? .unconfirmed(original)
                             },
                             locatePeer: locate,
                             keepReconnecting: keepReconnecting,
+                            firstReceiverMustSay: mustSay,
                             onEvent: { report.yield(.progress($0)) },
                             audioPaused: audio.startsPaused, audioDisplaced: audio.startsDisplaced,
                             onAudioOutput: { report.yield(.audio($0)) },
@@ -4111,19 +4322,57 @@ public actor CastController {
             frameRateCap: settings.maxFrameRate, carriesAudio: carriesAudio, audioLanes: audioLanes)
         active?.wifiToSave = joining
         active?.withoutCredentials = probing
+        active?.standsIn = stand
         active?.startedByUser = startedBy == "user"
         active?.allowsWiFiSwitch = switchesWiFi
         // 换布局重来的那一趟（手机早连进来过了）不再掐表。
         active?.probeSettled = probeSettled
         previewTouches.tripBegan(coordinator)
         state.session = SessionSnapshot(
-            peer: peer, source: sourceID, phase: .connecting, reconnects: 0, throughput: .zero,
+            peer: peer, castNumber: number, source: sourceID, phase: .connecting, reconnects: 0,
+            throughput: .zero,
             audio: audio.snapshot)
         castStartedForLiveStats()
     }
 
-    private func currentPeer(of peer: DiscoveredPeer) -> DiscoveredPeer? {
-        state.receivers.current(of: peer)
+    /// 重连之前编排器来问：这一次投屏的接收端现在在哪。
+    ///
+    /// - 在清单里、是按编号认出来的（它自己宣告的，地址可能已经变了）：连它（`.connect`）。
+    /// - 清单里它原来那一行还在、可说不出是不是它（有一头没有编号）；或者不在清单里：照旧去试那个地址
+    ///   （`.unconfirmed`）——刚掉线的车机多半不在清单里，没人宣告、试连到的那一种更是从来不在。这样试的那一轮
+    ///   握上手、报的编号是另一台的，编排器当场拆掉，之后不再这样去试那个地址
+    ///   （`SessionCoordinator.AnotherReceiverAnswered`）。
+    /// - 它原来的地址上现在是**编号不同**的另一台（车机的热点常常是同一个网关地址）：这一轮不连。去连的话连上的
+    ///   是别人的车，画面就投到那儿去了。内容源照旧留着；出过画面的接着等，等满 `receiverReturnLimit` 照
+    ///   「车机没回来」收场。记一笔 `cast.reconnect.held n= why=address_taken`，一次投屏只记头一回。
+    ///
+    /// 认的是这一次投屏认定的那一台：没人宣告、试连到的那一台在握手里报过编号的（`theReceiverSaidWhoItIs`），
+    /// 带着那个编号认。
+    private func reconnectTarget(
+        for original: DiscoveredPeer, castNumber number: Int
+    ) -> SessionCoordinator.ReconnectTarget {
+        var wanted = original
+        if original.identity == nil, let session = active, session.number == number {
+            let known = session.progress.peer
+            if known.id == original.id, known.sinkID == original.sinkID, let identity = known.identity {
+                wanted = DiscoveredPeer(
+                    id: original.id, name: original.name, sinkID: original.sinkID, identity: identity,
+                    origin: original.origin)
+            }
+        }
+        switch state.receivers.whereabouts(of: wanted) {
+        case .here(let current):
+            let recognised = wanted.identity != nil && current.identity == wanted.identity
+            return recognised ? .connect(current) : .unconfirmed(current)
+        case .absent:
+            return .unconfirmed(original)
+        case .takenByAnother:
+            if let session = active, session.number == number, !session.addressTakenNoted {
+                active?.addressTakenNoted = true
+                environment.runtime.note("cast.reconnect.held", ["n": "\(number)", "why": "address_taken"])
+            }
+            return .holdOff
+        }
     }
 
     // MARK: 不带凭据的试投
@@ -4934,6 +5183,14 @@ public actor CastController {
             }
         case .identity(let identity):
             theReceiverSaidWhoItIs(identity, in: &session)
+            // 握手里报的编号就是这一次投屏认定的那一台的身份（宣告出来的和它是同一串；试连到的那一台刚照它认了）：
+            // 这台车机对上过。已经在「用过的车机」表里的当场记上，还没在的等出了画面记进去时带上。
+            if session.progress.peer.identity == identity, !session.identityHeardInHandshake {
+                session.identityHeardInHandshake = true
+                if rememberedCars.heardItsIdentityInHandshake(session.progress.peer) {
+                    carsTable = rememberedCars.all()
+                }
+            }
         case .sourceActivity:
             break
         }
@@ -4946,7 +5203,8 @@ public actor CastController {
                     state.lastReceiverEndpoint = session.progress.peer.id
                     state.receivers.setLastUsed(state.lastReceiver)
                 }
-                rememberTheCar(session.progress.peer)
+                rememberTheCar(
+                    session.progress.peer, identityHeardInHandshake: session.identityHeardInHandshake)
                 // 这一台出了画面：它名下存着的「不自动连」不作数了（上一次为什么没成已经是旧事）。
                 let key = ReceiverInterfaceSize.key(for: session.progress.peer)
                 releaseHold(on: key, by: "picture")
@@ -5000,7 +5258,7 @@ public actor CastController {
     /// 这一次投屏在快照里的样子。
     private func snapshot(of session: ActiveSession) -> SessionSnapshot {
         var snapshot = SessionSnapshot(
-            peer: session.progress.peer, source: session.sourceID,
+            peer: session.progress.peer, castNumber: session.number, source: session.sourceID,
             phase: session.progress.phase, reconnects: session.progress.reconnects,
             throughput: session.probe.reading(), audio: session.audio.snapshot,
             presence: session.progress.presence, sourceActivity: session.sourceActivity)
@@ -5100,6 +5358,19 @@ public actor CastController {
         environment.castEnded?()
         publishExperimentsToEnvironment()
         state.session = nil
+        // 替等着的那一台在一行没有编号的上面试的这一次，头一回握上手报的编号不是它的：那是另一台。不算一次
+        // 投屏的失败——下面那些（失败卡、自动再试、按着不自动连）都不走，接着等原来那一台。
+        if error is SessionCoordinator.AnotherReceiverAnswered, !session.progress.isPastHandshake,
+            let stand = session.standsIn
+        {
+            networkSearchCountsAgain()
+            idleBeginsIfDisarmed()
+            theStandInWasAnotherReceiver(session, stand)
+            publish()
+            leaveTheFrontIfTheBackgroundRunIsOver()
+            stopDiscoveryIfIdleInBackground()
+            return
+        }
         // 用户主动停止不走到这里：`stopCasting` 先把 `active` 清掉了，上面的 guard 就拦下了。
         var cause: SessionEnding.Cause
         // 出过画面之后和接收端的连接断了，连着重连到额度用完也没连上：这时为什么没连上（`gaveUp`）只进记录。
@@ -5203,6 +5474,7 @@ public actor CastController {
             endTheRetryRound(why: "ended_otherwise")
         }
         publish()
+        leaveTheFrontIfTheBackgroundRunIsOver()
         stopDiscoveryIfIdleInBackground()
     }
 
@@ -5362,6 +5634,19 @@ public actor CastController {
         publish()
     }
 
+    /// 改设置里的一项（或几项）：照控制器此刻的设置改，别的项不动。界面改设置走这里。
+    ///
+    /// 界面手里的那一份设置会旧——控制器回话了它才更新。拿那一份改一个字段、整份交回来（`updateSettings`）
+    /// 的话，旧了的那几项就把后来改的盖回去：刚选了车机浏览器、紧跟着拨声音，投屏协议退回原来那一种。
+    /// 这里交来的只是「改哪一项」，落在控制器自己手里最新的那一份上。
+    public func changeSettings(_ change: @Sendable (inout CastSettings) -> Void) async {
+        var settings = state.settings
+        change(&settings)
+        await updateSettings(settings)
+    }
+
+    /// 整份换掉设置。交来的这一份里和现在不一样的项都会改——手里那一份不是刚从控制器读的话，用
+    /// `changeSettings`。
     public func updateSettings(_ settings: CastSettings) async {
         var settings = settings
         // 投屏进行中（含排着队等上一次收尾的）不换投屏协议：这一项照旧，别的照改。进度只画在选定协议的
@@ -5444,9 +5729,7 @@ public actor CastController {
     /// 选投屏协议（接收端的种类）。不认识的忽略；投屏进行中不生效（先停止投屏再改）。
     public func selectReceiverProtocol(_ id: SinkID) async {
         guard environment.sinks.contains(where: { $0.id == id }) else { return }
-        var settings = state.settings
-        settings.preferredReceiverProtocol = id.raw
-        await updateSettings(settings)
+        await changeSettings { $0.preferredReceiverProtocol = id.raw }
     }
 
     private static func selectedReceiverProtocol(
@@ -5480,9 +5763,7 @@ public actor CastController {
     /// 选内容源，对下一次投屏生效（正在进行的投屏不受影响）。不认识的源忽略。
     public func selectSource(_ id: SourceID) async {
         guard environment.sources.contains(where: { $0.id == id }) else { return }
-        var settings = state.settings
-        settings.preferredSource = id.raw
-        await updateSettings(settings)
+        await changeSettings { $0.preferredSource = id.raw }
     }
 
     private static func selectedSource(_ settings: CastSettings, among sources: [SourceOption]) -> SourceID? {
@@ -5875,6 +6156,7 @@ public actor CastController {
         }
         // 接收端那一头的数和麦克风要去问编排器（另一个 actor）；问回来这一次投屏还在才出。
         let sink = await session.coordinator.sinkLiveStats
+        let sampledAt = environment.runtime.clock.now()
         let microphone = await session.coordinator.microphoneUplink
         guard let now = active, now.number == session.number else { return }
         let reading = now.probe.reading()
@@ -5898,7 +6180,7 @@ public actor CastController {
                 video: video, transport: transport,
                 audio: LiveStats.Audio(
                     state: now.audio.snapshot, lanes: now.audioLanes.reading(), microphone: microphone),
-                viewers: sink?.viewers))
+                viewers: sink?.viewers, sampledAt: sampledAt, castNumber: session.number))
     }
 
     private func liveStatsTimerDue() async {
@@ -6071,6 +6353,13 @@ public actor CastController {
         if let active, active.progress.peer.identity == nil, active.carID == receiverKey {
             return false
         }
+        // 等着它时在一行没有编号的上面替它试的那一次（`StandIn`）还没握完手：同样是正连着它。握上手不是它的话
+        // 控制器要回头接着等它——删掉了再等，等的是一台刚删掉的车机。
+        if [active?.standsIn, queued?.stand].contains(where: { stand in
+            stand.map { belongsToDeletedCar($0.awaited) } ?? false
+        }) {
+            return false
+        }
         if pendingJoin?.carID == receiverKey {
             return false
         }
@@ -6091,13 +6380,27 @@ public actor CastController {
         // 先删持久化数据（首位为钥匙串热点）：失败即停，内存状态与其余数据均不动，返回 false。
         guard await carRecords.delete(receiverKey: receiverKey, endpoints: endpoints) else {
             environment.runtime.note("car.deleted", ["ok": "0", "failed": "wifi"])
+            if let awaited = state.awaitedReceiver, belongsToDeletedCar(awaited.peer) {
+                deletingCars.remove(receiverKey)
+                awaitedReceiverMayHaveAppeared()
+                publish()
+            }
             return false
         }
 
         // 替删掉的这一台经蓝牙要着热点的那一回（点表里它那一行、蓝牙里听到它自己去的——不一定是上次用的那
         // 一台）：不算数了，蓝牙那一头叫停。不然要到了照样带着热点回来开投，投的是一台刚删掉的车机。
+        //
+        // **只认替它办的**：每一回起头时记着是替哪一台的（`bluetoothAskIsFor`、`automaticAskIsFor`、
+        // `fetchingFirst.carID`），照记着的认；起头时不知道是哪一台的才照上次用的那一台认。替别的车机要着的
+        // 那一回不动——删的是上次用的那一台也一样（原来删它就把在办的全清了，替另一台要来的热点带回来时认不出
+        // 是替谁要的）。
         let askingForIt = bluetoothAskIsFor == receiverKey
-        let asking = (isLastUsed && (automaticAsk != nil || fetchingFirst != nil)) || askingForIt
+        let fetchingForIt = fetchingFirst?.carID == receiverKey
+        let automaticIsForIt =
+            automaticAsk != nil
+            && ((automaticAskIsFor ?? bluetoothAskIsFor).map { $0 == receiverKey } ?? isLastUsed)
+        let asking = askingForIt || fetchingForIt || automaticIsForIt
         if bluetoothAskFailed?.carID == receiverKey { bluetoothAskFailed = nil }
         // 自动再试的那一轮是替删掉的这一台办的（等着再试、等它出现——不一定是上次用的那一台）：作废。不然到点
         // 照样再试，要的、连的是一台刚删掉的车机。起头时知道是替哪一台的照它认，不知道的照没成的那一台认。
@@ -6111,6 +6414,19 @@ public actor CastController {
         heardStartsThatFailed[receiverKey] = nil
         if waitsToBeHeard == receiverKey { waitsToBeHeard = nil }
         if usersAsk?.key == receiverKey { usersAsk = nil }
+        // 控制器自己接着办的那几样里是替它办的：到此为止（别的车机的不动）。
+        if askingForIt { bluetoothAskIsFor = nil }
+        if fetchingForIt { fetchingFirst = nil }
+        if automaticIsForIt {
+            automaticAsk = nil
+            automaticAskIsFor = nil
+            automaticAskAbout = nil
+            if retryRound == nil { state.autoRetry = nil }
+        }
+        if retryingIt {
+            state.autoRetry = nil
+            cancelTheRetryRound(why: "deleted")
+        }
         if isLastUsed {
             // 上面那一步是等着的。等的工夫里另一台出了画面、成了上次用的：记着的已经是那一台了，它的不清——删掉的
             // 不是它。照开头那一眼清的话，快照里没有上次用的、清单里没有一行标着，存储里却记着那一台，到下一次
@@ -6126,14 +6442,10 @@ public actor CastController {
                 // 人工断开那一格是记在它名下的：跟着清。没有上次用的那一台了，也就没有可自动连的。
                 forgetTheManualDisconnect()
             }
-            theUserTookOver(why: "deleted")
-        } else if let awaited = state.awaitedReceiver?.peer,
-            belongsToDeletedCar(awaited)
-        {
-            theUserTookOver(why: "deleted")
-        } else if askingForIt || retryingIt {
-            theUserTookOver(why: "deleted")
         }
+        // 用户点起头、不知道是替哪一台要的那一回（蓝牙里听到、认不出的那一组）：删的是上次用的那一台时照它认，
+        // 被后台收掉的不再回前台接着要。
+        if isLastUsed, usersAsk?.key == nil, bluetoothAskIsFor == nil { usersAsk = nil }
         // 正等着它重新出现的（改好热点、点了保存接着重试的那一种），或者等到了点还留在首页上的那一项：删掉的
         // 就是它，当场不等了、那一项拿掉。不然它一出现照「等到了」开投，投的是一台刚删掉的车机。
         if let awaited = state.awaitedReceiver?.peer, belongsToDeletedCar(awaited) {
@@ -6159,7 +6471,13 @@ public actor CastController {
         reloadCarMarks()
         environment.runtime.note("car.deleted", [:])
         publish()
-        if asking { await environment.hotspotFlow?.stopAsking?() }
+        if asking {
+            // 叫停要等。等的工夫里那一回带着热点回来的不接（`castToCarHeardOverBluetooth`）：它是替刚删掉的这一台
+            // 要的，这时已经认不出是替谁了。
+            stoppingAsksOfDeletedCars += 1
+            await environment.hotspotFlow?.stopAsking?()
+            stoppingAsksOfDeletedCars -= 1
+        }
         return true
     }
 

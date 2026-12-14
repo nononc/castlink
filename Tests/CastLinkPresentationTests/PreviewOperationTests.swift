@@ -13,6 +13,53 @@ final class PreviewOperationTests: XCTestCase {
     private static let easyConn = SinkID("easyconn.reverse")
     private let preview = CastPreview(rowID: "car", width: 1904, height: 672)
 
+    func testGestureOwnershipChangesEvenWhenTurningTwiceReturnsToTheOriginalOrientation() {
+        var operation = PreviewOperation()
+        operation.open()
+        let original = operation.gestureGeneration
+        XCTAssertFalse(operation.select(.operating))
+        XCTAssertEqual(operation.gestureGeneration, original)
+        XCTAssertTrue(operation.toggleOrientation())
+        XCTAssertTrue(operation.toggleOrientation())
+        XCTAssertEqual(operation.orientation, .landscape)
+        XCTAssertNotEqual(operation.gestureGeneration, original)
+        let rotated = operation.gestureGeneration
+        operation.pressRefused()
+        XCTAssertNotEqual(operation.gestureGeneration, rotated)
+        let blocked = operation.gestureGeneration
+        operation.blockedNoticeExpired()
+        XCTAssertEqual(operation.gestureGeneration, blocked)
+        operation.select(.operating)
+        let active = operation.gestureGeneration
+        operation.close()
+        operation.open()
+        XCTAssertNotEqual(operation.gestureGeneration, active)
+    }
+
+    func testARecoveredFrameSaysItIsOnlyWatchingUntilTheUserOptsIn() async throws {
+        let world = try await DemoWorld.freeze(at: .casting)
+        let snapshot = await world.controller.snapshot
+        for ui in [chinese, english] {
+            var operation = PreviewOperation()
+            operation.open()
+            XCTAssertTrue(operation.pictureInterrupted())
+            XCTAssertFalse(operation.pictureInterrupted())
+            let recovered = try XCTUnwrap(
+                ui.previewOperation(operation, preview: preview, snapshot: snapshot, hasPicture: true))
+            XCTAssertEqual(recovered.notice, ui.copy.previewUpdated)
+            XCTAssertEqual(recovered.guidance, ui.copy.previewUpdated)
+            XCTAssertFalse(recovered.acceptsTouches)
+            XCTAssertTrue(recovered.canSelectOperation)
+            operation.select(.operating)
+            let live = try XCTUnwrap(
+                ui.previewOperation(operation, preview: preview, snapshot: snapshot, hasPicture: true))
+            XCTAssertTrue(live.acceptsTouches)
+            XCTAssertNil(live.notice)
+        }
+        await world.controller.stopCasting()
+        await world.controller.stopDiscovery()
+    }
+
     /// 点开就是「操作」、横屏：入口写的就是「操作」，车载界面是宽的。
     func testOpeningGoesStraightToOperatingInLandscape() {
         var operation = PreviewOperation()
@@ -62,6 +109,24 @@ final class PreviewOperationTests: XCTestCase {
         XCTAssertFalse(operation.close(), "观看时收起：没有手指要放")
     }
 
+    func testInterruptingControlReturnsToWatchingUntilTheUserChoosesControl() {
+        var operation = PreviewOperation()
+        operation.open()
+        XCTAssertTrue(operation.pictureInterrupted(), "第一次中断要撤销手势")
+        XCTAssertFalse(operation.pictureInterrupted(), "重复报中断不用再发一次取消")
+        XCTAssertEqual(operation.mode, .watching)
+        XCTAssertTrue(operation.needsConfirmation)
+        XCTAssertFalse(operation.isBlockedByCar)
+        XCTAssertFalse(operation.acceptsTouches(hasPicture: true))
+        operation.select(.operating)
+        XCTAssertFalse(operation.needsConfirmation)
+        XCTAssertTrue(operation.acceptsTouches(hasPicture: true))
+        operation.pictureInterrupted()
+        operation.close()
+        operation.open()
+        XCTAssertFalse(operation.needsConfirmation, "重新从首页主动打开时不沿用中断状态")
+    }
+
     /// 触摸只在「开着 + 操作 + 画面正显示着」时送进车载界面：人看不到当前的画面就不让他点。
     func testTouchesAreAcceptedOnlyWhileOperatingWithThePictureShowing() {
         var operation = PreviewOperation()
@@ -76,7 +141,7 @@ final class PreviewOperationTests: XCTestCase {
         XCTAssertFalse(operation.acceptsTouches(hasPicture: true), "收起了")
     }
 
-    /// 按下被车机那一头挡掉：说一句；下一次按下成了、到点了、不操作了、收起了，都撤。
+    /// 车机优先：提示退场并不自动恢复手机触控。
     func testARefusedPressIsSaidUntilItNoLongerHolds() {
         var operation = PreviewOperation()
         operation.pressRefused()
@@ -85,20 +150,21 @@ final class PreviewOperationTests: XCTestCase {
         operation.open()
         operation.pressRefused()
         XCTAssertTrue(operation.isBlockedByCar)
-        operation.pressAccepted()
-        XCTAssertFalse(operation.isBlockedByCar, "下一次按下成了")
-
-        operation.pressRefused()
+        XCTAssertEqual(operation.mode, .watching)
+        XCTAssertFalse(operation.acceptsTouches(hasPicture: true))
         operation.blockedNoticeExpired()
         XCTAssertFalse(operation.isBlockedByCar, "到点了")
-
-        operation.pressRefused()
-        operation.select(.watching)
-        XCTAssertFalse(operation.isBlockedByCar, "不操作了")
+        XCTAssertFalse(operation.acceptsTouches(hasPicture: true))
         operation.pressRefused()
         XCTAssertFalse(operation.isBlockedByCar, "观看时晚到的一句不记")
 
         operation.select(.operating)
+        XCTAssertTrue(operation.acceptsTouches(hasPicture: true))
+        operation.pressRefused()
+        XCTAssertTrue(operation.isBlockedByCar)
+        operation.select(.operating)
+        XCTAssertFalse(operation.isBlockedByCar, "主动选择操作时撤下旧提示")
+
         operation.pressRefused()
         operation.close()
         XCTAssertFalse(operation.isBlockedByCar, "收起了")
@@ -106,9 +172,8 @@ final class PreviewOperationTests: XCTestCase {
         XCTAssertFalse(operation.isBlockedByCar, "再点开是干净的")
     }
 
-    /// 屏上的字就这几个：车机的名字、「观看」「操作」、切方向写的是点了之后变成什么、「完成」。
-    /// 没有「停止投屏」，没有分辨率。
-    func testTheScreenSaysOnlyTheseWords() async throws {
+    /// 车机名和状态分开，画面下方说清触控范围。没有「停止投屏」，没有分辨率。
+    func testTheScreenDescribesTheCurrentModeAndTheDestinationOrientation() async throws {
         let world = try await DemoWorld.freeze(at: .casting)
         let snapshot = await world.controller.snapshot
         let name = chinese.displayName(of: try XCTUnwrap(snapshot.session).peer)
@@ -118,6 +183,8 @@ final class PreviewOperationTests: XCTestCase {
         let landscape = try XCTUnwrap(
             chinese.previewOperation(operation, preview: preview, snapshot: snapshot, hasPicture: true))
         XCTAssertEqual(landscape.title, name)
+        XCTAssertEqual(landscape.status, chinese.copy.statusCasting)
+        XCTAssertEqual(landscape.guidance, chinese.copy.previewControlHint)
         XCTAssertEqual(landscape.watchTitle, "观看")
         XCTAssertEqual(landscape.operateTitle, "操作")
         XCTAssertEqual(landscape.mode, .operating)
@@ -137,12 +204,13 @@ final class PreviewOperationTests: XCTestCase {
             chinese.previewOperation(operation, preview: preview, snapshot: snapshot, hasPicture: true))
         XCTAssertEqual(portrait.orientationTitle, "横屏")
         XCTAssertEqual(portrait.mode, .watching)
+        XCTAssertEqual(portrait.guidance, chinese.copy.previewWatchHint)
         XCTAssertFalse(portrait.acceptsTouches)
         XCTAssertEqual(portrait.pictureLabel, "投屏画面", "观看时旁白不说「操作中」")
 
         let words = [
             landscape.title, landscape.watchTitle, landscape.operateTitle, landscape.orientationTitle,
-            landscape.doneTitle, portrait.orientationTitle,
+            landscape.doneTitle, portrait.orientationTitle, landscape.guidance, portrait.guidance,
         ]
         for word in words {
             XCTAssertFalse(word.contains("停止"), word)
@@ -170,21 +238,27 @@ final class PreviewOperationTests: XCTestCase {
         }
         XCTAssertEqual(notice(hasPicture: false), "正在接收画面")
         XCTAssertNil(notice(hasPicture: true))
+        XCTAssertEqual(
+            chinese.previewOperation(operation, preview: preview, snapshot: snapshot, hasPicture: false)?
+                .guidance, chinese.copy.previewExitHint)
 
         operation.pressRefused()
         XCTAssertEqual(notice(hasPicture: true), "车机屏幕正在操作")
+        let blocked = try XCTUnwrap(
+            chinese.previewOperation(operation, preview: preview, snapshot: snapshot, hasPicture: true))
+        XCTAssertEqual(blocked.status, chinese.copy.previewCarPriority)
+        XCTAssertEqual(blocked.guidance, chinese.copy.previewCarHasControl)
         XCTAssertEqual(notice(hasPicture: false), "正在接收画面", "没有画面时先说这一句")
         XCTAssertEqual(
             english.previewOperation(operation, preview: preview, snapshot: snapshot, hasPicture: true)?
                 .notice,
             "The car’s screen is in use")
 
-        operation.select(.watching)
+        operation.blockedNoticeExpired()
         XCTAssertNil(notice(hasPicture: true))
     }
 
-    /// 断了在重连、等网络：这一页留着，照样收触摸（断的是车机那一头，内容源还在出画面）；画面上写首页那一行的那一句，
-    /// 名字前面的点不是绿的。这时按下被车机挡掉的那一句先不说（先说断了）。连回来就撤。
+    /// 断了在重连、等网络：这一页留着，说明状态。上一刻的画面还在，也不保留蓝框或接收触摸。
     func testWhileTheCarReconnectsTheScreenStaysAndSaysSo() async throws {
         let world = try await DemoWorld.freeze(at: .casting)
         var snapshot = await world.controller.snapshot
@@ -204,8 +278,9 @@ final class PreviewOperationTests: XCTestCase {
         XCTAssertFalse(try screen().isLive)
         XCTAssertEqual(try screen().notice, chinese.status(of: session).title)
         XCTAssertTrue(try screen().notice?.hasPrefix("连接中断，正在重新连接") ?? false)
-        XCTAssertTrue(try screen().acceptsTouches, "内容源还在出画面：照样点得了")
-        XCTAssertEqual(try screen().mode, .operating)
+        XCTAssertFalse(try screen().acceptsTouches)
+        XCTAssertFalse(try screen().canSelectOperation)
+        XCTAssertEqual(try screen().mode, .watching)
 
         operation.pressRefused()
         XCTAssertEqual(try screen().notice, chinese.status(of: session).title, "先说断了")
@@ -214,12 +289,48 @@ final class PreviewOperationTests: XCTestCase {
         snapshot.session = session
         XCTAssertFalse(try screen().isLive)
         XCTAssertEqual(try screen().notice, chinese.status(of: session).title)
+        XCTAssertFalse(try screen().acceptsTouches)
+        XCTAssertEqual(try screen().pictureLabel, chinese.copy.previewLabel)
 
         session.phase = .streaming(.hd1080p30)
         snapshot.session = session
-        operation.pressAccepted()
+        operation.blockedNoticeExpired()
         XCTAssertTrue(try screen().isLive)
         XCTAssertNil(try screen().notice, "连回来就撤")
+    }
+
+    func testWhileTheCarIsAwayOrThePreviewLacksAFreshPictureControlIsUnavailable() async throws {
+        let world = try await DemoWorld.freeze(at: .casting)
+        var snapshot = await world.controller.snapshot
+        var operation = PreviewOperation()
+        operation.open()
+        func screen(_ picture: Bool) throws -> PreviewOperationScreen {
+            try XCTUnwrap(
+                chinese.previewOperation(operation, preview: preview, snapshot: snapshot, hasPicture: picture)
+            )
+        }
+        XCTAssertTrue(try screen(true).canSelectOperation)
+        XCTAssertFalse(try screen(false).canSelectOperation)
+        XCTAssertFalse(try screen(false).acceptsTouches)
+        snapshot.session?.presence = .away
+        XCTAssertFalse(CastPresentation.canOperatePreview(snapshot))
+        XCTAssertFalse(try screen(true).canSelectOperation)
+        XCTAssertFalse(try screen(true).acceptsTouches)
+        XCTAssertNotNil(try screen(true).notice)
+        snapshot.session?.presence = .recovering
+        XCTAssertFalse(try screen(true).canSelectOperation)
+        XCTAssertEqual(try screen(true).notice, chinese.copy.previewRestoring)
+        snapshot.session?.presence = .presenting
+        for activity in [
+            SourceActivity(isRecallingPhone: true),
+            SourceActivity(isSwitchingWiFi: true),
+            SourceActivity(isReconnectingWiFi: true),
+        ] {
+            snapshot.session?.sourceActivity = activity
+            XCTAssertFalse(try screen(true).acceptsTouches)
+            XCTAssertFalse(try screen(true).canSelectOperation)
+            XCTAssertEqual(try screen(true).mode, .watching)
+        }
     }
 
     /// 没开着、没有预览那一块（设置里关了、这一次投屏收场了）：没有这一页——开着的由视图模型收起。
@@ -241,7 +352,7 @@ final class PreviewOperationTests: XCTestCase {
             chinese.previewOperation(operation, preview: preview, snapshot: notCasting, hasPicture: true))
     }
 
-    /// 卡片预览右上角的「操作」只在正在出画面时点得了：连接中那一块留着（布局不跳），可没有当前的画面。
+    /// 「全屏操作」只在传输中可用。
     func testTheEntryOnTheCardWorksOnlyWhileThePictureIsOut() async throws {
         let casting = try await DemoWorld.freeze(at: .casting)
         var snapshot = await casting.controller.snapshot
@@ -348,6 +459,34 @@ final class PreviewOperationTests: XCTestCase {
             return place(
                 layout, x: end...end,
                 y: layout.padding.top...(layout.padding.top + PreviewStageLayout.barHeight))
+        }
+    }
+
+    func testTheReferenceFramesLeaveRoomForTheBorderAndGuidance() throws {
+        let upright = PreviewStageLayout(safeWidth: 390, safeHeight: 759, orientation: .portrait)
+        let tall = try XCTUnwrap(upright.pictureRect(videoWidth: 1904, videoHeight: 672))
+        XCTAssertEqual(tall.x, 13)
+        XCTAssertEqual(tall.width, 364)
+        XCTAssertEqual(51 + tall.y, 327, accuracy: 1)
+        XCTAssertEqual(tall.height, 128.5, accuracy: 0.1)
+        let landscape = PreviewStageLayout(safeWidth: 726, safeHeight: 369, orientation: .landscape)
+        let wide = try XCTUnwrap(landscape.pictureRect(videoWidth: 1904, videoHeight: 672))
+        XCTAssertEqual(59 + wide.x, 67)
+        XCTAssertEqual(wide.width, 710)
+        XCTAssertEqual(wide.y, 71, accuracy: 1)
+        XCTAssertEqual(wide.height, 250.6, accuracy: 0.1)
+        for layout in [upright, landscape, Screen.iPhone14Upright.layout(.landscape)] {
+            for (w, h) in [(720, 1280), (1920, 1080), (1904, 672)] {
+                let rect = try XCTUnwrap(layout.pictureRect(videoWidth: w, videoHeight: h))
+                XCTAssertEqual(rect.width / rect.height, Double(w) / Double(h), accuracy: 0.0001)
+                XCTAssertGreaterThanOrEqual(rect.x - 3, layout.padding.leading)
+                XCTAssertLessThanOrEqual(rect.x + rect.width + 3, layout.width - layout.padding.trailing)
+                XCTAssertGreaterThanOrEqual(rect.y, layout.padding.top + PreviewStageLayout.barHeight)
+                let foot =
+                    layout.isPortrait
+                    ? PreviewStageLayout.handbarHeight + PreviewStageLayout.handbarBottom : 0
+                XCTAssertLessThanOrEqual(rect.y + rect.height + layout.hintGap + 22, layout.height - foot)
+            }
         }
     }
 
@@ -466,23 +605,28 @@ final class PreviewOperationTests: XCTestCase {
             contentsOf: root.appendingPathComponent("Sources/AppUI/CastViewModel.swift"),
             encoding: .utf8)
 
+        XCTAssertTrue(home.contains("let livePicture = model.livePicture(from: block)"))
         XCTAssertTrue(
-            home.contains("hasLivePicture: $hasLivePicture"),
-            "HomeView 须把独立于暂停封面的 hasLivePicture 传给 LivePreviewView")
-        XCTAssertTrue(
-            home.contains("hasPicture: hasLivePicture"),
-            "HomeView 报给模型的须是 hasLivePicture，而非暂停残留的 hasPicture")
+            home.contains("hasPicture: $hasPicture, hasLivePicture: livePicture"),
+            "暂停封面和活动显示层的新画面各用自己的标志")
+        XCTAssertTrue(home.contains("hasPicture: livePicture.wrappedValue, from: block"))
         XCTAssertTrue(
             live.contains("if hasLivePicture { hasLivePicture = false }"),
             "LivePreviewView 暂停、不活动、清屏或离屏时须复位 hasLivePicture")
+        let accepted = try XCTUnwrap(live.range(of: "if outcome == .enqueued {"))
+        let dropped = try XCTUnwrap(live.range(of: "else if outcome == .droppedBackpressure {"))
+        let recovering = try XCTUnwrap(live.range(of: "else if outcome == .recoveredFromFailure {"))
         XCTAssertTrue(
-            live.contains("if !hasLivePicture { hasLivePicture = true }"),
-            "LivePreviewView 须在新帧入队成功后才置位 hasLivePicture")
+            live[accepted.upperBound..<dropped.lowerBound].contains(
+                "model.canOperatePreview { hasLivePicture = true }"),
+            "连接可用且新帧成功入队才能恢复实时画面")
         XCTAssertTrue(
-            viewModel.contains("let livePicture = playing && hasPicture && preview != nil"),
-            "CastViewModel.cardPreviewChanged 须仅在播放中且有画面时视作实时画面")
+            live[dropped.upperBound..<recovering.lowerBound].contains("hasLivePicture = false"),
+            "显示层背压丢帧即暂停触控")
+        XCTAssertTrue(viewModel.contains("cardPreviewPlaying = playing && preview != nil"))
+        XCTAssertTrue(viewModel.contains("updateLivePicture(cardPreviewPlaying && hasPicture && !changed)"))
         XCTAssertTrue(
-            viewModel.contains("if !cardPreviewPlaying { cardPreviewHasPicture = false }"),
-            "CastViewModel.openPreviewOperation 从暂停态点开时须清掉旧画面标记")
+            viewModel.contains("!cardPreviewPlaying || cardPreview?.hasSameSurface(as: preview) != true"),
+            "暂停后或切换目标后打开全屏须等新画面")
     }
 }

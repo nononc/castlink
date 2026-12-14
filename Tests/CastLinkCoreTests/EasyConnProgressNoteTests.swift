@@ -55,7 +55,7 @@ final class EasyConnProgressNoteTests: XCTestCase {
             [
                 [
                     "afterMs": "5200", "pulls": "3", "empty": "1", "avgWaitMillis": "2.0", "dropped": "3",
-                    "jumps": "1", "clears": "0", "skipped": "0",
+                    "jumps": "1", "clears": "0", "skipped": "0", "written": "0", "writeFailed": "0",
                 ]
             ])
 

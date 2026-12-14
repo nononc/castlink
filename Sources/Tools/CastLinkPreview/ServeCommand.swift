@@ -411,7 +411,7 @@ private final class EventPrinter: @unchecked Sendable {
 
     /// 观众自报的播放情况：每份都进 JSON；给人看的只在内容变了的时候说一句。
     func viewer(_ report: BrowserWire.ViewerReport) {
-        emit([
+        var event: [String: Any] = [
             "event": "viewer", "viewer": report.viewer, "decoder": report.decoder,
             "secure": report.secureContext, "visible": report.visible, "codec": report.codec,
             "width": report.width,
@@ -419,7 +419,11 @@ private final class EventPrinter: @unchecked Sendable {
             "audio": report.audio, "audioPlayed": report.audioPacketsPlayed, "errors": report.errorCount,
             "lastError": report.lastError, "status": report.status,
             "viewW": report.viewWidth, "viewH": report.viewHeight, "dpr": report.pixelRatio,
-        ])
+        ]
+        // 画了几帧、上屏了几帧：页面报了才带（老页面不报）。
+        if let drawn = report.framesDrawn { event["framesDrawn"] = drawn }
+        if let presented = report.framesPresented { event["framesPresented"] = presented }
+        emit(event)
         let window = report.viewPixels.map { "，窗口 \($0.width)x\($0.height) 像素" } ?? ""
         let summary =
             "\(report.decoder) \(report.codec) \(report.width)x\(report.height)\(window) 声音 \(report.audio)"

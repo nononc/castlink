@@ -14,8 +14,13 @@ struct CastDetailView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.dismiss) private var dismiss
-    /// 从首页哪一台点进来的；那一台不在列表里了（正在投的、刚失败的那台下线了）时照旧说这一次投屏。
+    /// 从首页哪一行点进来的（那一行的标识）。
     var receiverID: String?
+    /// 点的那一刻那一行说的那一台。这一页从头到尾是它的：它此刻是谁、在不在清单里照
+    /// `CastPresentation.receiverDetails(openedFor:in:)`——它下线了、换了地址、地址被别的车占了，说的都还是它，
+    /// 不改说正在投的另一台；正在投的、刚失败的就是它时才跟着那一次说。点的那一行说的是一次投屏、那一台不在
+    /// 清单里的为 nil：这一页跟着那一次投屏说。
+    var tapped: DiscoveredPeer?
     /// 从首页最前面那一组的名字那一行点进来的那一台车机（它名下那几样设置的键）：它不在清单里也说得了它——
     /// 没在投，下面是它名下的设置；它随后出现在清单里，这一页就换成清单里那一行的详情
     /// （`CastPresentation.carDetails(forKey:in:)`）。蓝牙那一头正替它办着的时候顶上说首页那一组那一句、给
@@ -34,10 +39,8 @@ struct CastDetailView: View {
 
     var body: some View {
         let copy = model.copy
-        let car = carKey.flatMap { model.presentation.carDetails(forKey: $0, in: model.snapshot) }
-        let receiver =
-            receiverID.flatMap { id in model.snapshot.receivers.rows.first { $0.peer.id == id } }
-            ?? car.flatMap { $0.hostsTheCast ? nil : $0.row }
+        let car = Self.subject(tapped: tapped, carKey: carKey, model: model)
+        let receiver = car.flatMap { $0.hostsTheCast ? nil : $0.row }
         let bluetoothIsAsking = CastPresentation.isAskingCarOverBluetooth(model.bluetoothCarConnection)
         let asking =
             bluetoothIsAsking
@@ -52,6 +55,10 @@ struct CastDetailView: View {
             bluetoothIsAsking: bluetoothIsAsking, asking: asking)
         let activeSession = Self.activeSession(in: model.snapshot, for: receiver)
         let peer = receiver?.peer ?? model.snapshot.session?.peer ?? model.snapshot.failedPeer
+        let historyTarget = CastHistoryTarget(
+            peer: tapped?.identity != nil
+                ? tapped : peer ?? car?.row.peer ?? model.snapshot.awaitedReceiver?.peer,
+            number: activeSession?.castNumber)
         // 顶上跟着那一次投屏（或者 App 自己接着办的那一轮）说的时候，设置那几组还是这台车机自己的。
         let owner = receiver ?? car?.row
         let settingsCar = model.presentation.settingsCar(about: owner, in: model.snapshot)
@@ -102,9 +109,9 @@ struct CastDetailView: View {
                     RowButton(title: copy.stopCasting, role: .destructive) {
                         if detail.stopsBluetoothAsk { model.stopBluetoothCar() } else { model.stopCasting() }
                     }
-                case .retry?:
+                case .retry(let target)?:
                     RowButton(title: wifiFirst ? copy.retryAnyway : copy.retry, quiet: wifiFirst) {
-                        model.retry()
+                        model.retry(target)
                     }
                 case .start?:
                     if let receiver {
@@ -122,11 +129,19 @@ struct CastDetailView: View {
                 case .chooseCertificate(let replacing)?:
                     // 上一次是因为证书没投成的：去换证书，存好了接着投这一台（首页那一行同一个按钮）
                     RowButton(title: replacing ? copy.certificateReplace : copy.certificateImport) {
-                        model.chooseCertificateFiles(thenCasting: receiverID ?? model.snapshot.failedPeer?.id)
+                        model.chooseCertificateFiles(
+                            thenCasting: receiver?.peer.id ?? model.snapshot.failedPeer?.id)
                     }
                     .disabled(model.certificateReading)
                 case nil:
-                    EmptyView()
+                    if let key = carKey, let target = model.offlineHomeTarget(for: key) {
+                        Button(target.actionTitle ?? copy.connect) {
+                            model.performHomeAction(target)
+                            model.castPath.removeAll()
+                        }
+                        .buttonStyle(CastButtonStyle(kind: .primary))
+                        .disabled(!target.canAct)
+                    }
                 }
                 if detail.offersWiFiSettings, !wifiFirst {
                     RowButton(title: wifiTitle, quiet: detail.action != nil) {
@@ -174,7 +189,8 @@ struct CastDetailView: View {
                     let summary = detail.history?.diagnosticsSummary
                     let failed = detail.history?.diagnosticsFailed == true
                     NavigationLink {
-                        LiveCastDiagnosticsView(model: model, receiverID: receiverID, initialEntry: entry)
+                        LiveCastDiagnosticsView(
+                            model: model, target: historyTarget, initialEntry: entry)
                     } label: {
                         LabeledContent {
                             if let summary {
@@ -261,13 +277,17 @@ struct CastDetailView: View {
         // 主屏只显示一行概要，不跑定时轮询：进页或投屏阶段变化时读一次，刚结束时最多补读一次等收尾落盘。
         .task(id: refreshKey) {
             guard scenePhase == .active else { return }
-            entry = await Self.latest(model)
+            let latest = await Self.latest(model, for: historyTarget)
+            guard !Task.isCancelled else { return }
+            entry = latest
             if model.snapshot.session == nil,
                 entry == nil || entry?.detail.stages.contains(where: { $0.state == .inProgress }) == true
             {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
                 guard !Task.isCancelled else { return }
-                entry = await Self.latest(model)
+                let finished = await Self.latest(model, for: historyTarget)
+                guard !Task.isCancelled else { return }
+                entry = finished
             }
         }
     }
@@ -275,6 +295,7 @@ struct CastDetailView: View {
     private struct RefreshKey: Equatable {
         let active: Bool
         let casting: Bool
+        let number: Int?
         let streaming: Bool
         let lastEnding: SessionEnding?
         let hasFailure: Bool
@@ -285,8 +306,16 @@ struct CastDetailView: View {
         var streaming = false
         if let session, case .streaming = session.phase { streaming = true }
         return RefreshKey(
-            active: scenePhase == .active, casting: session != nil, streaming: streaming,
+            active: scenePhase == .active, casting: session != nil, number: session?.castNumber,
+            streaming: streaming,
             lastEnding: model.snapshot.lastEnding, hasFailure: model.snapshot.lastFailure != nil)
+    }
+
+    /// 这一页是替谁开的、它此刻是谁：从车机那一页进来的照 `carDetails(forKey:in:)`，从首页一行点进来的照
+    /// `receiverDetails(openedFor:in:)`；都不是（跟着这一次投屏说的那一页）为 nil。下面的「连接诊断」也照这里取。
+    static func subject(tapped: DiscoveredPeer?, carKey: String?, model: CastViewModel) -> CarInDetails? {
+        carKey.flatMap { model.presentation.carDetails(forKey: $0, in: model.snapshot) }
+            ?? tapped.map { model.presentation.receiverDetails(openedFor: $0, in: model.snapshot) }
     }
 
     /// 正在进行的会话是否属于当前这一台车机（未指定 `receiver` 时视为当前会话）。
@@ -296,13 +325,13 @@ struct CastDetailView: View {
         return CastPresentation.isSameReceiver(receiver.peer, session.peer) ? session : nil
     }
 
-    /// 最近那一次投屏在记录里的样子。读文件放到后台：记录文件可能有上百 KB。
-    static func latest(_ model: CastViewModel) async -> CastHistoryEntry? {
+    /// 只重读目标车机的记录。读文件放到后台：记录文件可能有上百 KB。
+    static func latest(_ model: CastViewModel, for target: CastHistoryTarget) async -> CastHistoryEntry? {
         guard let stores = model.diagnostics?.stores else { return nil }
         let presentation = model.presentation
         let now = Date()
         return await Task.detached(priority: .userInitiated) {
-            presentation.castHistory(stores.flatMap { $0.records() }, now: now, limit: 1).first
+            presentation.historyEntry(in: stores.flatMap { $0.records() }, target: target, now: now)
         }.value
     }
 
@@ -456,43 +485,56 @@ struct CastDetailView: View {
 /// 车机详情的二级「连接诊断」：复用 `CastHistorySections` 展示本次投屏记录的四段连接过程、
 /// 投屏汇总、查看日志与复制原始记录；投屏进行中同步展示详细信息与 60 秒实时吞吐图，并按阶段定时重读记录。
 @MainActor
-private struct LiveCastDiagnosticsView: View {
+struct LiveCastDiagnosticsView: View {
     @ObservedObject var model: CastViewModel
     @Environment(\.scenePhase) private var scenePhase
-    let receiverID: String?
+    @State private var target: CastHistoryTarget
     @State private var entry: CastHistoryEntry?
 
-    init(model: CastViewModel, receiverID: String?, initialEntry: CastHistoryEntry?) {
+    init(model: CastViewModel, target: CastHistoryTarget, initialEntry: CastHistoryEntry?) {
         self.model = model
-        self.receiverID = receiverID
-        _entry = State(initialValue: initialEntry)
+        var pinned = target
+        let initial = initialEntry.flatMap { target.includes($0) ? $0 : nil }
+        if let initial { pinned.pin(initial) }
+        _target = State(initialValue: pinned)
+        _entry = State(initialValue: initial)
+    }
+
+    private var activeSession: SessionSnapshot? {
+        let session = model.snapshot.session
+        return target.follows(session) ? session : nil
     }
 
     var body: some View {
         let copy = model.copy
-        let receiver = receiverID.flatMap { id in model.snapshot.receivers.rows.first { $0.peer.id == id } }
         let detail = model.presentation.castDetail(
-            model.snapshot, history: entry, receiver: receiver, savedWiFi: model.savedWiFi,
-            waitedForInCar: model.waitedForInCar)
-        let activeSession = CastDetailView.activeSession(in: model.snapshot, for: receiver)
+            model.snapshot, history: nil,
+            savedWiFi: model.savedWiFi, waitedForInCar: model.waitedForInCar)
+        let showsNumbers = activeSession != nil && !detail.numbers.isEmpty
         List {
-            if !detail.numbers.isEmpty {
+            if showsNumbers {
                 Section {
                     ForEach(detail.numbers) { row in
                         SpokenLabeledContent(title: row.title, value: row.value, copy: copy)
                     }
                 } header: {
                     Text(copy.sessionDetails)
+                }
+            }
+            if activeSession != nil, detail.state == .live || detail.state == .away {
+                Section {
+                    LiveStatsGrid(model: model, detailed: true)
+                } header: {
+                    Text(copy.liveStats)
                 } footer: {
-                    // 首页合成一张卡时，三行实时数下面那段解释挪到这里
-                    if HomeView.castCardLayout != nil { Text(copy.liveStatsFooter) }
+                    Text(copy.liveStatsFooter)
                 }
             }
             if let session = activeSession, !model.history.isEmpty {
                 sendingSection(session)
             }
-            if let history = detail.history {
-                if detail.numbers.isEmpty {
+            if let history = entry?.detail {
+                if !showsNumbers {
                     Section {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(history.summary)
@@ -504,7 +546,10 @@ private struct LiveCastDiagnosticsView: View {
                 }
                 CastHistorySections(
                     detail: history, copy: copy,
-                    export: model.diagnosticsFile(forCastStartedAt: history.started))
+                    export: model.diagnosticsFile(forCastStartedAt: history.started),
+                    exportAll: model.diagnosticsFile)
+            } else if activeSession == nil {
+                Text(copy.noRecentCasts).foregroundStyle(.secondary)
             }
         }
         .navigationTitle(copy.connectionDiagnostics)
@@ -524,7 +569,7 @@ private struct LiveCastDiagnosticsView: View {
     }
 
     private var followKey: FollowKey {
-        let session = model.snapshot.session
+        let session = activeSession
         var streaming = false
         if let session, case .streaming = session.phase { streaming = true }
         return FollowKey(
@@ -537,10 +582,13 @@ private struct LiveCastDiagnosticsView: View {
     private func follow() async {
         var lastRound = false
         while !Task.isCancelled {
-            entry = await CastDetailView.latest(model)
+            let refreshed = await CastDetailView.latest(model, for: target)
+            guard !Task.isCancelled else { return }
+            if let refreshed { target.pin(refreshed) }
+            entry = refreshed
             if lastRound { return }
-            if model.snapshot.session == nil { lastRound = true }
-            let every = CastPresentation.historyRefreshInterval(model.snapshot.session)
+            if activeSession == nil { lastRound = true }
+            let every = CastPresentation.historyRefreshInterval(activeSession)
             try? await Task.sleep(nanoseconds: UInt64(every * 1_000_000_000))
         }
     }
@@ -570,7 +618,7 @@ private struct LiveCastDiagnosticsView: View {
             LabeledContent(copy.sentBitrate, value: CastPresentation.bitrateText(throughput.bitsPerSecond))
             #endif
             LabeledContent(
-                copy.framesSent, value: copy.frames(CastPresentation.grouped(throughput.totalFrames)))
+                copy.framesProduced, value: copy.frames(CastPresentation.grouped(throughput.totalFrames)))
             LabeledContent(copy.keyframes, value: String(throughput.totalKeyframes))
             LabeledContent(copy.reconnections, value: copy.times(session.reconnects))
         } header: {

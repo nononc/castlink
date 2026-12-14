@@ -7,6 +7,33 @@ import XCTest
 
 @testable import EasyConnSink
 
+extension MediaChannel {
+    /// 等写任务把此刻该上线的都发完（它正卡在一次发送里的话，等到那一下回来）。往线上写不在调用方身上：入队、
+    /// 车机来拉都当场返回，照线上的东西断言之前先等到这里。
+    func written() async {
+        while !writerIsIdle { await Task.yield() }
+    }
+
+    func enqueueAndWrite(_ data: Data, keyframe: Bool, formatEpoch epoch: Int = 0) async {
+        await enqueue(data, keyframe: keyframe, formatEpoch: epoch)
+        await written()
+    }
+
+    func grantCreditAndWrite() async {
+        await grantCredit()
+        await written()
+    }
+
+    @discardableResult
+    func primeAndWrite(_ keyframe: Data, formatEpoch epoch: Int = 0, onlyWhileWaiting: Bool = false) async
+        -> Bool
+    {
+        let primed = await prime(keyframe, formatEpoch: epoch, onlyWhileWaiting: onlyWhileWaiting)
+        await written()
+        return primed
+    }
+}
+
 /// 拉帧式视频通道 MediaChannel：信用流控 + 预取 + 超龄/溢出要关键帧 + 无帧保活。
 final class MediaChannelTests: XCTestCase {
     private let key = Data([0x65])
@@ -122,14 +149,14 @@ final class MediaChannelTests: XCTestCase {
         let framedDelta = EasyConnFraming.pullFrame(delta)
         let channel = MediaChannel(prefetch: 0, holdNanos: 0)
         await channel.attach(transport, keyframeSink: {})
-        await channel.enqueue(key, keyframe: true)
-        await channel.enqueue(delta, keyframe: false)
+        await channel.enqueueAndWrite(key, keyframe: true)
+        await channel.enqueueAndWrite(delta, keyframe: false)
         try? await Task.sleep(nanoseconds: 20_000_000)
         XCTAssertEqual(transport.sent, [], "prefetch=0 且无 0x72：不应发")
-        await channel.grantCredit()
+        await channel.grantCreditAndWrite()
         let first = await eventually { transport.sent == [framedKey] }
         XCTAssertTrue(first)
-        await channel.grantCredit()
+        await channel.grantCreditAndWrite()
         let second = await eventually { transport.sent == [framedKey, framedDelta] }
         XCTAssertTrue(second, "按序")
         await channel.close()
@@ -144,13 +171,13 @@ final class MediaChannelTests: XCTestCase {
         let framedDelta = EasyConnFraming.pullFrame(delta)
         let channel = MediaChannel(prefetch: 1, holdNanos: 0)
         await channel.attach(transport, keyframeSink: {})
-        await channel.enqueue(key, keyframe: true)
+        await channel.enqueueAndWrite(key, keyframe: true)
         let ahead = await eventually { transport.sent == [framedKey] }
         XCTAssertTrue(ahead, "prefetch 应领先发一帧")
-        await channel.enqueue(delta, keyframe: false)
+        await channel.enqueueAndWrite(delta, keyframe: false)
         try? await Task.sleep(nanoseconds: 20_000_000)
         XCTAssertEqual(transport.sent, [framedKey], "超出 prefetch 的帧要等 0x72")
-        await channel.grantCredit()
+        await channel.grantCreditAndWrite()
         let both = await eventually { transport.sent == [framedKey, framedDelta] }
         XCTAssertTrue(both)
         await channel.close()
@@ -165,32 +192,32 @@ final class MediaChannelTests: XCTestCase {
         let channel = MediaChannel(maxDepth: 8, prefetch: 1, holdNanos: 0, counters: counters)
         await channel.attach(transport, keyframeSink: {}, stamp: clock.now)
         // 没有请求在等：一帧提前发出去（预取 1），第二帧留在队里。
-        await channel.enqueue(key, keyframe: true)
-        await channel.enqueue(delta, keyframe: false)
+        await channel.enqueueAndWrite(key, keyframe: true)
+        await channel.enqueueAndWrite(delta, keyframe: false)
         XCTAssertEqual(transport.sent.count, 1)
         XCTAssertEqual(counters.snapshot, SinkPullStats(), "还没有请求来过")
         // 第一个请求到了：它要的那一帧早发过了，没等；同时第二帧也提前发出去。
         clock.set(5_000_000)
-        await channel.grantCredit()
+        await channel.grantCreditAndWrite()
         XCTAssertEqual(transport.sent.count, 2)
         XCTAssertEqual(counters.snapshot, SinkPullStats(pulls: 1, emptyPulls: 0, waitNanos: 0))
         // 第二个请求同理。第三个请求到的时候没有帧：等到 30 毫秒之后帧来了才答。
-        await channel.grantCredit()
+        await channel.grantCreditAndWrite()
         clock.set(10_000_000)
-        await channel.grantCredit()
+        await channel.grantCreditAndWrite()
         XCTAssertEqual(counters.snapshot, SinkPullStats(pulls: 2, emptyPulls: 0, waitNanos: 0))
         clock.set(40_000_000)
-        await channel.enqueue(delta, keyframe: false)
+        await channel.enqueueAndWrite(delta, keyframe: false)
         XCTAssertEqual(transport.sent.count, 3)
         XCTAssertEqual(counters.snapshot, SinkPullStats(pulls: 3, emptyPulls: 0, waitNanos: 30_000_000))
         // 这条连接没了：还在等的请求作废。换上新的一条之后，它不会被算成「等了很久才答」。
-        await channel.grantCredit()
+        await channel.grantCreditAndWrite()
         await channel.detach()
         XCTAssertEqual(counters.snapshot.pulls, 3)
         clock.set(100_000_000)
         await channel.attach(RecordingTransport(), link: 1, keyframeSink: {}, stamp: clock.now)
-        await channel.enqueue(key, keyframe: true)
-        await channel.grantCredit()
+        await channel.enqueueAndWrite(key, keyframe: true)
+        await channel.grantCreditAndWrite()
         XCTAssertEqual(counters.snapshot, SinkPullStats(pulls: 4, emptyPulls: 0, waitNanos: 30_000_000))
         await channel.close()
     }
@@ -206,33 +233,33 @@ final class MediaChannelTests: XCTestCase {
         await channel.attach(transport, keyframeSink: asked.sink, stamp: clock.now)
 
         // 车机没来取：攒了一个关键帧、三个增量帧；0.3 秒时源自己又给了一个关键帧。
-        await channel.enqueue(key, keyframe: true)
-        for _ in 0..<3 { await channel.enqueue(delta, keyframe: false) }
+        await channel.enqueueAndWrite(key, keyframe: true)
+        for _ in 0..<3 { await channel.enqueueAndWrite(delta, keyframe: false) }
         clock.set(300_000_000)
-        await channel.enqueue(key, keyframe: true)
-        await channel.enqueue(delta, keyframe: false)
+        await channel.enqueueAndWrite(key, keyframe: true)
+        await channel.enqueueAndWrite(delta, keyframe: false)
         XCTAssertEqual(counters.lossesSnapshot, QueueLosses(), "只是排着，还没有丢")
         // 0.6 秒车机来取：队头滞留过了半秒，队里有更新的关键帧——从它接上，前面四帧不要了。
         clock.set(600_000_000)
-        await channel.grantCredit()
+        await channel.grantCreditAndWrite()
         XCTAssertEqual(transport.sent, [EasyConnFraming.pullFrame(key)])
         XCTAssertEqual(counters.lossesSnapshot, QueueLosses(dropped: 4, jumps: 1, clears: 0, skipped: 0))
         XCTAssertEqual(asked.count, 0, "接上了队里的关键帧，不用向源要")
 
         // 又攒了两个增量帧，车机 1.2 秒才再来：队头又过了半秒，这回队里没有关键帧——整队清空，向源要。
-        await channel.enqueue(delta, keyframe: false)
+        await channel.enqueueAndWrite(delta, keyframe: false)
         clock.set(1_200_000_000)
-        await channel.grantCredit()
+        await channel.grantCreditAndWrite()
         XCTAssertEqual(transport.sent.count, 1, "清空了，这一次没有帧可给")
         XCTAssertEqual(counters.lossesSnapshot, QueueLosses(dropped: 6, jumps: 1, clears: 1, skipped: 0))
         XCTAssertEqual(asked.count, 1)
         // 关键帧来之前到的两帧用不上：当场扔掉，另记一笔。这时没有在应答拉帧，数也要是最新的
         // （收场的总账读的就是它）。
-        await channel.enqueue(delta, keyframe: false)
-        await channel.enqueue(delta, keyframe: false)
+        await channel.enqueueAndWrite(delta, keyframe: false)
+        await channel.enqueueAndWrite(delta, keyframe: false)
         XCTAssertEqual(counters.lossesSnapshot, QueueLosses(dropped: 6, jumps: 1, clears: 1, skipped: 2))
         // 关键帧到了：照常送，几个数不再动。
-        await channel.enqueue(key, keyframe: true)
+        await channel.enqueueAndWrite(key, keyframe: true)
         XCTAssertEqual(transport.sent.count, 2)
         XCTAssertEqual(counters.lossesSnapshot, QueueLosses(dropped: 6, jumps: 1, clears: 1, skipped: 2))
         await channel.close()
@@ -243,11 +270,11 @@ final class MediaChannelTests: XCTestCase {
         let (counters, asked) = (PullCounters(), KeyframeBox())
         let channel = MediaChannel(maxDepth: 3, prefetch: 0, holdNanos: 0, counters: counters)
         await channel.attach(RecordingTransport(), keyframeSink: asked.sink)
-        await channel.enqueue(key, keyframe: true)
-        for _ in 0..<2 { await channel.enqueue(delta, keyframe: false) }
+        await channel.enqueueAndWrite(key, keyframe: true)
+        for _ in 0..<2 { await channel.enqueueAndWrite(delta, keyframe: false) }
         XCTAssertEqual(counters.lossesSnapshot, QueueLosses())
         // 排满了又来一帧增量：整队三帧清掉，向源要关键帧；这一帧和随后一帧都用不上。
-        for _ in 0..<2 { await channel.enqueue(delta, keyframe: false) }
+        for _ in 0..<2 { await channel.enqueueAndWrite(delta, keyframe: false) }
         XCTAssertEqual(counters.lossesSnapshot, QueueLosses(dropped: 3, jumps: 0, clears: 1, skipped: 2))
         XCTAssertEqual(asked.count, 1)
         XCTAssertEqual(counters.snapshot, SinkPullStats(), "车机一次都没来取过")
@@ -281,13 +308,13 @@ final class MediaChannelTests: XCTestCase {
             maxDepth: 16, maximumFrameAge: .milliseconds(500), prefetch: 0, holdNanos: 0,
             now: clock.now)
         await channel.attach(transport, keyframeSink: kf.sink)
-        await channel.enqueue(key, keyframe: true)
-        await channel.enqueue(delta, keyframe: false)
-        await channel.grantCredit()
+        await channel.enqueueAndWrite(key, keyframe: true)
+        await channel.enqueueAndWrite(delta, keyframe: false)
+        await channel.grantCreditAndWrite()
         let sentKey = await eventually { transport.sent == [framedKey] }
         XCTAssertTrue(sentKey)
         clock.set(600_000_000)
-        await channel.grantCredit()
+        await channel.grantCreditAndWrite()
         let requested = await eventually { kf.count >= 1 }
         XCTAssertTrue(requested, "超龄应要关键帧")
         try? await Task.sleep(nanoseconds: 20_000_000)
@@ -333,20 +360,20 @@ final class MediaChannelTests: XCTestCase {
         let channel = MediaChannel(prefetch: 0, holdNanos: 0)
         await channel.attach(transport, keyframeSink: {})
 
-        await channel.prime(key)
-        await channel.grantCredit()
+        await channel.primeAndWrite(key)
+        await channel.grantCreditAndWrite()
         let primed = await eventually { transport.sent == [framedKey] }
         XCTAssertTrue(primed, "补发的关键帧应被推给车机")
 
         // 补帧后进入等关键帧态：增量被丢。
-        await channel.enqueue(delta, keyframe: false)
-        await channel.grantCredit()
+        await channel.enqueueAndWrite(delta, keyframe: false)
+        await channel.grantCreditAndWrite()
         try? await Task.sleep(nanoseconds: 20_000_000)
         XCTAssertEqual(transport.sent, [framedKey], "补帧后的增量应被丢（引用缺失参考帧）")
 
         // 新关键帧清除等待态、被发出。
-        await channel.enqueue(kf2, keyframe: true)
-        await channel.grantCredit()
+        await channel.enqueueAndWrite(kf2, keyframe: true)
+        await channel.grantCreditAndWrite()
         let got = await eventually { transport.sent == [framedKey, framedKf2] }
         XCTAssertTrue(got, "新关键帧应清除等待态并发出")
         await channel.close()
@@ -361,21 +388,21 @@ final class MediaChannelTests: XCTestCase {
         let newDelta = Data([0x42])
         let channel = MediaChannel(prefetch: 0, holdNanos: 0)
         await channel.attach(transport, keyframeSink: {})
-        await channel.enqueue(key, keyframe: true)
-        await channel.enqueue(delta, keyframe: false)
-        await channel.enqueue(delta, keyframe: false)
+        await channel.enqueueAndWrite(key, keyframe: true)
+        await channel.enqueueAndWrite(delta, keyframe: false)
+        await channel.enqueueAndWrite(delta, keyframe: false)
 
         await channel.discardQueued(startingFormatEpoch: 1)
         let depth = await channel.depth
         XCTAssertEqual(depth, 0)
         // 放行在换尺寸之前、入队在之后的那几帧（旧尺寸的增量帧、旧尺寸的关键帧）：不收。
-        await channel.enqueue(delta, keyframe: false, formatEpoch: 0)
-        await channel.enqueue(key, keyframe: true, formatEpoch: 0)
+        await channel.enqueueAndWrite(delta, keyframe: false, formatEpoch: 0)
+        await channel.enqueueAndWrite(key, keyframe: true, formatEpoch: 0)
         // 新尺寸的增量帧先到：前面没有关键帧，解不了，不收。
-        await channel.enqueue(newDelta, keyframe: false, formatEpoch: 1)
-        await channel.enqueue(newKey, keyframe: true, formatEpoch: 1)
-        await channel.enqueue(newDelta, keyframe: false, formatEpoch: 1)
-        for _ in 0..<4 { await channel.grantCredit() }
+        await channel.enqueueAndWrite(newDelta, keyframe: false, formatEpoch: 1)
+        await channel.enqueueAndWrite(newKey, keyframe: true, formatEpoch: 1)
+        await channel.enqueueAndWrite(newDelta, keyframe: false, formatEpoch: 1)
+        for _ in 0..<4 { await channel.grantCreditAndWrite() }
         let framed = [EasyConnFraming.pullFrame(newKey), EasyConnFraming.pullFrame(newDelta)]
         let got = await eventually { transport.sent == framed }
         XCTAssertTrue(got, "上线的只有新尺寸的关键帧和它后面的帧，实际 \(transport.sent.map { Array($0) })")
@@ -392,13 +419,13 @@ final class MediaChannelTests: XCTestCase {
         await channel.attach(transport, keyframeSink: {})
         await channel.discardQueued(startingFormatEpoch: 1)
 
-        await channel.prime(key, formatEpoch: 0, onlyWhileWaiting: true)
-        await channel.prime(key, formatEpoch: 0)
+        await channel.primeAndWrite(key, formatEpoch: 0, onlyWhileWaiting: true)
+        await channel.primeAndWrite(key, formatEpoch: 0)
         let depth = await channel.depth
         XCTAssertEqual(depth, 0, "旧尺寸的关键帧没有进队")
-        await channel.prime(newKey, formatEpoch: 1, onlyWhileWaiting: true)
-        await channel.grantCredit()
-        await channel.grantCredit()
+        await channel.primeAndWrite(newKey, formatEpoch: 1, onlyWhileWaiting: true)
+        await channel.grantCreditAndWrite()
+        await channel.grantCreditAndWrite()
         let got = await eventually { transport.sent == [EasyConnFraming.pullFrame(newKey)] }
         XCTAssertTrue(got, "上线的只有新尺寸的那个，实际 \(transport.sent.map { Array($0) })")
         await channel.close()
@@ -415,10 +442,10 @@ final class MediaChannelTests: XCTestCase {
         // 换上新连接时的样子：放下旧的，通道在等关键帧。
         await channel.detach()
         await channel.attach(transport, link: 1, keyframeSink: {})
-        await channel.enqueue(live, keyframe: true)
-        await channel.prime(key, onlyWhileWaiting: true)
-        await channel.enqueue(delta, keyframe: false)
-        for _ in 0..<3 { await channel.grantCredit() }
+        await channel.enqueueAndWrite(live, keyframe: true)
+        await channel.primeAndWrite(key, onlyWhileWaiting: true)
+        await channel.enqueueAndWrite(delta, keyframe: false)
+        for _ in 0..<3 { await channel.grantCreditAndWrite() }
         let framed = [EasyConnFraming.pullFrame(live), EasyConnFraming.pullFrame(delta)]
         let got = await eventually { transport.sent == framed }
         XCTAssertTrue(got, "补的那个没有排在新关键帧后面，实际 \(transport.sent.map { Array($0) })")
@@ -426,8 +453,8 @@ final class MediaChannelTests: XCTestCase {
         // 还在等的时候照补。
         await channel.detach()
         await channel.attach(transport, link: 2, keyframeSink: {})
-        await channel.prime(key, onlyWhileWaiting: true)
-        await channel.grantCredit()
+        await channel.primeAndWrite(key, onlyWhileWaiting: true)
+        await channel.grantCreditAndWrite()
         let primed = await eventually { transport.sent == framed + [EasyConnFraming.pullFrame(key)] }
         XCTAssertTrue(primed, "通道在等关键帧时照补，实际 \(transport.sent.map { Array($0) })")
         await channel.close()
@@ -554,17 +581,17 @@ final class MediaChannelTests: XCTestCase {
         let framedKey = EasyConnFraming.pullFrame(key)
         let channel = MediaChannel(prefetch: 0, holdNanos: 0)
         await channel.attach(old, keyframeSink: {})
-        await channel.enqueue(key, keyframe: true)
-        await channel.enqueue(delta, keyframe: false)
+        await channel.enqueueAndWrite(key, keyframe: true)
+        await channel.enqueueAndWrite(delta, keyframe: false)
         await channel.detach()
         let depth = await channel.depth
         XCTAssertEqual(depth, 0, "队里的帧不要了")
         // 放下之后到的帧不往旧连接上写；换上新的一条，先到的增量帧不发，关键帧才发。
         await channel.attach(fresh, link: 1, keyframeSink: {})
-        await channel.grantCredit()
-        await channel.grantCredit()
-        await channel.enqueue(delta, keyframe: false)
-        await channel.enqueue(key, keyframe: true)
+        await channel.grantCreditAndWrite()
+        await channel.grantCreditAndWrite()
+        await channel.enqueueAndWrite(delta, keyframe: false)
+        await channel.enqueueAndWrite(key, keyframe: true)
         let sent = await eventually { fresh.sent == [framedKey] }
         XCTAssertTrue(sent, "新连接上先出去的是关键帧，实际 \(fresh.sent.count) 个包")
         XCTAssertEqual(old.sent, [], "旧连接上一个字节都没有再写")
@@ -580,17 +607,17 @@ final class MediaChannelTests: XCTestCase {
         let channel = MediaChannel(prefetch: 0, holdNanos: 0)
         await channel.attach(old, link: 1, keyframeSink: {})
         await channel.attach(fresh, link: 2, keyframeSink: {})
-        await channel.grantCredit()
+        await channel.grantCreditAndWrite()
         // 第 1 条的收尾这时才到。
         await channel.detach(link: 1)
-        await channel.enqueue(key, keyframe: true)
+        await channel.enqueueAndWrite(key, keyframe: true)
         let sent = await eventually { fresh.sent == [framedKey] }
         XCTAssertTrue(sent, "新接上的那条照常发")
 
         // 第 2 条自己没了：放下，之后来的帧不再往它上面写。
         await channel.detach(link: 2)
-        await channel.grantCredit()
-        await channel.enqueue(key, keyframe: true)
+        await channel.grantCreditAndWrite()
+        await channel.enqueueAndWrite(key, keyframe: true)
         try? await Task.sleep(nanoseconds: 20_000_000)
         XCTAssertEqual(fresh.sent, [framedKey], "放下之后没有再写")
         await channel.close()
@@ -602,7 +629,7 @@ final class MediaChannelTests: XCTestCase {
         let empty = EasyConnFraming.le(0)
         let channel = MediaChannel(prefetch: 0, holdNanos: 20_000_000)
         await channel.attach(transport, keyframeSink: {})
-        await channel.grantCredit()
+        await channel.grantCreditAndWrite()
         let got = await eventually { transport.sent == [empty] }
         XCTAssertTrue(got, "持续无帧应在挂满后回空帧")
         await channel.close()
@@ -615,12 +642,12 @@ final class MediaChannelTests: XCTestCase {
         _ times: Int, _ channel: MediaChannel, _ clock: FakeClock, from start: Int64
     ) async -> Int64 {
         var at = start
-        await channel.enqueue(key, keyframe: true)
+        await channel.enqueueAndWrite(key, keyframe: true)
         for _ in 0..<times {
             at += 10_000_000
             clock.set(at)
-            await channel.grantCredit()
-            await channel.enqueue(delta, keyframe: false)
+            await channel.grantCreditAndWrite()
+            await channel.enqueueAndWrite(delta, keyframe: false)
         }
         return at
     }
@@ -636,24 +663,24 @@ final class MediaChannelTests: XCTestCase {
         await channel.attach(transport, keyframeSink: asked.sink, stamp: clock.now)
 
         // 车机取走了关键帧，后面三幅排着；它 0.6 秒才再来取：队头等过了半秒，整队清空（第 1 次）。
-        await channel.grantCredit()
-        await channel.enqueue(key, keyframe: true)
-        for _ in 0..<3 { await channel.enqueue(delta, keyframe: false) }
+        await channel.grantCreditAndWrite()
+        await channel.enqueueAndWrite(key, keyframe: true)
+        for _ in 0..<3 { await channel.enqueueAndWrite(delta, keyframe: false) }
         clock.set(600_000_000)
-        await channel.grantCredit()
+        await channel.grantCreditAndWrite()
         XCTAssertEqual(asked.count, 1)
         XCTAssertEqual(behind.all, [], "清一次不算")
 
         // 关键帧到了、照发；之后三幅里车机取走两幅，剩下一幅排着。
         clock.set(700_000_000)
-        await channel.enqueue(key, keyframe: true)
-        for _ in 0..<3 { await channel.enqueue(delta, keyframe: false) }
-        await channel.grantCredit()
-        await channel.grantCredit()
+        await channel.enqueueAndWrite(key, keyframe: true)
+        for _ in 0..<3 { await channel.enqueueAndWrite(delta, keyframe: false) }
+        await channel.grantCreditAndWrite()
+        await channel.grantCreditAndWrite()
         XCTAssertEqual(transport.sent.count, 4, "开头那一幅，加这一轮的关键帧和两幅")
         // 1.5 秒它才再来：排着的那一幅等了 0.8 秒，又清（第 2 次）——离上一次 0.9 秒。
         clock.set(1_500_000_000)
-        await channel.grantCredit()
+        await channel.grantCreditAndWrite()
         XCTAssertEqual(asked.count, 2)
         XCTAssertEqual(behind.all, [], "先不报：等它接着取够数")
         // 清完队它照样接着取：取够 60 幅，报。
@@ -666,10 +693,10 @@ final class MediaChannelTests: XCTestCase {
         // 再来两轮：还是清，但这条会话里不再报。
         for round in 1...2 {
             clock.set(later + Int64(round) * 1_000_000_000)
-            for _ in 0..<3 { await channel.enqueue(delta, keyframe: false) }
+            for _ in 0..<3 { await channel.enqueueAndWrite(delta, keyframe: false) }
             clock.set(later + Int64(round) * 1_000_000_000 + 800_000_000)
-            await channel.grantCredit()
-            await channel.enqueue(key, keyframe: true)
+            await channel.grantCreditAndWrite()
+            await channel.enqueueAndWrite(key, keyframe: true)
         }
         XCTAssertEqual(asked.count, 4, "前提：又清了两次")
         _ = await keepTaking(64, channel, clock, from: later + 3_000_000_000)
@@ -686,29 +713,29 @@ final class MediaChannelTests: XCTestCase {
             onFallingBehind: behind.sink)
         await channel.attach(transport, keyframeSink: asked.sink, stamp: clock.now)
         // 两轮：关键帧发走、被取走，排着的一幅等过半秒被清。
-        await channel.grantCredit()
+        await channel.grantCreditAndWrite()
         for round in 0..<2 {
             let base = Int64(round) * 1_000_000_000
             clock.set(base)
-            await channel.enqueue(key, keyframe: true)
+            await channel.enqueueAndWrite(key, keyframe: true)
             clock.set(base + 100_000_000)
-            await channel.grantCredit()
-            await channel.enqueue(delta, keyframe: false)
-            await channel.enqueue(delta, keyframe: false)
+            await channel.grantCreditAndWrite()
+            await channel.enqueueAndWrite(delta, keyframe: false)
+            await channel.enqueueAndWrite(delta, keyframe: false)
             clock.set(base + 800_000_000)
-            await channel.grantCredit()
+            await channel.grantCreditAndWrite()
         }
         XCTAssertEqual(asked.count, 2, "前提：清了两次，相隔 1 秒")
         XCTAssertEqual(behind.all, [])
 
         // 关键帧接上（答的是它刚才来要的那一下）。之后它每来要一次，就是取走了一幅。
         var at: Int64 = 1_800_000_000
-        await channel.enqueue(key, keyframe: true)
+        await channel.enqueueAndWrite(key, keyframe: true)
         for taken in 1...60 {
             at += 10_000_000
             clock.set(at)
-            await channel.grantCredit()
-            await channel.enqueue(delta, keyframe: false)
+            await channel.grantCreditAndWrite()
+            await channel.enqueueAndWrite(delta, keyframe: false)
             XCTAssertEqual(
                 behind.all.count, taken == 60 ? 1 : 0, "取走第 \(taken) 幅")
         }
@@ -727,14 +754,14 @@ final class MediaChannelTests: XCTestCase {
             maxDepth: 3, maximumFrameAge: .milliseconds(500), prefetch: 0, holdNanos: 0, now: clock.now,
             onFallingBehind: behind.sink)
         await channel.attach(transport, keyframeSink: asked.sink, stamp: clock.now)
-        await channel.grantCredit()
-        await channel.enqueue(key, keyframe: true)
+        await channel.grantCreditAndWrite()
+        await channel.enqueueAndWrite(key, keyframe: true)
         // 车机不来取了。排满 3 幅又来一幅，清（第 1 次）；4 秒后关键帧来了又排满，再清（第 2 次）。
         clock.set(100_000_000)
-        for _ in 0..<4 { await channel.enqueue(delta, keyframe: false) }
+        for _ in 0..<4 { await channel.enqueueAndWrite(delta, keyframe: false) }
         clock.set(4_100_000_000)
-        await channel.enqueue(key, keyframe: true)
-        for _ in 0..<3 { await channel.enqueue(delta, keyframe: false) }
+        await channel.enqueueAndWrite(key, keyframe: true)
+        for _ in 0..<3 { await channel.enqueueAndWrite(delta, keyframe: false) }
         XCTAssertEqual(asked.count, 2, "前提：清了两次，相隔 4 秒，其间一幅没取")
         // 它又活了，接着取了很多幅：不报。
         _ = await keepTaking(100, channel, clock, from: 5_000_000_000)
@@ -751,7 +778,7 @@ final class MediaChannelTests: XCTestCase {
             onFallingBehind: behind.sink)
         await channel.attach(transport, keyframeSink: asked.sink, stamp: clock.now)
 
-        // 第一幅写了 0.7 秒才写完，这期间后面两幅排着。（起这一轮推送的那次入队要等它写完才返回，另起任务。）
+        // 第一幅写了 0.7 秒才写完，这期间后面两幅排着。
         await channel.grantCredit()
         let (key, delta) = (key, delta)
         let first = Task { await channel.enqueue(key, keyframe: true) }
@@ -762,10 +789,11 @@ final class MediaChannelTests: XCTestCase {
         clock.set(700_000_000)
         transport.release()
         await first.value
+        await channel.written()
         XCTAssertEqual(transport.sent.count, 1)
         transport.stall()
         // 车机来取：排着的等了 0.65 秒，整队清空（第 1 次）。
-        await channel.grantCredit()
+        await channel.grantCreditAndWrite()
         XCTAssertEqual(asked.count, 1)
 
         // 关键帧到了，又写了 0.8 秒；这期间后面一幅排着。
@@ -777,8 +805,9 @@ final class MediaChannelTests: XCTestCase {
         clock.set(1_500_000_000)
         transport.release()
         await second.value
+        await channel.written()
         XCTAssertEqual(transport.sent.count, 2)
-        await channel.grantCredit()
+        await channel.grantCreditAndWrite()
         XCTAssertEqual(asked.count, 2)
         _ = await keepTaking(64, channel, clock, from: 1_500_000_000)
         XCTAssertEqual(
@@ -811,6 +840,7 @@ final class MediaChannelTests: XCTestCase {
         clock.set(200_000_000)
         transport.release()
         await first.value
+        await channel.written()
         transport.stall()
         await channel.grantCredit()
         // 0.25 秒：关键帧来了，又写不出去；0.5 秒：后面又排满，再清（第 2 次）。这一下写还卡着。
@@ -823,6 +853,7 @@ final class MediaChannelTests: XCTestCase {
         XCTAssertEqual(asked.count, 2)
         transport.release()
         await second.value
+        await channel.written()
 
         _ = await keepTaking(64, channel, clock, from: 500_000_000)
         // 两次清队隔 0.4 秒：第一幅写完的那 0.1 秒，加上第二幅卡着的 0.25 秒，写占了 87%。
@@ -840,17 +871,17 @@ final class MediaChannelTests: XCTestCase {
             onFallingBehind: behind.sink)
         await channel.attach(transport, keyframeSink: asked.sink, stamp: clock.now)
         // 第 1 次：车机取走关键帧，后面一幅排到 0.6 秒它才来取。
-        await channel.grantCredit()
-        await channel.enqueue(key, keyframe: true)
-        await channel.enqueue(delta, keyframe: false)
+        await channel.grantCreditAndWrite()
+        await channel.enqueueAndWrite(key, keyframe: true)
+        await channel.enqueueAndWrite(delta, keyframe: false)
         clock.set(600_000_000)
-        await channel.grantCredit()
+        await channel.grantCreditAndWrite()
         // 第 2 次：10.7 秒时关键帧接上（答的是它上一次来取的那一下），后面一幅又排到 11.3 秒。
         clock.set(10_700_000_000)
-        await channel.enqueue(key, keyframe: true)
-        await channel.enqueue(delta, keyframe: false)
+        await channel.enqueueAndWrite(key, keyframe: true)
+        await channel.enqueueAndWrite(delta, keyframe: false)
         clock.set(11_300_000_000)
-        await channel.grantCredit()
+        await channel.grantCreditAndWrite()
         XCTAssertEqual(asked.count, 2, "前提：清了两次（第 0.6 秒、第 11.3 秒）")
         XCTAssertEqual(behind.all, [])
         await channel.close()
@@ -870,37 +901,37 @@ final class MediaChannelTests: XCTestCase {
         XCTAssertEqual(counters.live(at: 0), PullCounters.Live())
 
         // 车机要了一幅，关键帧来了当场发走：队里是空的，没有积压。
-        await channel.grantCredit()
-        await channel.enqueue(key, keyframe: true)
+        await channel.grantCreditAndWrite()
+        await channel.enqueueAndWrite(key, keyframe: true)
         XCTAssertEqual(counters.live(at: 50_000_000), PullCounters.Live(picturesSent: 1))
 
         // 第 0.1 秒排上两幅；到第 0.35 秒，最旧的那一幅等了 250 毫秒。
         clock.set(100_000_000)
-        await channel.enqueue(delta, keyframe: false)
+        await channel.enqueueAndWrite(delta, keyframe: false)
         clock.set(200_000_000)
-        await channel.enqueue(delta, keyframe: false)
+        await channel.enqueueAndWrite(delta, keyframe: false)
         XCTAssertEqual(
             counters.live(at: 350_000_000), PullCounters.Live(picturesSent: 1, backlogMillis: 250))
 
         // 第 0.4 秒车机取走一幅：队头换成第 0.2 秒排上的那一幅。
         clock.set(400_000_000)
-        await channel.grantCredit()
+        await channel.grantCreditAndWrite()
         XCTAssertEqual(
             counters.live(at: 450_000_000), PullCounters.Live(picturesSent: 2, backlogMillis: 250))
 
         // 第 0.8 秒它才再来：排着的那一幅等过了半秒，整队清空——没送到的 1 幅、清了 1 次，队空了。
         clock.set(800_000_000)
-        await channel.grantCredit()
+        await channel.grantCreditAndWrite()
         XCTAssertEqual(
             counters.live(at: 900_000_000), PullCounters.Live(picturesSent: 2, notDelivered: 1, clears: 1))
         // 等关键帧的时候到了一幅增量帧，用不上、当场扔了：也算没送到。
-        await channel.enqueue(delta, keyframe: false)
+        await channel.enqueueAndWrite(delta, keyframe: false)
         XCTAssertEqual(
             counters.live(at: 900_000_000), PullCounters.Live(picturesSent: 2, notDelivered: 2, clears: 1))
 
         // 关键帧接上（答的是它刚才来要的那一下），又排上一幅；视频口没了，排着的不算积压了。
-        await channel.enqueue(key, keyframe: true)
-        await channel.enqueue(delta, keyframe: false)
+        await channel.enqueueAndWrite(key, keyframe: true)
+        await channel.enqueueAndWrite(delta, keyframe: false)
         XCTAssertEqual(counters.live(at: 1_000_000_000).backlogMillis, 200)
         XCTAssertEqual(counters.live(at: 1_000_000_000).picturesSent, 3)
         await channel.detach()
@@ -920,19 +951,19 @@ final class MediaChannelTests: XCTestCase {
         let (before, after) = (RecordingTransport(), RecordingTransport())
         let channel = MediaChannel(prefetch: 1, holdNanos: 0)
         await channel.attach(before, keyframeSink: {})
-        await channel.grantCredit()
-        await channel.enqueue(key, keyframe: true)
+        await channel.grantCreditAndWrite()
+        await channel.enqueueAndWrite(key, keyframe: true)
         XCTAssertEqual(before.sent.count, 1, "前提：收尾之前照常发")
 
         await channel.close()
         let asked = KeyframeBox()
         await channel.attach(after, link: 1, keyframeSink: asked.sink)
-        await channel.grantCredit()
-        await channel.enqueue(key, keyframe: true)
-        await channel.enqueue(delta, keyframe: false)
-        let primed = await channel.prime(key)
+        await channel.grantCreditAndWrite()
+        await channel.enqueueAndWrite(key, keyframe: true)
+        await channel.enqueueAndWrite(delta, keyframe: false)
+        let primed = await channel.primeAndWrite(key)
         XCTAssertFalse(primed, "补帧不作数")
-        await channel.grantCredit()
+        await channel.grantCreditAndWrite()
         XCTAssertEqual(after.sent, [], "收尾之后接上的连接上一个字节都没写")
         XCTAssertEqual(before.sent.count, 1, "之前那条上也没有再写")
         XCTAssertEqual(asked.count, 0, "也不向源要关键帧")
@@ -950,26 +981,26 @@ final class MediaChannelTests: XCTestCase {
         await channel.attach(transport, keyframeSink: {}, stamp: clock.now)
 
         // 车机第 0 秒来要，这边第 0.3 秒才有画面：等的这 0.3 秒是内容源的，不算车机慢。
-        await channel.grantCredit()
+        await channel.grantCreditAndWrite()
         clock.set(300_000_000)
-        await channel.enqueue(key, keyframe: true)
+        await channel.enqueueAndWrite(key, keyframe: true)
         // 它 20 毫秒后回头来要：不算卡。
         clock.set(320_000_000)
-        await channel.grantCredit()
+        await channel.grantCreditAndWrite()
         XCTAssertEqual(counters.hitchesSnapshot, PullCounters.Hitches(), "头一幅之前没有上一幅，不算顿")
 
         // 内容源隔了 40 毫秒交来下一幅（正常节拍）；车机这一幅花了 0.26 秒才回头：卡了一下。
         clock.set(340_000_000)
-        await channel.enqueue(delta, keyframe: false)
+        await channel.enqueueAndWrite(delta, keyframe: false)
         clock.set(600_000_000)
-        await channel.grantCredit()
+        await channel.grantCreditAndWrite()
         XCTAssertEqual(counters.hitchesSnapshot, PullCounters.Hitches(slow: 1, slowestNanos: 260_000_000))
 
         // 内容源隔了 0.5 秒才交来下一幅：顿了一下。车机 10 毫秒取走，不算卡。
         clock.set(840_000_000)
-        await channel.enqueue(delta, keyframe: false)
+        await channel.enqueueAndWrite(delta, keyframe: false)
         clock.set(850_000_000)
-        await channel.grantCredit()
+        await channel.grantCreditAndWrite()
         XCTAssertEqual(
             counters.hitchesSnapshot,
             PullCounters.Hitches(
@@ -977,7 +1008,7 @@ final class MediaChannelTests: XCTestCase {
 
         // 画面停了 3 秒再动：不算顿。
         clock.set(3_840_000_000)
-        await channel.enqueue(delta, keyframe: false)
+        await channel.enqueueAndWrite(delta, keyframe: false)
         XCTAssertEqual(counters.hitchesSnapshot.pauses, 1)
         await channel.close()
     }
@@ -990,20 +1021,20 @@ final class MediaChannelTests: XCTestCase {
         let channel = MediaChannel(
             maxDepth: 64, prefetch: 1, holdNanos: 0, now: clock.now, counters: counters)
         await channel.attach(RecordingTransport(), keyframeSink: {}, stamp: clock.now)
-        await channel.grantCredit()
-        await channel.enqueue(key, keyframe: true)
+        await channel.grantCreditAndWrite()
+        await channel.enqueueAndWrite(key, keyframe: true)
         clock.set(50_000_000)
-        await channel.enqueue(delta, keyframe: false)
+        await channel.enqueueAndWrite(delta, keyframe: false)
 
         await channel.detach()
         clock.set(600_000_000)
         await channel.attach(RecordingTransport(), link: 1, keyframeSink: {}, stamp: clock.now)
-        await channel.grantCredit()
-        await channel.enqueue(key, keyframe: true)
+        await channel.grantCreditAndWrite()
+        await channel.enqueueAndWrite(key, keyframe: true)
         XCTAssertEqual(counters.hitchesSnapshot, PullCounters.Hitches(), "接上之后的头一幅不算顿")
 
         clock.set(900_000_000)
-        await channel.enqueue(delta, keyframe: false)
+        await channel.enqueueAndWrite(delta, keyframe: false)
         XCTAssertEqual(
             counters.hitchesSnapshot, PullCounters.Hitches(pauses: 1, longestPauseNanos: 300_000_000))
         await channel.close()
@@ -1025,20 +1056,20 @@ final class MediaChannelTests: XCTestCase {
         await channel.attach(RecordingTransport(), keyframeSink: {}, stamp: clock.now)
 
         // 第 0 秒车机来要、关键帧交出去；它 20 毫秒取走，回头来要：不记。
-        await channel.grantCredit()
-        await channel.enqueue(key, keyframe: true)
+        await channel.grantCreditAndWrite()
+        await channel.enqueueAndWrite(key, keyframe: true)
         clock.set(20_000_000)
-        await channel.grantCredit()
+        await channel.grantCreditAndWrite()
         // 第 0.1 秒交出去下一幅；它第 1.3 秒才回头：停了 1.2 秒。
         clock.set(100_000_000)
-        await channel.enqueue(delta, keyframe: false)
+        await channel.enqueueAndWrite(delta, keyframe: false)
         clock.set(1_300_000_000)
-        await channel.grantCredit()
+        await channel.grantCreditAndWrite()
         XCTAssertEqual(stalls(notes), ["n=1 ms=1200 recovered=true"])
 
         // 第 1.4 秒又交出去一幅；它没再回头，第 3.4 秒视频口没了。
         clock.set(1_400_000_000)
-        await channel.enqueue(delta, keyframe: false)
+        await channel.enqueueAndWrite(delta, keyframe: false)
         clock.set(3_400_000_000)
         await channel.detach()
         XCTAssertEqual(stalls(notes), ["n=1 ms=1200 recovered=true", "n=2 ms=2000 recovered=false"])
@@ -1058,7 +1089,7 @@ final class MediaChannelTests: XCTestCase {
             maxDepth: 64, prefetch: 1, holdNanos: 0, now: clock.now, counters: counters)
         await channel.attach(RecordingTransport(), keyframeSink: {}, stamp: clock.now)
         clock.set(500_000_000)
-        await channel.enqueue(key, keyframe: true)
+        await channel.enqueueAndWrite(key, keyframe: true)
         clock.set(2_000_000_000)
         await channel.close()
         await channel.close()
@@ -1082,11 +1113,11 @@ final class MediaChannelTests: XCTestCase {
             maxDepth: 64, prefetch: 1, holdNanos: 2_000_000, now: clock.now, counters: counters)
         await channel.attach(transport, keyframeSink: {}, stamp: clock.now)
         // 画面先交、车机后来要（见 `answeredWithThePicture`）。
-        await channel.enqueue(key, keyframe: true)
-        await channel.grantCredit()
+        await channel.enqueueAndWrite(key, keyframe: true)
+        await channel.grantCreditAndWrite()
         XCTAssertEqual(transport.sent, [EasyConnFraming.pullFrame(key)], Self.answeredWithThePicture)
         clock.set(16_000_000)
-        await channel.grantCredit()
+        await channel.grantCreditAndWrite()
         let held = await eventually { transport.sent.filter { $0 == empty }.count == 1 }
         XCTAssertTrue(held, "画面停住之后回了空帧")
         // 空帧交出去 5 秒没有回音，视频口没了：在途的是空帧，不是画面。
@@ -1096,8 +1127,8 @@ final class MediaChannelTests: XCTestCase {
         // 接上新的一条；画面交出去 0.9 秒、它还没回头，视频口又没了：不到 1 秒。
         let second = RecordingTransport()
         await channel.attach(second, link: 1, keyframeSink: {}, stamp: clock.now)
-        await channel.enqueue(key, keyframe: true)
-        await channel.grantCredit()
+        await channel.enqueueAndWrite(key, keyframe: true)
+        await channel.grantCreditAndWrite()
         XCTAssertEqual(second.sent, [EasyConnFraming.pullFrame(key)], Self.answeredWithThePicture)
         clock.set(5_916_000_000)
         await channel.detach()
@@ -1118,26 +1149,26 @@ final class MediaChannelTests: XCTestCase {
 
         // 关键帧发了，车机 16 毫秒取走、回头来要；之后画面停住：挂满之后回了一个空帧。
         // 画面先交、车机后来要（见 `answeredWithThePicture`）。
-        await channel.enqueue(key, keyframe: true)
-        await channel.grantCredit()
+        await channel.enqueueAndWrite(key, keyframe: true)
+        await channel.grantCreditAndWrite()
         XCTAssertEqual(transport.sent, [EasyConnFraming.pullFrame(key)], Self.answeredWithThePicture)
         clock.set(16_000_000)
-        await channel.grantCredit()
+        await channel.grantCreditAndWrite()
         let first = await eventually { transport.sent.filter { $0 == empty }.count == 1 }
         XCTAssertTrue(first, "画面停住之后回了空帧")
         // 它隔了很久才又来要（中间的往复略去）：上一个是空帧，不算它卡。又回一个空帧。
         clock.set(2_000_000_000)
-        await channel.grantCredit()
+        await channel.grantCreditAndWrite()
         let second = await eventually { transport.sent.filter { $0 == empty }.count == 2 }
         XCTAssertTrue(second)
 
         // 画面停了 3 秒再动：不算顿。新的这一幅它 16 毫秒取走。
         clock.set(3_000_000_000)
-        await channel.enqueue(delta, keyframe: false)
+        await channel.enqueueAndWrite(delta, keyframe: false)
         clock.set(3_010_000_000)
-        await channel.grantCredit()
+        await channel.grantCreditAndWrite()
         clock.set(3_026_000_000)
-        await channel.grantCredit()
+        await channel.grantCreditAndWrite()
 
         XCTAssertEqual(counters.hitchesSnapshot, PullCounters.Hitches())
         let took = await channel.recentTurnarounds.map(\.nanos)
@@ -1166,19 +1197,19 @@ final class MediaChannelTests: XCTestCase {
         let clock = FakeClock()
         let channel = MediaChannel(maxDepth: 64, prefetch: 4, holdNanos: 0, now: clock.now)
         await channel.attach(transport, keyframeSink: {}, stamp: clock.now)
-        await channel.enqueue(frame(3000, key: true), keyframe: true)
-        await channel.enqueue(frame(700), keyframe: false)
-        await channel.enqueue(frame(900), keyframe: false)
+        await channel.enqueueAndWrite(frame(3000, key: true), keyframe: true)
+        await channel.enqueueAndWrite(frame(700), keyframe: false)
+        await channel.enqueueAndWrite(frame(900), keyframe: false)
         XCTAssertEqual(transport.sent.count, 3, "前提：三幅都提前发出去了")
 
         clock.set(10_000_000)
-        await channel.grantCredit()
+        await channel.grantCreditAndWrite()
         var recent = await channel.recentTurnarounds
         XCTAssertEqual(recent, [], "头一次来要：它还什么都没用完")
         clock.set(40_000_000)
-        await channel.grantCredit()
+        await channel.grantCreditAndWrite()
         clock.set(100_000_000)
-        await channel.grantCredit()
+        await channel.grantCreditAndWrite()
         recent = await channel.recentTurnarounds
         XCTAssertEqual(
             recent,
@@ -1196,11 +1227,11 @@ final class MediaChannelTests: XCTestCase {
         let clock = FakeClock()
         let channel = MediaChannel(maxDepth: 64, prefetch: 4, holdNanos: 0, now: clock.now)
         await channel.attach(transport, keyframeSink: {}, stamp: clock.now)
-        await channel.grantCredit()
+        await channel.grantCreditAndWrite()
         clock.set(50_000_000)
-        await channel.enqueue(frame(3000, key: true), keyframe: true)
+        await channel.enqueueAndWrite(frame(3000, key: true), keyframe: true)
         clock.set(80_000_000)
-        await channel.grantCredit()
+        await channel.grantCreditAndWrite()
         let recent = await channel.recentTurnarounds
         XCTAssertEqual(recent, [turnaround(atMillis: 80, bytes: 3000, key: true, millis: 30)])
         await channel.close()
@@ -1212,19 +1243,19 @@ final class MediaChannelTests: XCTestCase {
         let clock = FakeClock()
         let channel = MediaChannel(maxDepth: 64, prefetch: 4, holdNanos: 1_000_000, now: clock.now)
         await channel.attach(transport, keyframeSink: {}, stamp: clock.now)
-        await channel.grantCredit()
+        await channel.grantCreditAndWrite()
         let held = await eventually { transport.sent.count == 1 }
         XCTAssertTrue(held, "前提：没有画面，回了一个空帧")
         // 空帧还在路上，画面来了，提前发出去。
         clock.set(10_000_000)
-        await channel.enqueue(frame(3000, key: true), keyframe: true)
+        await channel.enqueueAndWrite(frame(3000, key: true), keyframe: true)
         XCTAssertEqual(transport.sent.count, 2, "前提：这一幅提前发出去了")
         clock.set(30_000_000)
-        await channel.grantCredit()
+        await channel.grantCreditAndWrite()
         var recent = await channel.recentTurnarounds
         XCTAssertEqual(recent, [], "它这一次用完的是空帧")
         clock.set(70_000_000)
-        await channel.grantCredit()
+        await channel.grantCreditAndWrite()
         recent = await channel.recentTurnarounds
         XCTAssertEqual(recent, [turnaround(atMillis: 70, bytes: 3000, key: true, millis: 40)])
         await channel.close()
@@ -1238,23 +1269,23 @@ final class MediaChannelTests: XCTestCase {
         let channel = MediaChannel(maxDepth: 64, prefetch: 4, holdNanos: 0, now: clock.now)
         await channel.attach(transport, keyframeSink: {}, stamp: clock.now)
         clock.set(30_000_000)
-        await channel.grantCredit()
+        await channel.grantCreditAndWrite()
         clock.set(40_000_000)
-        await channel.enqueue(frame(3000, key: true), keyframe: true)
+        await channel.enqueueAndWrite(frame(3000, key: true), keyframe: true)
         XCTAssertEqual(transport.sent.count, 1, "前提：这一幅在旧连接上发出去了")
 
         await channel.detach()
         let next = RecordingTransport()
         await channel.attach(next, link: 1, keyframeSink: {}, stamp: clock.now)
         clock.set(50_000_000)
-        await channel.enqueue(frame(5000, key: true), keyframe: true)
+        await channel.enqueueAndWrite(frame(5000, key: true), keyframe: true)
         XCTAssertEqual(next.sent.count, 1, "前提：新连接上提前发了一幅")
         clock.set(100_000_000)
-        await channel.grantCredit()
+        await channel.grantCreditAndWrite()
         var recent = await channel.recentTurnarounds
         XCTAssertEqual(recent, [], "新连接上头一次来要：它还什么都没用完")
         clock.set(130_000_000)
-        await channel.grantCredit()
+        await channel.grantCreditAndWrite()
         recent = await channel.recentTurnarounds
         XCTAssertEqual(
             recent, [turnaround(atMillis: 130, bytes: 5000, key: true, millis: 30)],
@@ -1268,11 +1299,11 @@ final class MediaChannelTests: XCTestCase {
         let clock = FakeClock()
         let channel = MediaChannel(maxDepth: 64, prefetch: 0, holdNanos: 0, now: clock.now)
         await channel.attach(transport, keyframeSink: {}, stamp: clock.now)
-        await channel.grantCredit()
+        await channel.grantCreditAndWrite()
         for index in 1...140 {
-            await channel.enqueue(frame(1000 + index, key: index == 1), keyframe: index == 1)
+            await channel.enqueueAndWrite(frame(1000 + index, key: index == 1), keyframe: index == 1)
             clock.set(Int64(index) * 10_000_000)
-            await channel.grantCredit()
+            await channel.grantCreditAndWrite()
         }
         let recent = await channel.recentTurnarounds
         XCTAssertEqual(recent.count, PaceEvidence.kept)
@@ -1301,13 +1332,13 @@ final class MediaChannelTests: XCTestCase {
             clock.set(at)
             if let request = nextRequestAt, request <= nextPictureAt {
                 (nextRequestAt, carFreeAt) = (nil, request)
-                await channel.grantCredit()
+                await channel.grantCreditAndWrite()
             } else {
                 if asked.count > keyframesServed { (keyframesServed, wantsKeyframe) = (asked.count, true) }
                 if wantsKeyframe {
-                    await channel.enqueue(frame(60000, key: true), keyframe: true)
+                    await channel.enqueueAndWrite(frame(60000, key: true), keyframe: true)
                 } else {
-                    await channel.enqueue(frame(deltas[produced % deltas.count]), keyframe: false)
+                    await channel.enqueueAndWrite(frame(deltas[produced % deltas.count]), keyframe: false)
                 }
                 (wantsKeyframe, produced, nextPictureAt) = (false, produced + 1, nextPictureAt + 16_666_667)
             }
@@ -1365,25 +1396,25 @@ final class MediaChannelTests: XCTestCase {
             onFallingBehind: behind.sink)
         await channel.attach(transport, keyframeSink: asked.sink, stamp: clock.now)
         // 很早的时候送到过两幅（第 0.1、0.2 秒车机来要下一幅）。
-        await channel.grantCredit()
-        await channel.enqueue(frame(3000, key: true), keyframe: true)
+        await channel.grantCreditAndWrite()
+        await channel.enqueueAndWrite(frame(3000, key: true), keyframe: true)
         clock.set(100_000_000)
-        await channel.grantCredit()
-        await channel.enqueue(frame(700), keyframe: false)
+        await channel.grantCreditAndWrite()
+        await channel.enqueueAndWrite(frame(700), keyframe: false)
         clock.set(200_000_000)
-        await channel.grantCredit()
+        await channel.grantCreditAndWrite()
         // 第 20 秒起接连清两次：第 20.0 秒排上一幅、20.6 秒车机来取时它超龄（第 1 次）；20.7 秒关键帧接上、
         // 后一幅又排到 21.3 秒（第 2 次）。
         clock.set(20_000_000_000)
-        await channel.enqueue(frame(800), keyframe: false)
-        await channel.enqueue(frame(800), keyframe: false)
+        await channel.enqueueAndWrite(frame(800), keyframe: false)
+        await channel.enqueueAndWrite(frame(800), keyframe: false)
         clock.set(20_600_000_000)
-        await channel.grantCredit()
+        await channel.grantCreditAndWrite()
         clock.set(20_700_000_000)
-        await channel.enqueue(frame(3000, key: true), keyframe: true)
-        await channel.enqueue(frame(800), keyframe: false)
+        await channel.enqueueAndWrite(frame(3000, key: true), keyframe: true)
+        await channel.enqueueAndWrite(frame(800), keyframe: false)
         clock.set(21_300_000_000)
-        await channel.grantCredit()
+        await channel.grantCreditAndWrite()
         XCTAssertEqual(asked.count, 2, "前提：清了两次")
         _ = await keepTaking(64, channel, clock, from: 21_300_000_000)
         let report = try XCTUnwrap(behind.all.first)

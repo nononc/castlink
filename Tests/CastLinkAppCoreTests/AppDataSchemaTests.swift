@@ -114,8 +114,11 @@ final class AppDataSchemaTests: XCTestCase {
             XCTAssertEqual(after, [], "重置后全部类别必须逐样为空（stored=\(storedRaw ?? "nil")）")
             XCTAssertEqual(
                 Set(store.keys),
-                [AppDataSchema.versionKey, AppDataSchema.installIdentifierKey, "AppleLanguages"],
-                "默认全清只清本 App 前缀下的键（保留格式号、安装标识与系统键）")
+                [
+                    AppDataSchema.versionKey, AppDataSchema.carWiFiGenerationKey,
+                    AppDataSchema.installIdentifierKey, "AppleLanguages",
+                ],
+                "默认全清只清本 App 前缀下的键（保留格式号、热点换的那一代、安装标识与系统键）")
             XCTAssertEqual(store.data(forKey: AppDataSchema.installIdentifierKey), installID)
             XCTAssertEqual(store.data(forKey: "AppleLanguages"), systemLang, "不碰系统替 App 存的键")
             XCTAssertEqual(

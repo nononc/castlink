@@ -299,6 +299,8 @@ final class BrowserViewerIsolationTests: XCTestCase {
     func testHeldFingersAreReleasedWhenViewerDisconnects() async throws {
         let fixture = ViewerFixture()
         try await fixture.ready()
+        // 先给它一个关键帧：屏上有了画面，触摸才转（见 `BrowserTouchesNeedAFreshPictureTests`）。
+        await fixture.send(H264Fixtures.video(H264Fixtures.keyframe64x48, keyframe: true))
         fixture.channel.push(
             #"{"type":"touches","points":[{"id":7,"x":0.25,"y":0.5},{"id":9,"x":0.75,"y":0.5}]}"#)
         try await eventually("两指按下") { fixture.inputs.touches == ["began:0@0.25", "began:1@0.75"] }

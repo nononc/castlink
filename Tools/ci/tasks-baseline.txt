@@ -26,7 +26,7 @@ Sources/AppCore/CastController.swift: Task { [weak self] in
 Sources/AppCore/CastController.swift: Task { [weak self] in
 Sources/AppCore/CastController.swift: Task { [weak self] in
 Sources/AppCore/CastController.swift: Task { [weak self] in _ = await self?.deleteCar(receiverKey: key) }
-Sources/AppCore/CastController.swift: Task { [weak self] in await self?.carryOut(mine, listed) }
+Sources/AppCore/CastController.swift: Task { [weak self] in await self?.carryOut(mine) }
 Sources/AppCore/CastController.swift: Task { [weak self] in await self?.carryOutTheReceiverDidNotReturn(mine) }
 Sources/AppCore/CastController.swift: Task { await self?.appearanceSettled(round) }
 Sources/AppCore/CastController.swift: Task { await self?.askPreviewKeyframeIfAViewerNeedsOne() }
@@ -44,6 +44,7 @@ Sources/AppCore/CastController.swift: Task { await self?.scanProgressed(mine, pr
 Sources/AppCore/CastController.swift: Task { await self?.shortcutProbeAnswered(round, alive: alive, elapsed: elapsed) }
 Sources/AppCore/CastController.swift: Task { await self?.shortcutProbeTicked(round) }
 Sources/AppCore/CastController.swift: Task { await self?.stopLocating(castNumber: number, with: nil) }
+Sources/AppCore/CastController.swift: Task { await self?.theBackgroundRunReachedItsLimit(run) }
 Sources/AppCore/CastController.swift: Task { await self?.theRetryAlarmRang(ticket, tick: tick) }
 Sources/AppCore/CastController.swift: Task { await source.inject(.keyframeRequest) }
 Sources/AppCore/CastController.swift: let pump = Task { [weak self] in
@@ -70,6 +71,7 @@ Sources/AppUI/CastViewModel.swift: tasks.append(Task { [weak self] in await self
 Sources/AppUI/CastViewModel.swift: ticker = Task { [weak self] in
 Sources/AppUI/Views/CastDetailView.swift: return await Task.detached(priority: .userInitiated) {
 Sources/AppUI/Views/Components.swift: Task { @MainActor in
+Sources/AppUI/Views/DiagnosticsExport.swift: Task { @MainActor in self?.gone = true }
 Sources/AppUI/Views/LivePreviewView.swift: Task { @MainActor in
 Sources/AppUI/Views/ManualConnectionSheet.swift: Task { @MainActor in
 Sources/AppUI/Views/RecentCastsView.swift: entries = await Task.detached(priority: .userInitiated) {
@@ -247,6 +249,7 @@ Sources/Sinks/EasyConnSink/EasyConnReverseSink.swift: microphoneCommander = Task
 Sources/Sinks/EasyConnSink/EasyConnReverseSink.swift: track(Task { [weak self] in await self?.closeDoomed(control) })
 Sources/Sinks/EasyConnSink/EasyConnReverseSink.swift: track(Task { for await transport in ctrl.connections { await self.adoptControl(transport) } })
 Sources/Sinks/EasyConnSink/EasyConnReverseSink.swift: track(Task { for await transport in media.connections { await self.adoptMedia(transport) } })
+Sources/Sinks/EasyConnSink/EasyConnReverseSink.swift: writer = Task { [weak self] in
 Sources/Sinks/EasyConnSink/EasyConnReverseSinkDiscovery.swift: let task = Task {
 Sources/Sinks/EasyConnSink/EasyConnSink.swift: Task {
 Sources/Tools/CastLinkPreview/CarPlayBenchCommand.swift: coordinator = Task {

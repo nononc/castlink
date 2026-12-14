@@ -262,6 +262,10 @@ public struct CastFailure: Sendable, Equatable {
         // 「连不上车机」里；这条路有了界面入口时再给它单独的说法。
         case is SessionCoordinator.PeerNotLocated:
             return failure(.link, .receiverUnreachable)
+        // 重连的那一轮没去连（接收端原来的地址上现在是另一台）、或者连上了握手里报的是另一台。对这一次投屏来说
+        // 就是「它不在、连不上」——出过画面的接着等它回来，等满期限照「车机没回来」收场。
+        case is SessionCoordinator.ReceiverAddressTaken, is SessionCoordinator.AnotherReceiverAnswered:
+            return failure(afterConnected ? .media : .link, .receiverUnreachable)
         case is VideoEncoderError:
             return failure(.media, .encoderUnavailable)
         // 不看时机：接收端已经连上、格式也谈好了，卡在内容这一头。源说得出是哪一种的按它说的归。

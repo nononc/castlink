@@ -9,132 +9,202 @@ import SwiftUI
 struct OnboardingView: View {
     @ObservedObject var model: CastViewModel
     let onboarding: Onboarding
-    @Environment(\.isCompactHeight) private var isCompactHeight
 
-    /// 三页顶上的大图标。图标是按名字向系统要的，名字写错了编译不报、屏上那一格是空的：用例逐个问系统有没有。
-    static let symbols = ["airplayvideo", "car.fill", "antenna.radiowaves.left.and.right"]
-    /// 第 2 页三步：车机上打开投屏应用、手机开着蓝牙靠近车机、车机出现后点开始投屏。
+    /// 第 1 页用插画，另两页用系统图标。
+    static let symbols = ["car", "checkmark.circle"]
+    /// 完整的三步说明在连接帮助页。
     static let optionSymbols = ["car.fill", "iphone.radiowaves.left.and.right", "airplayvideo"]
+
+    var body: some View {
+        OnboardingContent(
+            onboarding: onboarding, copy: model.copy,
+            advance: { model.advanceOnboarding() }, skip: { model.skipOnboarding() })
+    }
+}
+
+struct OnboardingContent: View {
+    let onboarding: Onboarding
+    let copy: CastCopy
+    let advance: () -> Void
+    let skip: () -> Void
+    @Environment(\.isCompactHeight) private var isCompactHeight
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    private var colors: CastPalette { CastPalette(scheme: scheme) }
 
     var body: some View {
         VStack(spacing: 0) {
             skipBar
-            if isCompactHeight {
-                // 横放：图在左、字在右，「继续」在右下，不用滚就点得到。
-                HStack(alignment: .top, spacing: 28) {
-                    art(side: 96, symbolSize: 44)
-                    ScrollView { pageText(leading: true) }
+            GeometryReader { area in
+                let wide = isCompactHeight && !typeSize.isAccessibilitySize
+                if wide {
+                    HStack(spacing: 24) {
+                        art(small: true).frame(width: area.size.width * 0.37)
+                        ScrollView {
+                            pageText(leading: true).frame(minHeight: area.size.height)
+                        }
+                        .id(onboarding.page)
+                    }
+                } else {
+                    ScrollView {
+                        VStack(spacing: onboarding.page == 0 ? 54 : 28) {
+                            art(small: area.size.height < 450)
+                            pageText(leading: false)
+                        }
+                        .padding(.vertical, 16)
+                        .padding(.bottom, area.size.height >= 450 ? 43 : 0)
+                        .frame(maxWidth: 440, minHeight: area.size.height)
+                        .frame(maxWidth: .infinity)
+                    }
+                    .id(onboarding.page)
+                    .bouncesOnlyWhenTaller()
                 }
-                HStack(spacing: 16) {
+            }
+            // 390 点画幅：插画宽 345、示例与权限卡宽 346，标题栏和按钮仍各留 24 点。
+            .padding(.horizontal, isCompactHeight ? 0 : -2)
+            if isCompactHeight {
+                HStack(spacing: 20) {
                     pageDots
-                    Spacer()
+                    Spacer(minLength: 0)
                     nextButton.frame(maxWidth: 320)
                 }
-                .padding(.top, 8)
+                .padding(.top, 6)
             } else {
-                ScrollView {
-                    VStack(spacing: 16) {
-                        art(side: 120, symbolSize: 56).padding(.vertical, 12)
-                        pageText(leading: false)
-                    }
-                    .frame(maxWidth: .infinity)
-                }
-                VStack(spacing: 16) {
+                VStack(spacing: 28) {
                     pageDots
                     nextButton
                 }
-                .padding(.top, 12)
+                .frame(maxWidth: 440)
             }
         }
         .padding(.horizontal, 24)
-        .padding(.bottom, 16)
-        .animation(.default, value: onboarding.page)
+        .padding(.bottom, isCompactHeight ? 6 : 19)
+        .foregroundStyle(colors.ink)
+        .background(colors.backdrop.ignoresSafeArea())
     }
 
     private var skipBar: some View {
         HStack {
+            Text(verbatim: "CastLink").castFont(17, weight: .bold).dynamicTypeSize(
+                ...DynamicTypeSize.xxxLarge)
             Spacer()
             if onboarding.canSkip {
-                Button {
-                    model.skipOnboarding()
-                } label: {
-                    Text(model.copy.onboardingSkip)
-                        .frame(minWidth: 44, minHeight: 44)
+                Button(action: skip) {
+                    Text(copy.onboardingSkip)
+                        .castFont(16, weight: .medium)
+                        .frame(minWidth: 44, minHeight: 44, alignment: .trailing)
+                        .padding(.trailing, 2)
                         .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .foregroundStyle(colors.highlight)
             }
         }
-        .frame(minHeight: 44)
+        .padding(.bottom, isCompactHeight ? 0 : 8)
+        .frame(minHeight: isCompactHeight ? 44 : 71)
     }
 
-    private func art(side: CGFloat, symbolSize: CGFloat) -> some View {
-        Image(systemName: Self.symbols[onboarding.page])
-            .font(.system(size: symbolSize))
-            .foregroundStyle(.tint)
-            .frame(width: side, height: side)
-            .background(
-                Color.accentColor.opacity(0.14),
-                in: RoundedRectangle(cornerRadius: side / 4, style: .continuous)
-            )
-            .accessibilityHidden(true)
+    @ViewBuilder private func art(small: Bool) -> some View {
+        if onboarding.page == 0 {
+            WelcomeArtwork().frame(maxWidth: 345)
+        } else {
+            CastHalo(symbol: OnboardingView.symbols[onboarding.page - 1], side: small ? 106 : 156)
+        }
     }
 
     private func pageText(leading: Bool) -> some View {
-        let page = model.copy.onboardingPages[onboarding.page]
+        let page = copy.onboardingPages[onboarding.page]
         let alignment: TextAlignment = leading ? .leading : .center
-        return VStack(alignment: leading ? .leading : .center, spacing: 16) {
+        let explanation =
+            onboarding.isOnPermissionPage
+            ? copy.onboardingPermissionNote
+            : onboarding.page == 1 ? copy.onboardingNearby : page.body
+        return VStack(alignment: leading ? .leading : .center, spacing: 18) {
             Text(page.title)
-                .font(leading ? .title.bold() : .largeTitle.bold())
+                .castFont(leading ? 24 : 26, weight: .bold)
+                .frame(minHeight: 31)
                 .multilineTextAlignment(alignment)
-            Text(page.body)
-                .foregroundStyle(.secondary)
+                .accessibilityAddTraits(.isHeader)
+            Text(explanation)
+                .castFont(16)
+                .foregroundStyle(colors.info)
+                .lineSpacing(6)
+                .frame(minHeight: 56)
                 .multilineTextAlignment(alignment)
-            if !page.options.isEmpty {
-                GroupBox {
-                    VStack(alignment: .leading, spacing: 14) {
-                        ForEach(Array(page.options.enumerated()), id: \.offset) { index, option in
-                            Label(
-                                option,
-                                systemImage: Self.optionSymbols[min(index, Self.optionSymbols.count - 1)])
+                .fixedSize(horizontal: false, vertical: true)
+            if onboarding.isOnPermissionPage {
+                VStack(alignment: .leading, spacing: 0) {
+                    permission(title: copy.onboardingLocal, purpose: copy.onboardingLocalPurpose, link: .wifi)
+                        .overlay(alignment: .bottom) {
+                            colors.hairline.frame(height: 1).padding(.leading, 46)
                         }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    permission(
+                        title: copy.bluetoothPermissionTitle, purpose: copy.onboardingBluetoothPurpose,
+                        link: .bluetooth)
                 }
-                .padding(.top, 8)
-            }
-            // 另一条路只是备着的：小一号、次要色，跟在那几步下面，和它们一样靠左
-            if let note = page.note {
-                Text(note)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 17)
+                .castSurface(colors)
+                .padding(.top, 12)
+            } else if onboarding.page == 1 {
+                example.padding(.top, 12)
             }
         }
         .frame(maxWidth: .infinity, alignment: leading ? .leading : .center)
+    }
+
+    private var example: some View {
+        HStack(spacing: 12) {
+            if !typeSize.isAccessibilitySize { CarAvatar(found: true, showsDot: false) }
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 7) {
+                    Text(copy.onboardingSampleName).castFont(17, weight: .semibold)
+                    CarLinkIcon(link: .bluetooth, lit: false).accessibilityHidden(true)
+                }
+                Text(copy.bluetoothHeard).castFont(14).foregroundStyle(colors.info)
+            }
+            Spacer(minLength: 0)
+            Text(copy.onboardingSample).castFont(14, weight: .medium).foregroundStyle(colors.info)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(.horizontal, 17)
+        .padding(.vertical, 10)
+        .frame(minHeight: 80)
+        .castSurface(colors)
+        .accessibilityElement(children: .combine)
+    }
+
+    private func permission(title: String, purpose: String, link: CarLink) -> some View {
+        HStack(spacing: 13) {
+            CarLinkIcon(link: link, lit: false, guide: true).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title).castFont(16, weight: .semibold)
+                Text(purpose).castFont(14).foregroundStyle(colors.info)
+            }
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.vertical, 7)
+        .frame(maxWidth: .infinity, minHeight: 65, alignment: .leading)
+        .accessibilityElement(children: .combine)
     }
 
     private var pageDots: some View {
         HStack(spacing: 8) {
             ForEach(0..<Onboarding.pageCount, id: \.self) { index in
                 Circle()
-                    .fill(index == onboarding.page ? Color.primary : Color.secondary.opacity(0.35))
-                    .frame(width: 7, height: 7)
+                    .fill(index == onboarding.page ? colors.action : colors.pageDot)
+                    .frame(width: 9, height: 9)
             }
         }
         .accessibilityHidden(true)
     }
 
     private var nextButton: some View {
-        Button {
-            model.advanceOnboarding()
-        } label: {
-            Text(onboarding.isOnPermissionPage ? model.copy.onboardingDone : model.copy.onboardingNext)
-                .font(.headline)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 6)
+        let next = onboarding.page == 0 ? copy.onboardingStart : copy.onboardingStep
+        return Button(action: advance) {
+            Text(onboarding.isOnPermissionPage ? copy.onboardingDone : next)
         }
-        .buttonStyle(.borderedProminent)
-        .controlSize(.large)
+        .buttonStyle(CastButtonStyle(kind: .primary, height: isCompactHeight ? 48 : 56))
     }
 }
 #endif

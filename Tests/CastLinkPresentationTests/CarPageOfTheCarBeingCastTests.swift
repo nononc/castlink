@@ -229,15 +229,20 @@ final class CarPageOfTheCarBeingCastTests: XCTestCase {
         func page(_ opened: (receiverID: String?, carKey: String?)) async -> Page {
             let snapshot = await controller.snapshot
             let saved = vault.summaries()
-            let car = opened.carKey.flatMap { presentation.carDetails(forKey: $0, in: snapshot) }
-            let receiver =
-                opened.receiverID.flatMap { id in snapshot.receivers.rows.first { $0.peer.id == id } }
-                ?? car?.row
-            let settingsCar = presentation.settingsCar(about: receiver, in: snapshot)
-            let peer = settingsCar?.peer ?? snapshot.session?.peer ?? snapshot.failedPeer
+            // 点的那一刻那一行说的那一台（`HomeRowView` 交给那一页的）；那一行说的是一次投屏、不在清单里的没有。
+            let tapped = opened.receiverID.flatMap { id in
+                snapshot.receivers.rows.first { $0.peer.id == id }?.peer
+            }
+            let car =
+                opened.carKey.flatMap { presentation.carDetails(forKey: $0, in: snapshot) }
+                ?? tapped.map { presentation.receiverDetails(openedFor: $0, in: snapshot) }
+            let receiver = car.flatMap { $0.hostsTheCast ? nil : $0.row }
+            let owner = receiver ?? car?.row
+            let settingsCar = presentation.settingsCar(about: owner, in: snapshot)
+            let peer = settingsCar?.peer ?? receiver?.peer ?? snapshot.session?.peer ?? snapshot.failedPeer
             let wifi = peer.flatMap { presentation.receiverWiFi(of: $0, in: snapshot, savedWiFi: saved) }
             let dpi = presentation.screenDPI(about: settingsCar, in: snapshot)
-            let management = presentation.carManagement(about: receiver, in: snapshot)
+            let management = presentation.carManagement(about: owner, in: snapshot)
             return Page(
                 hotspot: wifi.map { $0.value + ($0.isEditable ? "" : "（灰）") },
                 hotspotKey: wifi?.receiverKey,
