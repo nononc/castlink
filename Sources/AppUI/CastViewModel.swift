@@ -144,6 +144,11 @@ public final class CastViewModel: ObservableObject {
     @Published public private(set) var bluetoothCarConnection: BluetoothCarConnection?
     /// 手机的蓝牙用不用得了（关着、没允许这个 App 用时首页要说出来）；还不知道为 nil。
     @Published public private(set) var bluetoothAvailability: BluetoothAvailability?
+    /// 定位权限这一头：问现在是哪一种、去问权限。组合根没接这件事（演示、预览、别的平台）时为 nil。
+    public let locationAccessSource: (any LocationAccessing)?
+    /// 这个 App 的定位权限此刻是哪一种；没接、还没听到头一次的为 nil。只有「实验功能」里「通话期间的处理」
+    /// 用它：选着「通话时使用定位」而权限不是「始终」时，那一行说得出这一档这会儿不生效。
+    @Published public private(set) var locationAccess: LocationAccess?
     /// 最近一次听到时车机广播里的名字：点了之后那一组的名字不换（办着、没成的情形里不带名字）。
     public private(set) var bluetoothCarName: String?
     /// 系统的文件选择弹着：设置里那一组、首页那一组的「导入配件证书」都弹它（`CertificateFilePicker`）。
@@ -303,6 +308,7 @@ public final class CastViewModel: ObservableObject {
     ///     样子（见 `PreviewOperationStart`）。平常不给。
     ///   - settingsStart: 见 `settingsStart`。
     ///   - hasWiFiOverride: 见 `hasWiFiOverride`。
+    ///   - locationAccessSource: 见 `locationAccessSource`。
     public init(
         controller: CastController, initial: CastSnapshot, copy: CastCopy = .preferred(),
         browserReceiverPort: UInt16? = nil, manualProtocols: [SinkID] = [], defaults: UserDefaults? = nil,
@@ -313,7 +319,8 @@ public final class CastViewModel: ObservableObject {
         previewOperationStart: PreviewOperationStart? = nil,
         settingsStart: SettingsStart? = nil,
         hasWiFiOverride: Bool = false,
-        asksCarForHotspot: Bool = false
+        asksCarForHotspot: Bool = false,
+        locationAccessSource: (any LocationAccessing)? = nil
     ) {
         self.controller = controller
         snapshot = initial
@@ -332,6 +339,7 @@ public final class CastViewModel: ObservableObject {
         self.settingsStart = settingsStart
         self.hasWiFiOverride = hasWiFiOverride
         self.asksCarForHotspot = asksCarForHotspot
+        self.locationAccessSource = locationAccessSource
         if let diagnostics {
             diagnostics.recorder.launched(diagnostics.info)
             diagnostics.recorder.record(initial)
@@ -341,6 +349,10 @@ public final class CastViewModel: ObservableObject {
         if let settingsStart {
             tab = .settings
             settingsPath = Self.settingsPath(for: settingsStart)
+        }
+        // 定位那一头照约定在主线程上叫（订上的那一下先给一次现在的）。
+        locationAccessSource?.observe { [weak self] access in
+            MainActor.assumeIsolated { self?.locationAccess = access }
         }
     }
 
@@ -1125,8 +1137,19 @@ public final class CastViewModel: ObservableObject {
     }
 
     /// 「实验功能」里几选一的那一种：选一档。
+    ///
+    /// 选的是「通话期间的处理」的「通话时使用定位」：当场去问定位权限（那一档要「始终」才管用）。人正在这一页
+    /// 上、知道为什么问；等到下一次开投再问的话，多半是在后台开的投，系统不弹窗。已经有答案的不会再弹。
     public func chooseExperiment(_ id: String, _ option: String) {
         changeSettings { $0.experiments.choose(id, option) }
+        if id == Experiments.callFreeze, Experiments.callFreezeRemedy(option) == .location {
+            locationAccessSource?.request()
+        }
+    }
+
+    /// 「通话时使用定位」缺定位权限、还没问过时那一页上的按钮：去问（系统的弹窗）。
+    public func requestLocationAccess() {
+        locationAccessSource?.request()
     }
 
     /// 「快捷指令」里的「开始投屏」运行了一次：问控制器（`CastController.castForShortcut()`），交回要回给

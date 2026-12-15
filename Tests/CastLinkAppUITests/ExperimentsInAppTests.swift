@@ -3,6 +3,7 @@ import CastLinkAppCore
 import CastLinkAppDemo
 import CastLinkAppUI
 import CastLinkCore
+import CastLinkPorts
 import CastLinkPresentation
 import Foundation
 import Simulation
@@ -95,6 +96,76 @@ final class ExperimentsInAppTests: XCTestCase {
         try await world.waitUntil("控制器收到了") { $0.settings.experiments.isOn(Experiments.cornerMasks) }
         let after = await world.controller.snapshot.settings
         XCTAssertEqual(after.experiments.summary(), [Experiments.cornerMasks])
+    }
+
+    /// 假的定位权限那一头：订上的那一下给一次现在的，用例说变了再给一次；被叫去问权限了几回记着。
+    private final class FakeLocationAccess: LocationAccessing, @unchecked Sendable {
+        private let lock = NSLock()
+        private var access: LocationAccess
+        private var onChange: (@Sendable (LocationAccess) -> Void)?
+        private var asked = 0
+
+        init(_ access: LocationAccess) { self.access = access }
+
+        func observe(_ onChange: @escaping @Sendable (LocationAccess) -> Void) {
+            let current = lock.withLock { () -> LocationAccess in
+                self.onChange = onChange
+                return access
+            }
+            onChange(current)
+        }
+
+        func request() { lock.withLock { asked += 1 } }
+
+        var requests: Int { lock.withLock { asked } }
+
+        func change(to access: LocationAccess) {
+            let handler = lock.withLock { () -> (@Sendable (LocationAccess) -> Void)? in
+                self.access = access
+                return onChange
+            }
+            handler?(access)
+        }
+    }
+
+    /// 「通话时使用定位」要「始终」定位权限才管用。视图模型从定位那一头订来权限此刻的情形，画出来的那一行跟着
+    /// 说这一档管不管用、去哪里改；选这一档的那一下就去问权限（选别的档不问），那一页上的按钮也是去问。
+    func testTheCallHandlingRowFollowsTheLocationAccessAndChoosingLocationAsksForIt() async throws {
+        let world = DemoWorld(clock: VirtualClock())
+        let location = FakeLocationAccess(.undetermined)
+        let model = CastViewModel(
+            controller: world.controller, initial: await world.controller.snapshot, copy: .chineseSimplified,
+            locationAccessSource: location)
+        func row() -> ExperimentRow? {
+            model.presentation.experimentRows(model.snapshot.settings, locationAccess: model.locationAccess)
+                .first { $0.id == Experiments.callFreeze }
+        }
+        XCTAssertEqual(model.locationAccess, .undetermined, "订上的那一下就知道现在的权限")
+        XCTAssertNil(row()?.action, "没选这一档：权限是什么都不相干")
+
+        model.chooseExperiment(Experiments.callFreeze, "rebuild")
+        XCTAssertEqual(location.requests, 0, "选别的档不问定位权限")
+        model.chooseExperiment(Experiments.callFreeze, "location")
+        XCTAssertEqual(location.requests, 1, "选这一档的那一下就去问")
+        XCTAssertEqual(row()?.note, "尚未授予定位权限，此选项暂不生效。")
+        XCTAssertEqual(row()?.action, .requestLocationAccess(title: "允许使用定位"))
+
+        location.change(to: .whenInUse)
+        XCTAssertEqual(model.locationAccess, .whenInUse)
+        XCTAssertEqual(row()?.action, .openSystemSettings(title: "前往设置"))
+        location.change(to: .always)
+        XCTAssertNil(row()?.action, "给了「始终」：那一行回到平常的样子")
+        XCTAssertEqual(row()?.note.hasSuffix("下次投屏时生效。"), true)
+
+        model.requestLocationAccess()
+        XCTAssertEqual(location.requests, 2)
+
+        // 没接定位那一头的（演示、预览）：不知道权限，那一行照平常画，选这一档也不出事。
+        let plain = CastViewModel(
+            controller: world.controller, initial: await world.controller.snapshot, copy: .chineseSimplified)
+        XCTAssertNil(plain.locationAccess)
+        plain.chooseExperiment(Experiments.callFreeze, "location")
+        plain.requestLocationAccess()
     }
 }
 #endif

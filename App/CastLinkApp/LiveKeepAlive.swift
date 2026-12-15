@@ -30,9 +30,9 @@ final class LiveKeepAlive: CastKeepAlive {
     private let watcher: SilenceDisturbanceWatcher
     private let audioWatch: CastAudioWatch?
     private let experiments: CurrentExperiments
+    private let standIn: LocationStandIn
     #if canImport(UIKit)
     private let backgroundTask: CastBackgroundTask
-    private let standIn: LocationStandIn
     #endif
 
     /// 「通话期间的处理」这会儿选的是不是「通话时使用定位」。
@@ -40,18 +40,17 @@ final class LiveKeepAlive: CastKeepAlive {
         Experiments.callFreezeRemedy(experiments.option(Experiments.callFreeze)) == .location
     }
 
-    /// - Parameter experiments: 设置里「实验功能」那一组此刻拨成了什么；和内容源、接收端读的是同一个盒子。
+    /// - Parameters:
+    ///   - experiments: 设置里「实验功能」那一组此刻拨成了什么；和内容源、接收端读的是同一个盒子。
+    ///   - standIn: 定位那一头。和界面问定位权限用的是同一个（组合根建一个、两边各给一份）。
     init(
         clock: any TimeSource, notes: (any DiagnosticNotes)?, experiments: CurrentExperiments,
+        standIn: LocationStandIn,
         music: @escaping @Sendable (Instant) -> [DiagnosticNote.Field]
     ) {
         self.experiments = experiments
-        #if canImport(UIKit)
-        let standIn = LocationStandIn(notes: notes) { LiveKeepAlive.usesLocation(experiments) }
         self.standIn = standIn
-        #else
-        let standIn: (any KeepAliveStandIn)? = nil
-        #endif
+        standIn.attach(isWanted: { LiveKeepAlive.usesLocation(experiments) })
         let rules = BackgroundKeepAlive(
             playback: SilenceLoopPlayer(notes: notes), clock: clock, notes: notes,
             standIn: standIn,
@@ -97,11 +96,9 @@ final class LiveKeepAlive: CastKeepAlive {
         await backgroundTask.castBegan()
         #endif
         await rules.castWillStart()
-        #if canImport(UIKit)
         // 定位的权限趁这时候备：电话来的时候 App 多半在后台，系统在后台不弹窗。放在静音播起来之后——开投的
         // 那一刻等的是静音，不让它多等一趟主线程。
         if LiveKeepAlive.usesLocation(experiments) { await standIn.prepare() }
-        #endif
     }
 
     func castDidEnd() async {

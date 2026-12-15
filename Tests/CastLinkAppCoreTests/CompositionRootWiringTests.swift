@@ -108,7 +108,8 @@ final class CompositionRootWiringTests: XCTestCase {
             "environment.experimentsChanged = { experiments.replace(with: $0) }",
             // 通话和路由变化时读的是投屏在用的那条亿连连接的音乐计数。
             "musicProbe: musicProbe,",
-            "keepAlive = LiveKeepAlive(clock: clock, notes: notes, experiments: experiments) {",
+            "keepAlive = LiveKeepAlive(",
+            "clock: clock, notes: notes, experiments: experiments,",
             "musicProbe?.fields(at: $0) ?? []",
             // 连成过的车机地址跨启动记着。
             "endpointMemory: EasyConnEndpointMemory(store: store),",

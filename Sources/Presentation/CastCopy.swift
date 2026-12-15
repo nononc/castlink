@@ -1442,6 +1442,31 @@ public struct CastCopy: Sendable, Equatable {
         }
     }
 
+    /// 「通话期间的处理」选着「通话时使用定位」、而定位权限不是「始终」：那一行的说明整句换成这一句——这一档
+    /// 这会儿不生效、去哪里改。权限是「始终」的没有这一句（nil）。「使用 App 期间」「始终」照系统设置里的叫法写。
+    public func locationAccessNote(_ access: LocationAccess) -> String? {
+        switch access {
+        case .always:
+            return nil
+        case .undetermined:
+            return pick(
+                "尚未授予定位权限，此选项暂不生效。",
+                "Location access hasn’t been granted yet, so this option has no effect.")
+        case .whenInUse:
+            return pick(
+                "定位权限为「使用 App 期间」，通话时无法开启定位，此选项不生效。请在系统设置中改为「始终」。",
+                "Location access is set to While Using the App, so location can’t be turned on during calls "
+                    + "and this option has no effect. Change it to Always in Settings.")
+        case .denied:
+            return pick(
+                "定位权限已关闭，此选项不生效。请在系统设置中允许 CastLink 使用定位，并选择「始终」。",
+                "Location access is off, so this option has no effect. Allow location for CastLink in Settings "
+                    + "and choose Always.")
+        }
+    }
+    /// 上一句是「尚未授予」时那个按钮上的字：点了弹系统的定位权限询问。
+    public var allowLocationAccess: String { pick("允许使用定位", "Allow Location Access") }
+
     /// 「几选一」的那一种，各档在界面上的叫法。这一项没有这一档的是 nil。
     ///
     /// 「车机热点信道」：各档叫「信道 N」，头一档（现在的做法）后面带「（默认）」。

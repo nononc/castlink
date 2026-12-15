@@ -67,9 +67,12 @@ enum LiveEnvironment {
     ///   - testPicture: 调试用：内容源换成一幅会动的测试画面（`TestPictureSource`，经手机上的真编码器），
     ///     不接车载界面。车载界面要手机的系统先来连才有画面；这一步通之前，拿它看下游——编码器、三种
     ///     接收端、真车机——在真机上通不通。
+    ///   - location: 定位那一头（`LocationStandIn`）：保活在通话时拿它顶着，界面拿它问定位权限——两边要是
+    ///     同一个，所以由叫的人建好给进来。不给就自己建一个（界面那一头没接时）。
     static func make(
         sources: [SourceOption] = [], notes: (any DiagnosticNotes)? = nil, carWiFi: CarWiFiVault? = nil,
-        wifiOverride: CarWiFiCredentials? = nil, testPicture: Bool = false, startsSourceEarly: Bool = true
+        wifiOverride: CarWiFiCredentials? = nil, testPicture: Bool = false, startsSourceEarly: Bool = true,
+        location: LocationStandIn? = nil
     ) -> CastEnvironment {
         let addresses = SystemLocalAddresses()
         let clock = SystemClock()
@@ -150,7 +153,10 @@ enum LiveEnvironment {
         // [裁:CarPlay同机 开始]
         // 车载界面跑在 App 自己的进程里：投屏期间循环播静音，不让系统在锁屏、离开 App 之后把 App 挂起。
         // 实验功能的盒子也交过去：「通话期间的处理」选了「通话时使用定位」时，静音让着通话的那一段拿定位顶着。
-        keepAlive = LiveKeepAlive(clock: clock, notes: notes, experiments: experiments) {
+        keepAlive = LiveKeepAlive(
+            clock: clock, notes: notes, experiments: experiments,
+            standIn: location ?? LocationStandIn(notes: notes)
+        ) {
             musicProbe?.fields(at: $0) ?? []
         }
         // [裁:CarPlay同机 结束]

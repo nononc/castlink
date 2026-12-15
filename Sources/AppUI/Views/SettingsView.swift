@@ -333,8 +333,10 @@ struct ExperimentsPage: View {
 
     var body: some View {
         let copy = model.copy
-        // 照整份设置画（支持按其他设置联动置灰的实验项）。
-        let rows = model.presentation.experimentRows(model.snapshot.settings)
+        // 照整份设置画（支持按其他设置联动置灰的实验项），带着定位权限此刻的情形（选着的那一档要它才管用时，
+        // 那一行说得出「这会儿不生效」）。
+        let rows = model.presentation.experimentRows(
+            model.snapshot.settings, locationAccess: model.locationAccess)
         Form {
             Section {
                 ForEach(rows) { row in
@@ -436,9 +438,10 @@ private struct ExperimentRowView: View {
                             .lineLimit(1)
                             .layoutPriority(1)
                     }
+                    // 选着的那一档这会儿不管用（带着去处的那一行）：说明画成提醒的颜色，一眼看得出不是平常那句。
                     Text(row.note)
                         .font(.footnote)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(row.action == nil ? Color.secondary : Color.orange)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -448,13 +451,20 @@ private struct ExperimentRowView: View {
 
 /// 「实验功能」里几选一的那一项点进去的那一页：各档一行、当前那一档打勾；页脚是那一句说明和「拨了之后什么时候
 /// 算数」。当前选的从视图模型现读，选了当场跟着变。
+///
+/// 选着的那一档这会儿不管用、用户自己治得了的（`ExperimentRow.action`，现在只有「通话时使用定位」缺定位权限
+/// 这一种）：页脚换成「为什么不生效、去哪里改」，下面多一个按钮——还没问过权限的点了弹系统的询问，别的去系统
+/// 设置里这个 App 的那一页。
 @MainActor
 struct ExperimentChoicePage: View {
     @ObservedObject var model: CastViewModel
     let id: String
+    @Environment(\.openURL) private var openURL
 
     var body: some View {
-        let row = model.presentation.experimentRows(model.snapshot.settings.experiments).first { $0.id == id }
+        let row = model.presentation.experimentRows(
+            model.snapshot.settings, locationAccess: model.locationAccess
+        ).first { $0.id == id }
         Form {
             if let row, case .choice(let options, let selected) = row.control {
                 Section {
@@ -475,6 +485,19 @@ struct ExperimentChoicePage: View {
                     }
                 } footer: {
                     Text(row.note)
+                        .foregroundStyle(row.action == nil ? Color.secondary : Color.orange)
+                }
+                if let action = row.action {
+                    Section {
+                        Button(action.title) {
+                            switch action {
+                            case .requestLocationAccess:
+                                model.requestLocationAccess()
+                            case .openSystemSettings:
+                                if let url = SystemSettings.url { openURL(url) }
+                            }
+                        }
+                    }
                 }
             }
         }

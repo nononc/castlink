@@ -391,7 +391,7 @@
   .state-mark .hist-mark svg { width: 15px; height: 15px; }
   .hist-mark.dim { background: var(--gray); color: #fff; }
   .rt .s.hist-failed, .rt .t.hist-failed { color: var(--red); }
-  .rt .s.warn-text, .rt .t.warn-text { color: var(--orange); }
+  .rt .s.warn-text, .rt .t.warn-text, .gf .warn-text { color: var(--orange); }
   .num.code { font-size: calc(12px * var(--dt)); color: var(--label2); }
   .pill-btn { flex: none; display: inline-flex !important; align-items: center; justify-content: center; min-height: 44px; border-radius: 999px !important;
     background: var(--fill3) !important; color: var(--tint) !important; font-weight: 600 !important; font-size: calc(15px * var(--dt)) !important; padding: 0 16px !important; }
@@ -1015,6 +1015,7 @@
           <button class="chip" data-preset="manual-error">手动连接 · 输入校验</button>
           <button class="chip" data-preset="experiments">实验功能</button>
           <button class="chip" data-preset="experiments-audio-off">实验功能 · 声音关着（一项置灰）</button>
+          <button class="chip" data-preset="experiments-location-when-in-use">实验功能 · 定位只给了「使用 App 期间」</button>
         </div>
         <h4>蓝牙关着 / 没允许使用蓝牙</h4>
         <div class="chips">
@@ -1962,6 +1963,14 @@ const COPY_V2 = {
       // 「通话期间的处理」头一档「关闭（默认）」，另两档各说做什么
       options: { wifiChannel: { ch36: '信道 36（默认）', ch149: '信道 149', ch153: '信道 153', ch157: '信道 157', ch161: '信道 161' },
         callFreeze: { off: '关闭（默认）', rebuild: '恢复后重新连接', location: '通话时使用定位' } },
+      // = CastCopy.locationAccessNote：选着「通话时使用定位」而定位权限不是「始终」时，那一行的说明整句换成这一句
+      locationAccess: {
+        undetermined: '尚未授予定位权限，此选项暂不生效。',
+        whenInUse: '定位权限为「使用 App 期间」，通话时无法开启定位，此选项不生效。请在系统设置中改为「始终」。',
+        denied: '定位权限已关闭，此选项不生效。请在系统设置中允许 CastLink 使用定位，并选择「始终」。',
+      },
+      // = CastCopy.allowLocationAccess：上一句是「尚未授予」时那个按钮；别的两种用「前往设置」（L.openSettings）
+      allowLocation: '允许使用定位',
     },
     // = 设置页「快捷指令」那一行（CastCopy.shortcutsTitle / shortcutsFooter）和点进去那一页（CastPresentation.shortcutGuide）。
     // 操作在系统的「快捷指令」里，一直可用，这里没有开关。自动化要用户在「快捷指令」里自己建，App 代建不了，所以写成步骤：
@@ -2356,6 +2365,12 @@ const COPY_V2 = {
       disabled: { siriCarMic: (L) => `Turn on ${L.sendsAudio} first.` },
       options: { wifiChannel: { ch36: 'Channel 36 (Default)', ch149: 'Channel 149', ch153: 'Channel 153', ch157: 'Channel 157', ch161: 'Channel 161' },
         callFreeze: { off: 'Off (Default)', rebuild: 'Reconnect After Resuming', location: 'Use Location During Calls' } },
+      locationAccess: {
+        undetermined: 'Location access hasn’t been granted yet, so this option has no effect.',
+        whenInUse: 'Location access is set to While Using the App, so location can’t be turned on during calls and this option has no effect. Change it to Always in Settings.',
+        denied: 'Location access is off, so this option has no effect. Allow location for CastLink in Settings and choose Always.',
+      },
+      allowLocation: 'Allow Location Access',
     },
     shortcuts: {
       title: 'Shortcuts', entryFooter: 'Run Start Casting or Start Casting in Background from Shortcuts, or create an automation that starts casting when getting in the car.',
@@ -2964,6 +2979,9 @@ const defaultWorld = () => ({
   // bleKnown：认不认得出听到的那一台是哪一台用过的车机（= 控制器拿它经蓝牙连成那一回记下的记号对上了，CarEntry.found 里
   // 带着蓝牙）。认得出时车机表里亮的是它自己那一行；认不出（没经蓝牙连成过）时算在上次用的那一台名下
   bt: 'unknown', bleCar: null, bleNamed: true, bleKnown: false, blePairs: false, bleOutcome: 'ok',
+  // 这个 App 的定位权限（= LocationAccess）：'undetermined' 没问过 / 'whenInUse' 使用 App 期间 / 'denied' 不许用 / 'always' 始终。
+  // 只有实验功能「通话期间的处理」的「通话时使用定位」用它：不是「始终」时那一档不生效，那一行要说出来
+  location: 'undetermined',
   // carNowhere：车机这一回哪里都没露面（人不在车旁边、车机没开）——带着存着的热点请系统去连，等满时限也连不上，蓝牙里也听不到
   carNowhere: false,
   // deleteFails：「删除此车机」没删干净（系统钥匙串删不掉它的热点密码，少见；= CastController.deleteCar 给假）
@@ -2997,13 +3015,21 @@ const experimentOn = (x, chosen) => (chosen[x.id] === 'on' ? true : chosen[x.id]
 const experimentEnabled = (x, settings) => !(x.id === 'siriCarMic' && !settings.sendsAudio);
 /// = CastPresentation.experimentRows：那一组该画哪几行、各是什么样。说明后面接着「拨了之后几时算数」那一句；用不了的那一项
 /// 说明整句换成为什么用不了，开关照存着的值画、灰着、拨不动
+///
+/// 「通话期间的处理」选着「通话时使用定位」而定位权限（app.world.location）不是「始终」：那一档不生效（系统只许
+/// 「始终」的 App 在后台新开定位），说明整句换成为什么不生效、去哪里改，并带上去处 action——没问过的是去问
+/// （request-location），别的去系统设置（open-settings-location）。不知道权限（null）的照平常画
 function experimentRowsB(app, L) {
-  const E = L.experiments, st = app.snap.settings, chosen = st.experiments ?? {};
+  const E = L.experiments, st = app.snap.settings, chosen = st.experiments ?? {}, access = app.world?.location ?? null;
   return EXPERIMENTS.map((x) => {
     const enabled = experimentEnabled(x, st);
+    const selected = x.choices ? chosen[x.id] ?? x.choices[0] : null;
+    const lacksLocation = x.id === 'callFreeze' && selected === 'location' && access != null && access !== 'always';
     return { id: x.id, title: E.titles[x.id] ?? x.id, enabled,
-      note: enabled || !E.disabled?.[x.id] ? sentencesB([E.notes[x.id], E.effects[x.effect]].filter(Boolean)) : E.disabled[x.id](L),
-      ...(x.choices ? { options: x.choices.map((o) => ({ id: o, label: E.options[x.id]?.[o] ?? o })), selected: chosen[x.id] ?? x.choices[0] } : { on: experimentOn(x, chosen) }) };
+      note: lacksLocation ? E.locationAccess[access]
+        : enabled || !E.disabled?.[x.id] ? sentencesB([E.notes[x.id], E.effects[x.effect]].filter(Boolean)) : E.disabled[x.id](L),
+      action: lacksLocation ? (access === 'undetermined' ? { act: 'request-location', title: E.allowLocation } : { act: 'open-settings-location', title: L.openSettings }) : null,
+      ...(x.choices ? { options: x.choices.map((o) => ({ id: o, label: E.options[x.id]?.[o] ?? o })), selected } : { on: experimentOn(x, chosen) }) };
   });
 }
 /// 收声音的接收端：亿连、车机浏览器（页面上点一下才放）。CarLife 的宿把声音帧丢掉。
@@ -4383,6 +4409,9 @@ class Proto {
       case 'open-settings-app': this.world.permission = true; this.foreground(); this.toast(L.toastGranted); break;
       // 「蓝牙　未允许使用 ›」那一行（蓝牙没允许时在车机那一页页顶、「设置」页最上面）：原型里当作用户去系统设置里允许了、回到 App
       case 'open-settings-bluetooth': this.world.bt = 'allowed'; this.foreground(); this.toast(L.toastBluetoothAllowed); break;
+      // 「通话时使用定位」缺定位权限时那一页上的按钮（= ExperimentRow.Action）。真机上一个弹系统的定位权限询问（先
+      // 「使用 App 期间」、答应了接着问「始终」），一个去系统设置里这个 App 的那一页；原型里都当成用户给了「始终」
+      case 'request-location': case 'open-settings-location': this.world.location = 'always'; break;
       case 'search-again': this.startDiscovery(); break;
       case 'retry': {
         const t = this.retryTarget();
@@ -4873,9 +4902,15 @@ class Proto {
         stream(3); this.stopCasting(); this.ui.detailFor = this.snap.receivers.rows.find((r) => r.peer.identity === 'HU-0001')?.id ?? null;
         this.ui.castStack = name === 'recent-casts' ? ['session', 'recent-casts'] : ['session', 'recent-casts', 'cast-detail']; this.ui.castDetail = 0; break;
       // 「实验功能」那一页；experiments-audio-off：「投屏时传输声音」关着，靠投屏声音的那一项（Siri 使用车机麦克风）置灰
-      case 'experiments': case 'experiments-audio-off':
+      // experiments-location-when-in-use：「通话期间的处理」选着「通话时使用定位」，定位权限只有「使用 App 期间」——那一档
+      // 不生效，那一行说出来，点进去有「前往设置」
+      case 'experiments': case 'experiments-audio-off': case 'experiments-location-when-in-use':
         stream(3); this.stopCasting();
         if (name === 'experiments-audio-off') this.updateSettings({ ...this.snap.settings, sendsAudio: false });
+        if (name === 'experiments-location-when-in-use') {
+          w.location = 'whenInUse';
+          this.updateSettings({ ...this.snap.settings, experiments: { ...(this.snap.settings.experiments ?? {}), callFreeze: 'location' } });
+        }
         this.ui.tab = 'settings'; this.ui.settingsStack = ['experiments']; break;
       case 'manual-error':
         discoverCars();
@@ -6670,7 +6705,7 @@ function renderMain(app, lang) {
     const E = L.experiments;
     page = { back: L.settingsTitle, title: E.section,
       body: group(null, experimentRowsB(app, L).map((x) => x.options
-        ? `<button class="row experiment-row experiment-choice-row" data-act="push" data-id="experiment:${esc(x.id)}"><span class="rt"><span class="choice-head"><span class="t">${esc(x.title)}</span><span class="choice-value">${esc(x.options.find((o) => o.id === x.selected)?.label ?? x.selected)}</span></span><span class="s">${esc(x.note)}</span></span>${ICON.chev()}</button>`
+        ? `<button class="row experiment-row experiment-choice-row" data-act="push" data-id="experiment:${esc(x.id)}"><span class="rt"><span class="choice-head"><span class="t">${esc(x.title)}</span><span class="choice-value">${esc(x.options.find((o) => o.id === x.selected)?.label ?? x.selected)}</span></span><span class="s${x.action ? ' warn-text' : ''}">${esc(x.note)}</span></span>${ICON.chev()}</button>`
         : `<div class="row experiment-row${x.enabled ? '' : ' experiment-off'}" data-experiment="${esc(x.id)}"><span class="rt"><span class="t">${esc(x.title)}</span><span class="s">${esc(x.note)}</span></span>` +
           `<button class="switch ${x.on ? 'on' : ''}" role="switch" aria-checked="${x.on}" aria-label="${esc(x.title)}" data-act="toggle-experiment" data-id="${esc(x.id)}"${x.enabled ? '' : ' disabled'}><i></i></button></div>`).join(''),
         esc(E.footer), 'experiments-group') };
@@ -6686,10 +6721,14 @@ function renderMain(app, lang) {
           `</div></section>`).join('') +
         `<section class="group shortcut-guide-open"><div class="gh guide-note">${esc(G.footer)}</div><div class="list"><div class="row shortcuts-link" role="link"><span class="rt"><span class="t one tint">${esc(G.open)}</span></span></div></div></section>` };
   } else if (route?.startsWith('experiment:')) {
-    // = ExperimentChoicePage：各档一行、当前那一档打勾；页脚是那一句说明和几时算数。选了当场跟着变，不自己退回去
+    // = ExperimentChoicePage：各档一行、当前那一档打勾；页脚是那一句说明和几时算数。选了当场跟着变，不自己退回去。
+    // 选着的那一档这会儿不管用、用户自己治得了的（x.action，现在只有「通话时使用定位」缺定位权限）：页脚换成为什么
+    // 不生效、去哪里改（提醒的颜色），下面多一个按钮
     const x = experimentRowsB(app, L).find((e) => e.id === route.slice('experiment:'.length));
     page = { back: L.experiments.section, title: x.title,
-      body: group(null, x.options.map((o) => row({ act: 'choose-experiment', data: { id: x.id, option: o.id }, title: esc(o.label), trail: o.id === x.selected ? `<span class="tint">${ICON.checkTint()}</span>` : '' })).join(''), esc(x.note)) };
+      body: group(null, x.options.map((o) => row({ act: 'choose-experiment', data: { id: x.id, option: o.id }, title: esc(o.label), trail: o.id === x.selected ? `<span class="tint">${ICON.checkTint()}</span>` : '' })).join(''),
+          x.action ? `<span class="warn-text">${esc(x.note)}</span>` : esc(x.note), 'experiment-options') +
+        (x.action ? group(null, row({ act: x.action.act, title: `<span class="tint">${esc(x.action.title)}</span>`, cls: 'experiment-action' }), null, 'experiment-action-group') : '') };
   } else page = settingsPageV2(app, L, lang);
   // 设置页上开着的那个菜单：盖在整页上面一层，点菜单外面收起
   const menu = ui.tab === 'settings' && route == null ? menuB(app, L) : '';
@@ -7159,6 +7198,7 @@ const OVERVIEW = [
     ['手动连接 · 输入校验', 'manual-error', 'cast(toHost:port:via:) 抛 .invalidPort'],
     ['实验功能', 'experiments', '设置 › 实验功能：做完了、真机还没验过的功能，一项一个开关，下面一句说明'],
     ['实验功能 · 声音关着', 'experiments-audio-off', '「投屏时传输声音」关着时「Siri 使用车机麦克风」置灰，说明换成「需先开启「投屏时传输声音」。」'],
+    ['实验功能 · 定位只给了「使用 App 期间」', 'experiments-location-when-in-use', '「通话时使用定位」要「始终」定位权限：不是时那一行说这一档不生效、去哪里改，点进去有「前往设置」'],
   ]],
   ['⑥ 屏幕 DPI', [
     ['我的车：详情', 'dpi-car', '车载界面一组只有「屏幕 DPI · 自动（135）」，不说缩不缩'],

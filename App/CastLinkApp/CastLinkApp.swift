@@ -281,9 +281,12 @@ final class Startup: ObservableObject {
         let startsSourceEarly = true
         let previewOverride: Bool? = nil
         #endif
+        // 定位那一头建一个、两边各给一份：保活在通话时拿它顶着（实验功能「通话期间的处理」），设置页拿它知道
+        // 定位权限够不够、去问权限。
+        let location = LocationStandIn(notes: diagnostics?.notes)
         var environment = LiveEnvironment.make(
             notes: diagnostics?.notes, carWiFi: carWiFi, wifiOverride: wifiOverride,
-            testPicture: testPicture, startsSourceEarly: startsSourceEarly)
+            testPicture: testPicture, startsSourceEarly: startsSourceEarly, location: location)
         // 自动连只连「现在点开始就能直接投」的那台：要先填 Wi‑Fi 的（界面会弹表单的那种）不自动连。规矩和界面
         // 弹不弹表单用同一条（`CastPresentation.castsOverWiFi`）。
         // 新的连接流程：名下没存着热点、手机已在车机网段上的不带凭据试投一次（自动连也算），
@@ -332,7 +335,8 @@ final class Startup: ObservableObject {
             bluetoothCar: bluetoothCar,
             previewOverride: previewOverride,
             hasWiFiOverride: wifiOverride != nil,
-            asksCarForHotspot: environment.hotspotFlow != nil)
+            asksCarForHotspot: environment.hotspotFlow != nil,
+            locationAccessSource: location)
         #if DEBUG
         startAutoCastIfAsked(notes: diagnostics?.notes)
         if let stores = diagnostics?.setup.stores {

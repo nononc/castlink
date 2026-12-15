@@ -1,4 +1,5 @@
 import CastLinkCore
+import CastLinkPorts
 import CastLinkPresentation
 import XCTest
 
@@ -422,6 +423,78 @@ final class ExperimentRowsTests: XCTestCase {
         XCTAssertNil(CastCopy.chineseSimplified.experimentOption(Experiments.wifiChannel, "rebuild"))
     }
 
+    /// 「通话时使用定位」要「始终」定位权限才管用（电话多半在 App 退到后台之后来，系统只许「始终」的 App 在后台
+    /// 新开定位）。选着这一档而权限不是「始终」时，那一行当场说出来：说明整句换成为什么不生效、去哪里改，并带上
+    /// 去处——还没问过的是「去问」，「使用 App 期间」和不许用的是「去系统设置」。不说的话用户选了、给了「使用
+    /// App 期间」，以为管用，通话时照样被冻住。
+    func testChoosingLocationWithoutAlwaysAccessSaysItHasNoEffectAndWhereToFixIt() throws {
+        let zh = CastPresentation(copy: .chineseSimplified)
+        let en = CastPresentation(copy: .english)
+        var settings = CastSettings()
+        settings.experiments.choose(Experiments.callFreeze, "location")
+        func row(_ presentation: CastPresentation, _ access: LocationAccess?) throws -> ExperimentRow {
+            try XCTUnwrap(
+                presentation.experimentRows(settings, locationAccess: access).first {
+                    $0.id == Experiments.callFreeze
+                })
+        }
+        let usual = try row(zh, nil)
+
+        // 「始终」：管用，和平常一样；不知道权限（没接这件事、别的平台）的也照平常画。
+        XCTAssertEqual(try row(zh, .always), usual)
+        XCTAssertNil(usual.action)
+        XCTAssertTrue(usual.note.hasSuffix("下次投屏时生效。"))
+
+        let never = try row(zh, .undetermined)
+        XCTAssertEqual(never.note, "尚未授予定位权限，此选项暂不生效。")
+        XCTAssertEqual(never.action, .requestLocationAccess(title: "允许使用定位"))
+        let whenInUse = try row(zh, .whenInUse)
+        XCTAssertEqual(
+            whenInUse.note,
+            "定位权限为「使用 App 期间」，通话时无法开启定位，此选项不生效。请在系统设置中改为「始终」。")
+        XCTAssertEqual(whenInUse.action, .openSystemSettings(title: "前往设置"))
+        let denied = try row(zh, .denied)
+        XCTAssertEqual(
+            denied.note, "定位权限已关闭，此选项不生效。请在系统设置中允许 CastLink 使用定位，并选择「始终」。")
+        XCTAssertEqual(denied.action, .openSystemSettings(title: "前往设置"))
+        for warned in [never, whenInUse, denied] {
+            XCTAssertEqual(warned.title, usual.title)
+            XCTAssertEqual(warned.control, usual.control, "选着的还是那一档：只是说它这会儿不管用")
+            XCTAssertTrue(warned.isEnabled, "照样选得了别的档")
+        }
+
+        XCTAssertEqual(
+            try row(en, .undetermined).note,
+            "Location access hasn’t been granted yet, so this option has no effect.")
+        XCTAssertEqual(try row(en, .undetermined).action?.title, "Allow Location Access")
+        XCTAssertEqual(
+            try row(en, .whenInUse).note,
+            "Location access is set to While Using the App, so location can’t be turned on during calls and this "
+                + "option has no effect. Change it to Always in Settings.")
+        XCTAssertEqual(
+            try row(en, .denied).note,
+            "Location access is off, so this option has no effect. Allow location for CastLink in Settings and "
+                + "choose Always.")
+        XCTAssertEqual(try row(en, .denied).action?.title, "Open Settings")
+
+        // 选的是别的档：权限是什么都不相干，不说、不带去处；别的行也一样。
+        for option in ["off", "rebuild"] {
+            var other = CastSettings()
+            other.experiments.choose(Experiments.callFreeze, option)
+            for access in LocationAccess.allCases {
+                XCTAssertEqual(
+                    zh.experimentRows(other, locationAccess: access), zh.experimentRows(other),
+                    "选着 \(option)，权限 \(access)")
+            }
+        }
+        for access in LocationAccess.allCases {
+            let rows = zh.experimentRows(settings, locationAccess: access)
+            XCTAssertTrue(
+                rows.filter { $0.id != Experiments.callFreeze }.allSatisfy { $0.action == nil }, "\(access)")
+            XCTAssertEqual(rows.map(\.id), Experiments.all.map(\.id))
+        }
+    }
+
     /// 苹果端入口接线（Linux 不编 `App/`，拿源码文字钉死）：「通话期间的处理」的两档各接到它管的那一头——
     /// 「恢复后重新连接」配进同机源（冻过多久才重建用源自己定的那个数），「通话时使用定位」交给保活（规则每次
     /// 现问这一档选没选；定位那一头在开投时备好权限）。两处读的都是同一个盒子，所以互斥。
@@ -442,18 +515,32 @@ final class ExperimentRowsTests: XCTestCase {
                 """),
             "同机源注册须按 callFreeze 的「rebuild」档打开醒来重建")
         let environment = try read("App/CastLinkApp/LiveEnvironment.swift")
-        XCTAssertTrue(
-            environment.contains(
-                "keepAlive = LiveKeepAlive(clock: clock, notes: notes, experiments: experiments) {"),
-            "保活须拿到实验功能的盒子")
+        for wired in [
+            "clock: clock, notes: notes, experiments: experiments,",
+            "standIn: location ?? LocationStandIn(notes: notes)",
+        ] {
+            XCTAssertTrue(
+                environment.contains(wired), "LiveEnvironment.swift 里没有 \(wired)：保活须拿到实验功能的盒子和定位那一头")
+        }
         let keepAlive = try read("App/CastLinkApp/LiveKeepAlive.swift")
         for wired in [
             "Experiments.callFreezeRemedy(experiments.option(Experiments.callFreeze)) == .location",
+            "standIn.attach(isWanted: { LiveKeepAlive.usesLocation(experiments) })",
             "standIn: standIn,",
             "wantsStandIn: { LiveKeepAlive.usesLocation(experiments) })",
             "if LiveKeepAlive.usesLocation(experiments) { await standIn.prepare() }",
         ] {
             XCTAssertTrue(keepAlive.contains(wired), "LiveKeepAlive.swift 里没有 \(wired)")
+        }
+        // 定位那一头建一个、两边各给一份：保活拿它顶着，设置页拿它知道定位权限够不够（不是同一个的话，界面
+        // 问出来的权限变化保活那一头照样收得到，可「用户点出来问过」那一条就接不上了）。
+        let app = try read("App/CastLinkApp/CastLinkApp.swift")
+        for wired in [
+            "let location = LocationStandIn(notes: diagnostics?.notes)",
+            "testPicture: testPicture, startsSourceEarly: startsSourceEarly, location: location)",
+            "locationAccessSource: location)",
+        ] {
+            XCTAssertTrue(app.contains(wired), "CastLinkApp.swift 里没有 \(wired)")
         }
         // 定位顶着要系统认：后台模式里有「定位」（没有的话打开后台定位那一句会让 App 当场崩），两句权限说明两种
         // 语言都有。
@@ -480,9 +567,36 @@ final class ExperimentRowsTests: XCTestCase {
         let source = try String(
             contentsOf: root.appendingPathComponent("Sources/AppUI/Views/SettingsView.swift"), encoding: .utf8
         )
-        XCTAssertTrue(
-            source.contains("let rows = model.presentation.experimentRows(model.snapshot.settings)\n"))
+        // 「实验功能」那一页和几选一点进去的那一页，都拿整份设置、带着定位权限此刻的情形去要：只拿选择去要的话，
+        // 「通话时使用定位」缺权限的那一句出不来。
+        XCTAssertEqual(
+            source.components(
+                separatedBy: """
+                    model.presentation.experimentRows(
+                                model.snapshot.settings, locationAccess: model.locationAccess
+                    """
+            ).count, 3, "两处都这么要")
+        XCTAssertFalse(source.contains("experimentRows(model.snapshot.settings.experiments)"))
         XCTAssertTrue(source.contains(".disabled(!row.isEnabled)"))
+        // 带着去处的那一行：说明画成提醒的颜色；点进去的那一页上有那个按钮，两种去处各有着落。
+        XCTAssertTrue(source.contains(".foregroundStyle(row.action == nil ? Color.secondary : Color.orange)"))
+        for wired in [
+            "if let action = row.action {", "Button(action.title) {", "model.requestLocationAccess()",
+            "if let url = SystemSettings.url { openURL(url) }",
+        ] {
+            XCTAssertTrue(source.contains(wired), "SettingsView.swift 里没有 \(wired)")
+        }
+        // 选这一档的那一下就去问权限（人正在这一页上）；权限从定位那一头订来。
+        let model = try String(
+            contentsOf: root.appendingPathComponent("Sources/AppUI/CastViewModel.swift"), encoding: .utf8)
+        for wired in [
+            "if id == Experiments.callFreeze, Experiments.callFreezeRemedy(option) == .location {",
+            "locationAccessSource?.request()",
+            "locationAccessSource?.observe { [weak self] access in",
+            "MainActor.assumeIsolated { self?.locationAccess = access }",
+        ] {
+            XCTAssertTrue(model.contains(wired), "CastViewModel.swift 里没有 \(wired)")
+        }
     }
 
     /// 正投着的时候拨「投屏时传输声音」：这一遍照开投时的走。开关画的是拨成的值；这一遍

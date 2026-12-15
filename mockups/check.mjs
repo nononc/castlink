@@ -3754,6 +3754,58 @@ try {
   await click(`#ios [data-act="back"]`, '返回设置');
   check(countAtDefault === '已开启 1 项' && drawnOn === 4 && countWithThreeMore === '已开启 4 项' && eq(putBack, {}),
     '设置页那一行行尾的数和点进去那一页对得上：什么都没拨过是「已开启 1 项」；再拨开三项，那一页开着 4 个、行尾「已开启 4 项」', JSON.stringify([countAtDefault, drawnOn, countWithThreeMore, putBack]));
+  // 「通话时使用定位」要「始终」定位权限才管用（= CastPresentation.experimentRows(_:locationAccess:)）：选着这一档而权限
+  // 不是「始终」时，那一行的说明整句换成为什么不生效、去哪里改（提醒的颜色）；点进去页脚是同一句，下面多一个按钮——
+  // 没问过的是「允许使用定位」，「使用 App 期间」和不许用的是「前往设置」。给了「始终」就回到平常的样子
+  await loadPreset('experiments-location-when-in-use');
+  const usualCallNote = '通话较长时，系统可能暂停 CastLink，恢复后声音会断续一段时间。可选择恢复后重新连接车载界面（画面将中断数秒），或在通话期间使用定位保持运行（需「始终」允许定位，耗电略增）。下次投屏时生效。';
+  const locationNotes = { undetermined: '尚未授予定位权限，此选项暂不生效。',
+    whenInUse: '定位权限为「使用 App 期间」，通话时无法开启定位，此选项不生效。请在系统设置中改为「始终」。',
+    denied: '定位权限已关闭，此选项不生效。请在系统设置中允许 CastLink 使用定位，并选择「始终」。' };
+  const warnedRow = () => page.eval(`(() => { const r = document.querySelector('#ios .experiment-row[data-id="experiment:callFreeze"]'); if (!r) return null;
+    const probe = document.createElement('span'); probe.style.color = 'var(--orange)'; r.appendChild(probe); const orange = getComputedStyle(probe).color; probe.remove();
+    return { value: r.querySelector('.choice-value')?.innerText.trim(), note: r.querySelector('.s')?.innerText.trim(), warned: getComputedStyle(r.querySelector('.s')).color === orange }; })()`);
+  const actionOnPage = () => page.eval(`(() => { const g = document.querySelector('#ios .experiment-action-group'); const f = document.querySelector('#ios .experiment-options .gf');
+    const probe = document.createElement('span'); probe.style.color = 'var(--orange)'; document.querySelector('#ios .content').appendChild(probe); const orange = getComputedStyle(probe).color; probe.remove();
+    return { button: g?.querySelector('.row .t')?.innerText.trim() ?? null, act: g?.querySelector('.row')?.dataset.act ?? null, footer: f?.innerText.trim() ?? null,
+      warned: f?.querySelector('.warn-text') ? getComputedStyle(f.querySelector('.warn-text')).color === orange : false, access: live.world.location }; })()`);
+  let warned = await warnedRow();
+  check(eq(warned, { value: '通话时使用定位', note: locationNotes.whenInUse, warned: true }),
+    '选着「通话时使用定位」、定位只给了「使用 App 期间」：那一行的说明换成这一档不生效、去哪里改，提醒的颜色', JSON.stringify(warned));
+  await click(`#ios .experiment-row[data-id="experiment:callFreeze"]`, '「通话期间的处理」那一行');
+  let onPage = await actionOnPage();
+  check(eq(onPage, { button: '前往设置', act: 'open-settings-location', footer: locationNotes.whenInUse, warned: true, access: 'whenInUse' }),
+    '点进去：页脚是同一句（提醒的颜色），下面多一个「前往设置」', JSON.stringify(onPage));
+  // 不许用、没问过：各是各的那一句；没问过的按钮是「允许使用定位」
+  await page.eval(`(() => { live.world.location = 'denied'; live.emit(); return 1; })()`);
+  await sleep(150);
+  const deniedPage = await actionOnPage();
+  await page.eval(`(() => { live.world.location = 'undetermined'; live.emit(); return 1; })()`);
+  await sleep(150);
+  const neverPage = await actionOnPage();
+  check(eq([deniedPage.button, deniedPage.act, deniedPage.footer], ['前往设置', 'open-settings-location', locationNotes.denied])
+    && eq([neverPage.button, neverPage.act, neverPage.footer], ['允许使用定位', 'request-location', locationNotes.undetermined]),
+    '定位不许用：那一句说去系统设置里允许并选「始终」，按钮「前往设置」；没问过：那一句说尚未授予，按钮「允许使用定位」', JSON.stringify([deniedPage, neverPage]));
+  // 点了按钮（原型里当成用户给了「始终」）：页脚回到平常那一句，按钮没有了；选着的还是那一档
+  await click(`#ios .experiment-action-group .row`, '「允许使用定位」');
+  onPage = await actionOnPage();
+  const stillLocation = (await choicePage()).options;
+  check(eq(onPage, { button: null, act: null, footer: usualCallNote, warned: false, access: 'always' }) && eq(stillLocation, ['关闭（默认）', '恢复后重新连接', '通话时使用定位 ✓']),
+    '给了「始终」：页脚回到平常的说明，按钮没有了，选着的还是「通话时使用定位」', JSON.stringify([onPage, stillLocation]));
+  // 选的是别的档：定位权限是什么都不相干
+  await page.eval(`(() => { live.world.location = 'denied'; live.emit(); return 1; })()`);
+  await click(`#ios [data-act="choose-experiment"][data-option="rebuild"]`, '选「恢复后重新连接」');
+  onPage = await actionOnPage();
+  check(eq([onPage.button, onPage.footer, onPage.warned], [null, usualCallNote, false]), '选着别的档：不说定位权限的事', JSON.stringify(onPage));
+  // 英文那三句和按钮（界面还是中文，这里只对文案）
+  const locationEn = JSON.parse(await page.eval(`(() => { live.updateSettings({ ...live.snap.settings, experiments: { callFreeze: 'location' } });
+    const out = {}; for (const access of ['undetermined', 'whenInUse', 'denied', 'always']) { live.world.location = access; const x = experimentRowsB(live, copyOf('en')).find((e) => e.id === 'callFreeze'); out[access] = [x.note, x.action?.title ?? null]; }
+    live.world.location = null; out.unknown = experimentRowsB(live, copyOf('en')).find((e) => e.id === 'callFreeze').action; return JSON.stringify(out); })()`));
+  check(eq(locationEn.undetermined, ['Location access hasn’t been granted yet, so this option has no effect.', 'Allow Location Access'])
+    && eq(locationEn.whenInUse, ['Location access is set to While Using the App, so location can’t be turned on during calls and this option has no effect. Change it to Always in Settings.', 'Open Settings'])
+    && eq(locationEn.denied, ['Location access is off, so this option has no effect. Allow location for CastLink in Settings and choose Always.', 'Open Settings'])
+    && locationEn.always[1] === null && locationEn.unknown === null,
+    '英文：三种权限各一句，按钮 Allow Location Access / Open Settings；「始终」和不知道权限的不带按钮', JSON.stringify(locationEn));
   // 正投着不让清：这一遍开头的记录没了，剩下半截读不了。按钮灰着，页脚多一句
   await loadPreset('streaming');
   await click(`#ios .tab[data-act="tab"][data-id="settings"]`, '设置标签');

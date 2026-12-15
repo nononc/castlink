@@ -1,4 +1,5 @@
 import CastLinkAppCore
+import CastLinkPorts
 import Foundation
 
 /// 设置里「实验功能」那一组的一行：界面照它画，不自己去查表、拼字。
@@ -20,20 +21,43 @@ public struct ExperimentRow: Equatable, Identifiable, Sendable {
         case choice(options: [Option], selected: String)
     }
 
+    /// 选着的那一档这会儿不管用、而用户自己治得了的时候，给他的那个去处。
+    public enum Action: Equatable, Sendable {
+        /// 去问定位权限（系统的弹窗）。
+        case requestLocationAccess(title: String)
+        /// 去系统设置里这个 App 的那一页。
+        case openSystemSettings(title: String)
+
+        /// 按钮上的字。
+        public var title: String {
+            switch self {
+            case .requestLocationAccess(let title), .openSystemSettings(let title): return title
+            }
+        }
+    }
+
     public let id: String
     public let title: String
-    /// 那一句说明，后面接着「拨了之后什么时候算数」那一句。置灰的那一行是一句「为什么这会儿拨不了」。
+    /// 那一句说明，后面接着「拨了之后什么时候算数」那一句。置灰的那一行是一句「为什么这会儿拨不了」；
+    /// 带着 `action` 的那一行是一句「选着的那一档这会儿为什么不管用」。
     public let note: String
     public let control: Control
     /// 这会儿拨不拨得了。拨不了的那一行置灰，开关照存着的值画（存着的值不改）。
     public let isEnabled: Bool
+    /// 选着的那一档这会儿不管用时用户的去处（见 `Action`）；管用的、没什么可治的为 nil。有它的那一行，说明
+    /// 画成提醒的颜色，点进去的那一页上多一个按钮。
+    public let action: Action?
 
-    public init(id: String, title: String, note: String, control: Control, isEnabled: Bool = true) {
+    public init(
+        id: String, title: String, note: String, control: Control, isEnabled: Bool = true,
+        action: Action? = nil
+    ) {
         self.id = id
         self.title = title
         self.note = note
         self.control = control
         self.isEnabled = isEnabled
+        self.action = action
     }
 }
 
@@ -103,15 +127,33 @@ extension CastPresentation {
     }
 
     /// 「实验功能」那一页照整份设置画：当「投屏时传输声音」关闭时，依赖投屏声音的实验项置灰并说明原因。
-    public func experimentRows(_ settings: CastSettings, in table: [Experiment] = Experiments.all)
-        -> [ExperimentRow]
-    {
+    ///
+    /// - Parameter locationAccess: 这个 App 的定位权限此刻是哪一种；不知道（组合根没接这件事、别的平台）为 nil。
+    ///   「通话期间的处理」选着「通话时使用定位」而权限不是「始终」时，那一档不生效（系统只许「始终」的 App 在
+    ///   后台新开定位）：那一行的说明整句换成「为什么不生效、去哪里改」，并带上去处（`ExperimentRow.action`）——
+    ///   还没问过的去问，别的去系统设置。不说的话用户选了、给了「使用 App 期间」，以为管用。
+    public func experimentRows(
+        _ settings: CastSettings, locationAccess: LocationAccess? = nil,
+        in table: [Experiment] = Experiments.all
+    ) -> [ExperimentRow] {
         experimentRows(settings.experiments, in: table).map { row in
             if row.id == Experiments.siriCarMic, !settings.sendsAudio {
                 return ExperimentRow(
                     id: row.id, title: row.title,
                     note: copy.experimentDisabledNote(row.id) ?? row.note,
                     control: row.control, isEnabled: false)
+            }
+            if row.id == Experiments.callFreeze, let locationAccess,
+                case .choice(_, let selected) = row.control,
+                Experiments.callFreezeRemedy(selected) == .location,
+                let note = copy.locationAccessNote(locationAccess)
+            {
+                let action: ExperimentRow.Action =
+                    locationAccess == .undetermined
+                    ? .requestLocationAccess(title: copy.allowLocationAccess)
+                    : .openSystemSettings(title: copy.openSettings)
+                return ExperimentRow(
+                    id: row.id, title: row.title, note: note, control: row.control, action: action)
             }
             return row
         }
