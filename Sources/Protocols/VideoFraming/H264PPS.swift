@@ -43,10 +43,19 @@ struct H264PPS: Sendable {
         _ = try reader.bit()  // deblocking_filter_control_present_flag
         _ = try reader.bit()  // constrained_intra_pred_flag
         redundantCountPresent = try reader.flag()
-        // 必需字段之后至少还有 rbsp_stop_one_bit，不能把它本身当作最后一项读走。
-        guard let last = reader.rbsp.lastIndex(where: { $0 != 0 }),
-            reader.position <= last * 8 + 7 - reader.rbsp[last].trailingZeroBitCount
-        else { throw Unreadable() }
+        // 必需字段之后至少还有 rbsp_stop_one_bit（最后一个 1），不能把它本身当作最后一项读走。
+        guard let last = reader.rbsp.lastIndex(where: { $0 != 0 }) else { throw Unreadable() }
+        let stop = last * 8 + 7 - reader.rbsp[last].trailingZeroBitCount
+        guard reader.position <= stop else { throw Unreadable() }
+        // 必需字段和结束位之间还有东西，就是 High 档的扩展：8×8 变换开关、缩放矩阵开关、第二个色度偏移。
+        // 扩展得读得完、读完正好是结束位——后面碰巧还剩一个 1，不等于扩展是全的。带缩放矩阵的要知道色度
+        // 格式才数得清有几张表，这里不解释，只照上面那一条要求后面有结束位。
+        guard reader.position < stop else { return }
+        _ = try reader.bit()  // transform_8x8_mode_flag
+        let hasScalingMatrices = try reader.flag()
+        guard !hasScalingMatrices else { return }
+        let secondChromaOffset = try reader.se()
+        guard (-12...12).contains(secondChromaOffset), reader.position == stop else { throw Unreadable() }
     }
 
     private static func skipGroups(_ groupsMinusOne: Int, in reader: inout RBSPBitReader) throws {

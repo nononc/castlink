@@ -220,6 +220,10 @@ private final class RecordingSession: SinkSession, @unchecked Sendable {
     /// 车机那头自己不录了（没人叫停）。
     func endRecording() { lock.withLock { recording }?.finish() }
 
+    /// 接收端等不到声音、自己停了这一次；可读录音流的人要到会话收尾才读到流完了（它醒得晚）。
+    func givesUpForLackOfAudioUnnoticedUntilTeardown() { lock.withLock { gaveUpForLackOfAudio = true } }
+    private var gaveUpForLackOfAudio = false
+
     func send(_ frame: MediaFrame) async throws { lock.withLock { frames += 1 } }
 
     func teardown() async {
@@ -280,6 +284,10 @@ private final class RecordingSession: SinkSession, @unchecked Sendable {
             if !held { waiter.resume() }
         }
     }
+}
+
+extension RecordingSession: MicrophoneSilenceReportingSession {
+    var lastMicrophoneEndedForLackOfAudio: Bool { lock.withLock { gaveUpForLackOfAudio } }
 }
 
 private final class RecordingSink: ProjectionSink, @unchecked Sendable {
@@ -837,6 +845,55 @@ final class SessionCoordinatorMicrophoneTests: XCTestCase {
             try await waitUntil("仅停掉确实启动的这一次") { second.log.last == "stop" }
             XCTAssertEqual(second.log, ["start 8000", "stop"])
         }
+    }
+
+    /// 接收端等不到声音、自己停了录（亿连的 `no_audio`），紧跟着会话没了：转声音的任务读到「流完了」时会话已经
+    /// 没了。这一笔「无样本结束」不能因此丢掉——出过的事：丢了之后，重连出来的新会话照「接着录」自己再开一次，
+    /// 车机在没有人操作的时候又被请去录音。
+    func testAnEmptyEndDecidedByTheReceiverIsKeptWhenTheSessionGoesAwayBeforeItIsNoticed() async throws {
+        let rig = Rig()
+        rig.source.want(24000)
+        let run = rig.run()
+        defer { run.cancel() }
+        try await rig.streamOneFrame(0)
+        let first = rig.sink.sessions[0]
+        try await waitUntil("第一条会话开录") { first.log == ["start 24000"] }
+        first.givesUpForLackOfAudioUnnoticedUntilTeardown()
+        let mark = rig.clock.scheduledCount
+        first.reportClosed()
+        let backoff = await rig.clock.advance(past: .milliseconds(200), armedSince: mark)
+        XCTAssertTrue(backoff.armed)
+        try await waitUntil("重连已订阅当前要求") {
+            rig.sink.sessions.count == 2 && rig.source.subscriptionCount == 2
+                && rig.source.liveSubscriptions == 1
+        }
+        let second = rig.sink.sessions[1]
+        try await waitUntil("新会话判定完重播的要求") {
+            if !second.log.isEmpty { return true }
+            return await rig.coordinator.microphoneUplink == .noData
+        }
+        XCTAssertEqual(second.log, [], "接收端等不到声音停掉的那一次，重连不能自己再开")
+        // 用户再发起一次是新的操作：照常开录。
+        rig.source.want(24000, renewal: (1, rig.clock.now()))
+        try await waitUntil("新的操作可以开录") { second.log == ["start 24000"] }
+    }
+
+    /// 对照：录着、还没来样本，只是会话没了（接收端没说等不到声音）——新会话照旧自己接着录。
+    func testARecordingWithoutSamplesYetIsPickedUpAgainWhenOnlyTheSessionWentAway() async throws {
+        let rig = Rig()
+        rig.source.want(24000)
+        let run = rig.run()
+        defer { run.cancel() }
+        try await rig.streamOneFrame(0)
+        let first = rig.sink.sessions[0]
+        try await waitUntil("第一条会话开录") { first.log == ["start 24000"] }
+        let mark = rig.clock.scheduledCount
+        first.reportClosed()
+        let backoff = await rig.clock.advance(past: .milliseconds(200), armedSince: mark)
+        XCTAssertTrue(backoff.armed)
+        try await waitUntil("重连成功") { rig.sink.sessions.count == 2 }
+        let second = rig.sink.sessions[1]
+        try await waitUntil("新会话上自己重新开录") { second.log == ["start 24000"] }
     }
 
     func testANewSessionPicksTheRecordingUpByItselfAndTheOldOneIsNotSentAStop() async throws {

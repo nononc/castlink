@@ -1426,6 +1426,12 @@ actor MediaChannel {
     {
         // 放行之后、入队之前接收端换了尺寸：这一帧是旧尺寸的，和清掉的那些一样不要。
         guard !closed, epoch >= formatEpoch else { return false }
+        // 会话已经换了代、清队的通知还在路上：这一帧同样是按上一代放行的，不要，也不算接纳——排进去的话
+        // 写任务取它时照样丢（`nextWireUnit`），调用方却已经拿到「接纳了」。
+        if let current = currentFormatEpoch?(), current > epoch {
+            discardQueued(startingFormatEpoch: current)
+            return false
+        }
         if epoch > formatEpoch { discardQueued(startingFormatEpoch: epoch) }
         // 这条连接上一次发送失败过（它不可用了，还没被放下）：帧来了也不排——排了也没人发，只会排满、清队、
         // 白向源要关键帧。等它被放下、车机连一条新的来，从关键帧接上。
@@ -2252,7 +2258,9 @@ private final class InviteRouting: @unchecked Sendable {
 }
 
 /// 一次反向连接会话：三通道各自跑循环；视频拉帧式供给，触控回传成 InputEvent。
-public final class EasyConnReverseSession: SinkSession, PictureAdmittingSession, @unchecked Sendable {
+public final class EasyConnReverseSession: SinkSession, PictureAdmittingSession,
+    MicrophoneSilenceReportingSession, @unchecked Sendable
+{
     /// 车机触控坐标所在的空间：镜像视图的像素尺寸（`EasyConnCapture.viewSize`），和视图在屏区里的
     /// 留边偏移——车机发来的触控坐标少了这么多（`EasyConnCapture.viewOffset`）。
     private struct TouchSpace: Equatable {
@@ -2735,6 +2743,10 @@ public final class EasyConnReverseSession: SinkSession, PictureAdmittingSession,
     private var microphone: Microphone?
     private var nextMicrophoneID = 0
     private var microphoneSwitchNotes = 0
+    /// 最近开的那一次录音是等不到声音、由这一头停掉的（`no_audio`）。由 `lifecycle` 护着；再开一次录音就清掉。
+    private var microphoneGaveUpForLackOfAudio = false
+    /// 手机新开的一条画面流还没来过画面：头一幅不是关键帧的话要向内容源要一个。由 `negotiationLock` 护着。
+    private var newOriginAwaitsItsFirstPicture = false
     /// 叫停后车机仍持续发送 `0x10060` 音频包时，间隔这么久补发一次 `0x20100` 停录。
     static let unrequestedMicrophoneStopRetryInterval = TimeSpan.seconds(3)
     /// 叫停后车机仍持续送包时，最多补发这么多次 `0x20100` 停录。
@@ -4710,6 +4722,7 @@ public final class EasyConnReverseSession: SinkSession, PictureAdmittingSession,
             negotiationLock.withLock {
                 negotiation?.awaitingKeyframe = true
                 unusableKeyframeNoted = nil
+                newOriginAwaitsItsFirstPicture = true
             }
         }
         // Wi-Fi AppMirror(10710) 线上格式走 [4 字节小端长度][裸 Annex-B AU]，**不是** Fubs264
@@ -4720,7 +4733,11 @@ public final class EasyConnReverseSession: SinkSession, PictureAdmittingSession,
         let idr = video.keyframe && prepared.firstPictureIsIDR == true
         let coded = idr ? Self.codedSize(ofWireFrame: prepared.frame) : nil
         let problem = prepared.problem ?? (idr && coded == nil ? .unreadableSPS : nil)
-        if problem == nil, let sets = prepared.parameterSets {
+        // 引用解析不通的那一种（`parameterMismatch`）也照记：这一帧带来的参数集已经按编号换掉了同号的旧定义
+        // （`H264ParameterSets.update`），旧的那一份不能留着给后面不带参数集的 IDR 借——同一份参数集单独来的
+        // 时候就是这样记的。别的整理不成的（档次车机不认……）不记，旧的有效参数照旧留着。最后一幅好的垫帧
+        // 另存在 `KeyframeCache` 里，不受这里影响。
+        if problem == nil || problem == .parameterMismatch, let sets = prepared.parameterSets {
             parameterSetMemory.remember(sets, for: video.origin)
         }
         noteStream(prepared)
@@ -4737,6 +4754,17 @@ public final class EasyConnReverseSession: SinkSession, PictureAdmittingSession,
             })
         else { return false }
         Interleaving.at(.videoAllowed)
+        // 新的一条流的头一幅画面不是关键帧：上面已经在等关键帧，这一幅和后面的增量都不发。还得要一个——内容源
+        // 那头看到「来过画面了」就撤了它的首图催帧，这里不要就没有人要。只要这一次；先单独来的参数集不算画面。
+        // 算不算关键帧，和下面准入那一道是一个口径：只在规整时认不出画面单元、也没有参数集的占位流上沿用源
+        // 标记。明确的非 IDR 片即使被源标成关键帧，也不能用于开闸、垫帧或清队恢复。
+        let keyframe = video.keyframe && (prepared.firstPictureIsIDR ?? (prepared.parameterSets == nil))
+        let startsWithoutAKeyframe = negotiationLock.withLock { () -> Bool in
+            guard newOriginAwaitsItsFirstPicture else { return false }
+            newOriginAwaitsItsFirstPicture = false
+            return !keyframe
+        }
+        if startsWithoutAKeyframe { inputContinuation.yield(.keyframeRequest) }
         let frame = prepared.frame
         guard !frame.isEmpty else { return false }
         // 单帧上限：不超过协商宽高对应的未压缩单帧上限（3 × 宽 × 高 / 2），超限帧接收端会出错，
@@ -4755,9 +4783,6 @@ public final class EasyConnReverseSession: SinkSession, PictureAdmittingSession,
             return false
         }
         // 尺寸对不上的画面一帧都不发（见 `admitVideo`）。
-        // 只在规整时认不出画面单元、也没有参数集的占位流上沿用源标记。明确的非 IDR
-        // 片即使被源标成关键帧，也不能用于开闸、垫帧或清队恢复。
-        let keyframe = video.keyframe && (prepared.firstPictureIsIDR ?? (prepared.parameterSets == nil))
         guard
             let admitted = admitVideo(
                 coded: idr ? coded : Self.codedSize(ofWireFrame: frame), keyframe: keyframe, epoch: epoch)
@@ -4936,6 +4961,7 @@ public final class EasyConnReverseSession: SinkSession, PictureAdmittingSession,
             () -> (Bool, Int, Microphone?, Int, (packets: Int, stopRetries: Int, capped: Bool)?) in
             guard !tornDown, !failed else { return (false, 0, nil, 0, nil) }
             let previous = microphone
+            microphoneGaveUpForLackOfAudio = false
             nextMicrophoneID += 1
             let id = nextMicrophoneID
             microphone = Microphone(
@@ -5022,6 +5048,10 @@ public final class EasyConnReverseSession: SinkSession, PictureAdmittingSession,
         finishMicrophone(expired: id)
     }
 
+    package var lastMicrophoneEndedForLackOfAudio: Bool {
+        lifecycle.withLock { microphoneGaveUpForLackOfAudio }
+    }
+
     /// 请车机停录。没在录时什么都不做。
     public func stopMicrophone() async {
         finishMicrophone(expired: nil)
@@ -5035,6 +5065,8 @@ public final class EasyConnReverseSession: SinkSession, PictureAdmittingSession,
             guard let recording = microphone else { return nil }
             if let id, recording.id != id || recording.firstPCMAt != nil { return nil }
             microphone = nil
+            // 给了号的是等不到声音到点的那一种。先记下、流随后才结束：读流的人读到「完了」时这一句已经问得到。
+            microphoneGaveUpForLackOfAudio = id != nil
             guard recording.startDispatched else { return (recording, nil) }
             unrequestedMicrophone.stoppedAtNanos = nowNanos
             unrequestedMicrophone.stopRetries = 0

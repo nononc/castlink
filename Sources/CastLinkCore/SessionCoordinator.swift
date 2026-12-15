@@ -1378,7 +1378,15 @@ public actor SessionCoordinator {
                 }
                 // 没人叫停、会话也还在，流自己完了：接收端那头不再给了（车机停了录音）。会话没了时流也会完
                 // （收尾把它结束掉），那不算——「会话没了」是在收尾之前就记下的，这里看得到。
-                if inHand.finished(emptyAt: receivedSamples ? nil : board.clock.now()) {
+                // 接收端自己说得出「是等不到声音才停的」：这一笔不看会话还在不在——读到流完了的这一下可能排在
+                // 会话收尾后面，那时流完了看不出是谁结束的。
+                let receiverGaveUp =
+                    !receivedSamples
+                    && (session as? any MicrophoneSilenceReportingSession)?
+                        .lastMicrophoneEndedForLackOfAudio == true
+                if inHand.finished(
+                    emptyAt: receivedSamples ? nil : board.clock.now(), receiverGaveUp: receiverGaveUp)
+                {
                     board.set(receivedSamples ? idle : .noData)
                     notes?.note(
                         "session.microphone", ["state": "finished", "rate": "\(rate)", "chunks": "\(chunks)"])
@@ -1676,9 +1684,17 @@ private final class MicrophoneRelayInHand: @unchecked Sendable {
     }
 
     /// 流自己结束才记。给过采样但还凑不够 20 ms 的，也不算无数据。
-    func finished(emptyAt: Instant?) -> Bool {
+    ///
+    /// - Parameter receiverGaveUp: 接收端自己说这一次是等不到声音才停的。这样的「无样本结束」会话没了也记下：
+    ///   读流的任务可能排在会话收尾后面才读到流完了，不记的话下一条会话把它当成健康的录音、自己再开一次。
+    /// - Returns: 会话还在、是流自己完的（调用方据此改给人看的状态、记一笔）。
+    func finished(emptyAt: Instant?, receiverGaveUp: Bool = false) -> Bool {
         lock.withLock {
-            guard !toldToStop, !sessionGone else { return false }
+            guard !toldToStop else { return false }
+            guard !sessionGone else {
+                if receiverGaveUp, let emptyAt { emptyEnd = emptyAt }
+                return false
+            }
             emptyEnd = emptyAt
             return true
         }

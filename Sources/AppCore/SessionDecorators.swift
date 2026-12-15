@@ -440,7 +440,7 @@ struct TailoredSink: AVCRecoveryCheckingSink {
             fitted: fit.map { FittedFormat(start: start, fit: $0) }, firsts: firsts)
     }
 
-    private struct Session: SinkSession {
+    private struct Session: MicrophoneSilenceReportingSession {
         let inner: any SinkSession
         let maxFrameRate: Int
         let sourceProvidesAudio: Bool
@@ -504,6 +504,9 @@ struct TailoredSink: AVCRecoveryCheckingSink {
         var receiverHasMicrophone: Bool? { inner.receiverHasMicrophone }
         var receiverIdentity: String? { inner.receiverIdentity }
         func receiverAccepted() async { await inner.receiverAccepted() }
+        var lastMicrophoneEndedForLackOfAudio: Bool {
+            (inner as? any MicrophoneSilenceReportingSession)?.lastMicrophoneEndedForLackOfAudio ?? false
+        }
         var paceChanges: AsyncStream<SinkPace> { inner.paceChanges }
         var videoPressureChanges: AsyncStream<Bool> { inner.videoPressureChanges }
         func pauseAudio() async { await inner.pauseAudio() }

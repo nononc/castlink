@@ -416,6 +416,13 @@ package protocol PictureAdmittingSession: SinkSession {
     func sendVideoReportingAdmission(_ video: VideoFrame) async throws -> Bool
 }
 
+/// 说得出「最近那一次录音是等不到声音、自己这一头停掉的」的宿。录音流只会「完了」，完的原因读流的人看不出：
+/// 会话收尾也会把流结束掉，读的人又可能排在收尾后面才读到。编排器拿这一句认「无样本结束」，不靠先后。
+package protocol MicrophoneSilenceReportingSession: SinkSession {
+    /// 最近开的那一次录音有没有因为一直等不到声音被这一头停掉。再开一次录音就重新算；会话收尾之后仍然读得到。
+    var lastMicrophoneEndedForLackOfAudio: Bool { get }
+}
+
 extension SinkSession {
     public func closed() async {
         _ = await OneShotSignal().wait()

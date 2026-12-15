@@ -207,6 +207,33 @@ final class EasyConnMicrophoneTests: XCTestCase {
         await session.teardown()
     }
 
+    /// 等不到声音停掉的那一次，会话说得出来（`MicrophoneSilenceReportingSession`）：编排器据此记「无样本结束」，
+    /// 不靠读录音流的任务赶在会话收尾之前醒来。再开一次录音就重新算；被叫停的不算。
+    func testTheSessionSaysWhenARecordingWasStoppedForLackOfAudio() async throws {
+        let rig = Rig(packets: 0, carSaysItHasAMicrophone: false, askingAnyway: true)
+        let clock = try XCTUnwrap(rig.env.clock as? VirtualClock)
+        let session = try await rig.connect()
+        let reporting = try XCTUnwrap(session as? any MicrophoneSilenceReportingSession)
+        XCTAssertFalse(reporting.lastMicrophoneEndedForLackOfAudio)
+        let started = await session.startMicrophone(sampleRate: 16_000)
+        let stream = try XCTUnwrap(started)
+        let car = rig.car
+        try await waitUntil("车机收到开录请求", timeoutSeconds: 10) {
+            await car.mirror.microphoneRequests == [16_000]
+        }
+        XCTAssertFalse(reporting.lastMicrophoneEndedForLackOfAudio)
+        clock.advance(by: .milliseconds(2500))
+        try await withTimeout("无声超时后流结束", seconds: 10) { for await _ in stream {} }
+        XCTAssertTrue(reporting.lastMicrophoneEndedForLackOfAudio)
+
+        let again = await session.startMicrophone(sampleRate: 16_000)
+        XCTAssertNotNil(again)
+        XCTAssertFalse(reporting.lastMicrophoneEndedForLackOfAudio, "再开一次录音重新算")
+        await session.stopMicrophone()
+        XCTAssertFalse(reporting.lastMicrophoneEndedForLackOfAudio, "被叫停的不算等不到声音")
+        await session.teardown()
+    }
+
     /// 收到首包后取消无声超时保险：之后再过 3 秒也不会误触发 `why=no_audio`。
     func testReceivingFirstPacketCancelsNoAudioTimeout() async throws {
         let rig = Rig(packets: 2, carSaysItHasAMicrophone: false, askingAnyway: true)

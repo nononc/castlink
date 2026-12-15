@@ -246,7 +246,8 @@ private struct FixedFormatSink: ProjectionSink {
             rejection: rejection)
     }
 
-    private struct Session: SinkSession {
+    private struct Session: MicrophoneSilenceReportingSession {
+        var lastMicrophoneEndedForLackOfAudio: Bool { true }
         let initial: NegotiatedFormat
         let formats: StateBroadcast<NegotiatedFormat>
         let audio: AudioLedger
@@ -509,6 +510,17 @@ final class SessionDecoratorsTests: XCTestCase {
         XCTAssertEqual(blocks, [Data([1, 2, 3, 4])], "里层录到的原样给出来")
         await session.stopMicrophone()
         XCTAssertEqual(inner.audio.calls, ["mic.start 16000", "mic.stop"])
+    }
+
+    /// 里层说「最近那一次录音是等不到声音停的」，包着它的会话原样说出来：不转的话编排器问不到，那一次录音
+    /// 在重连之后会被当成健康的、自己再开。
+    func testTailoredSinkForwardsWhetherTheLastRecordingEndedForLackOfAudio() async throws {
+        let peer = DiscoveredPeer(id: "fixed-1", name: "固定格式", sinkID: SinkID("fixed"))
+        let inner = FixedFormatSink(format: format)
+        let session = try await TailoredSink(inner: inner, maxFrameRate: 30, sourceProvidesAudio: false)
+            .connect(to: peer, env: env)
+        let reporting = try XCTUnwrap(session as? any MicrophoneSilenceReportingSession)
+        XCTAssertTrue(reporting.lastMicrophoneEndedForLackOfAudio)
     }
 
     /// 接收端中途改格式：里层每报一次，按同样的规矩收紧之后再报出去。

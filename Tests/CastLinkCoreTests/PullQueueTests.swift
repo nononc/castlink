@@ -403,6 +403,17 @@ final class MediaChannelTests: XCTestCase {
         XCTAssertEqual([stale, waiting, accepted, closed], [false, false, true, false])
     }
 
+    /// 会话已经换了代（车机改了尺寸），清队的通知还在路上：按上一代放行的首图这时入队不算接纳。出过的事：
+    /// 入队只和通道自己记的代次比，答「接纳了」，写任务随后才把它丢掉——车机一帧没收到，上层已经当成出了画面。
+    func testAPictureAdmittedUnderAnEpochTheSessionHasAlreadyLeftIsNotReportedAsQueued() async {
+        let channel = MediaChannel(prefetch: 0, holdNanos: 0)
+        await channel.attach(RecordingTransport(), keyframeSink: {}, currentFormatEpoch: { 1 })
+        let stale = await channel.enqueue(key, keyframe: true, formatEpoch: 0)
+        let current = await channel.enqueue(key, keyframe: true, formatEpoch: 1)
+        XCTAssertEqual([stale, current], [false, true])
+        await channel.close()
+    }
+
     /// 重连补帧：prime 把上一个关键帧立刻推给车机，随后进入等关键帧态——
     /// 增量被丢（引用了缺失参考帧），直到新关键帧才恢复。
     func testPrimeReplaysKeyframeThenGatesDeltasUntilNextKeyframe() async throws {

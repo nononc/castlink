@@ -3323,8 +3323,14 @@ public actor CastController {
         let before = state.localAddresses
         state.localAddresses = addresses
         let joined = Self.joinedANewNetwork(from: before, to: addresses)
-        if waitingForListing != nil, joined || !addresses.contains(where: { $0.kind == .lan }) {
-            cancelListingWait()
+        if let waiting = waitingForListing {
+            let onALAN = addresses.contains(where: { $0.kind == .lan })
+            if listingWaitIsForTheNetwork {
+                // 等的就是地址来的这一下：叫醒它，由它照这张网往下办，不是作废它。
+                if onALAN { waiting.fire() }
+            } else if joined || !onALAN {
+                cancelListingWait()
+            }
         }
         if scan == nil { state.receiverScan = nil }
         // 手机连上了一个新的网络（原来没有局域网、或者换了网段）：车机的宣告要过一两秒才到，「找满一个窗口」
@@ -3375,11 +3381,21 @@ public actor CastController {
     /// 未点名时让同一轮的其他公告也有机会到达；点名的编号一到 `discovered` 就唤醒。
     private static let alreadyUpListingLimit = TimeSpan.seconds(3)
     private var waitingForListing: OneShotSignal?
+    /// 正等着的那一回等的不是公告，是手机拿到局域网地址（`castToCarAlreadyOnTheNetwork` 开头那一段）：地址来了
+    /// 是叫醒它接着办（`localAddressesAre`），不是作废它。
+    private var listingWaitIsForTheNetwork = false
 
     private func cancelListingWait() {
         let previous = waitingForListing
         waitingForListing = nil
+        listingWaitIsForTheNetwork = false
         previous?.fire()
+    }
+
+    /// 读得到本机地址，却没有一块在局域网上（只有蜂窝、隧道的，或者一块都没有）：手机此刻不在任何局域网上。
+    /// 没有地址提供方的说不出在不在，不算。
+    private var phoneIsOffEveryLAN: Bool {
+        environment.localAddresses != nil && !state.localAddresses.contains(where: { $0.kind == .lan })
     }
 
     /// 蓝牙里车机说「网已经通了」、没给热点：直接在手机此刻的网络上找它、开投。
@@ -3397,6 +3413,10 @@ public actor CastController {
     /// - 清单里只有宣告着别的编号的：不投（`reason=asked_car_not_listed`）。
     /// - 它正在删、蓝牙那一头正被叫停：不接（`reason=deleting`，同 `castToCarHeardOverBluetooth`）。
     /// - 那一回被用户接手了、蓝牙那一头还没停下（`bluetoothAskTakenOverFor`）：不接（`reason=taken_over`）。
+    ///
+    /// **手机此刻不在任何局域网上**（读得到本机地址、却没有一块局域网的：换网、地址还没到）：清单里留着的只能是
+    /// 旧网的公告，不拿它投。短等地址来（`stage=waiting_for_network`，至多 `alreadyUpListingLimit`）：来了照那张网
+    /// 往下办——旧网的那一行不在这张网上，不算；等不来不接（`reason=no_local_network`）。
     @discardableResult
     public func castToCarAlreadyOnTheNetwork(via sink: SinkID) async -> BluetoothCarCastAnswer {
         // 控制器自己叫停的那一回回来开投：不接（同 `castToCarHeardOverBluetooth` 开头那一句）。
@@ -3422,6 +3442,32 @@ public actor CastController {
         guard waitingForListing == nil, !Task.isCancelled else { return bluetoothCastNotTaken("superseded") }
         let asked = bluetoothAskIsFor
         refreshLocalAddresses()
+        // 换网、地址还没到：清单里留着的只能是旧网的公告，不能拿来选——这时路径状态不是「在找」，下面网段那一道
+        // 管不到它。短等地址来，来了照那张网往下办；等不来不接。
+        if usersAsk != nil || asked != nil || automaticAsk != nil, phoneIsOffEveryLAN {
+            let ticket = intent
+            let waiting = OneShotSignal()
+            waitingForListing = waiting
+            listingWaitIsForTheNetwork = true
+            let timer = environment.runtime.clock.schedule(after: Self.alreadyUpListingLimit) {
+                waiting.fire()
+            }
+            environment.runtime.note("ble.cast.stage", ["stage": "waiting_for_network"])
+            let ready = await waiting.wait()
+            timer.cancel()
+            refreshLocalAddresses()
+            guard waitingForListing === waiting else { return bluetoothCastNotTaken("superseded") }
+            waitingForListing = nil
+            listingWaitIsForTheNetwork = false
+            guard ready, !Task.isCancelled, intent == ticket, bluetoothAskIsFor == asked,
+                state.session == nil, sink == state.selectedReceiverProtocol, automaticAskCalledOff == nil,
+                stoppingAsksOfDeletedCars == 0
+            else { return bluetoothCastNotTaken("superseded") }
+            guard !phoneIsOffEveryLAN else {
+                bluetoothAskIsFor = nil
+                return bluetoothCastNotTaken("no_local_network")
+            }
+        }
         // 蓝牙交接可能正好夹在两台车的公告之间。没点名时，交接前刚到的那一行也要等齐；
         // 从它出现算，不让已经稳定的单车在交接后又白等三秒。
         let now = environment.runtime.clock.now()

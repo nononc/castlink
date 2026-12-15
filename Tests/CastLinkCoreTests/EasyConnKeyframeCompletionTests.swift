@@ -70,8 +70,10 @@ final class EasyConnKeyframeCompletionTests: XCTestCase {
         }
     }
 
-    private func video(_ annexB: Data, keyframe: Bool) -> MediaFrame {
-        .video(VideoFrame(codec: .h264, annexB: annexB, ptsNanos: 0, keyframe: keyframe))
+    private func video(_ annexB: Data, keyframe: Bool, origin: VideoFrame.Origin? = nil) -> MediaFrame {
+        var frame = VideoFrame(codec: .h264, annexB: annexB, ptsNanos: 0, keyframe: keyframe)
+        frame.origin = origin
+        return .video(frame)
     }
 
     // MARK: - 关键帧自己不带参数集的源
@@ -307,6 +309,81 @@ final class EasyConnKeyframeCompletionTests: XCTestCase {
         XCTAssertEqual(shown, [Self.fullKeyframe, Self.delta(9)])
         XCTAssertEqual(rig.unusable().count, 1)
         await session.teardown()
+    }
+
+    /// 同号的 PPS 换成了一份读不全的，和 IDR 合在一个单元里来：这一幅不发，被它换掉的那一份也不能再用——
+    /// 下一幅不带参数集的 IDR 不能借旧的那一份过关。同一份坏 PPS 单独来的时候本来就是这样，合着来不能不一样。
+    func testABrokenPPSArrivingWithAnIDRAlsoRetiresTheDefinitionItReplaces() async throws {
+        let rig = Rig()
+        let session = try await rig.connect()
+        try await session.send(video(Self.fullKeyframe, keyframe: true))
+        try await rig.waitForShown(1, "有效关键帧到了")
+        // 编号读得出（和原来那一份同号）、必需字段读不全。
+        try await session.send(video(Self.unit([Data([0x68, 0xCE]), Self.idr]), keyframe: true))
+        try await session.send(video(Self.bareKeyframe, keyframe: true))
+        try await session.send(video(Self.delta(4), keyframe: false))
+        try await session.send(video(Self.fullKeyframe, keyframe: true))
+        try await session.send(video(Self.delta(9), keyframe: false))
+        try await waitUntil("完整关键帧后的屏障到了") { await rig.shown().last == Self.delta(9) }
+        let shown = await rig.shown()
+        XCTAssertEqual(shown, [Self.fullKeyframe, Self.fullKeyframe, Self.delta(9)])
+        await session.teardown()
+    }
+
+    /// 手机重开了画面（新的一条流），头一幅却不是关键帧：旧的参考图用不上，这一幅不发——还得向内容源要一个
+    /// 关键帧。这里不要就没有人要：追帧的那一头看到「来过画面了」已经撤了它的催帧，两头都在等。
+    func testANewVideoOriginThatStartsWithADeltaAsksForAKeyframeOnce() async throws {
+        let rig = Rig()
+        let session = try await rig.connect()
+        let first = VideoFrame.Origin()
+        try await session.send(video(Self.fullKeyframe, keyframe: true, origin: first))
+        try await rig.waitForShown(1, "原来那条流的关键帧到了")
+        let reopened = VideoFrame.Origin()
+        // 新流先单独交参数集是正常的开头，不为它要关键帧；随后来的头一幅画面是增量才要。
+        try await session.send(video(Self.parameterSetsAlone, keyframe: true, origin: reopened))
+        try await session.send(video(Self.delta(4), keyframe: false, origin: reopened))
+        try await session.send(video(Self.delta(5), keyframe: false, origin: reopened))
+        try await session.send(video(Self.fullKeyframe, keyframe: true, origin: reopened))
+        try await session.send(video(Self.delta(9), keyframe: false, origin: reopened))
+        try await waitUntil("新流的关键帧后的屏障到了") { await rig.shown().last == Self.delta(9) }
+        let shown = await rig.shown()
+        XCTAssertEqual(shown, [Self.fullKeyframe, Self.fullKeyframe, Self.delta(9)])
+        await session.teardown()
+        var requests = 0
+        for await event in session.inputEvents where event == .keyframeRequest { requests += 1 }
+        XCTAssertEqual(requests, 1, "新流头一幅起解不了：要一次关键帧，不反复要")
+    }
+
+    /// 对照：新的一条流照常以关键帧开头（前面单独交参数集也算正常），不另要关键帧。
+    func testANewVideoOriginThatStartsWithAKeyframeAsksForNothing() async throws {
+        let rig = Rig()
+        let session = try await rig.connect()
+        try await session.send(video(Self.fullKeyframe, keyframe: true, origin: VideoFrame.Origin()))
+        try await rig.waitForShown(1, "原来那条流的关键帧到了")
+        let reopened = VideoFrame.Origin()
+        try await session.send(video(Self.parameterSetsAlone, keyframe: true, origin: reopened))
+        try await session.send(video(Self.fullKeyframe, keyframe: true, origin: reopened))
+        try await session.send(video(Self.delta(9), keyframe: false, origin: reopened))
+        try await waitUntil("新流的增量到了") { await rig.shown().last == Self.delta(9) }
+        await session.teardown()
+        var requests = 0
+        for await event in session.inputEvents where event == .keyframeRequest { requests += 1 }
+        XCTAssertEqual(requests, 0)
+    }
+
+    /// 对照：认不出画面单元、也没带参数集的占位流，沿用源给的关键帧标记——准入那一道就是这样认的。新的一条流
+    /// 以这样的关键帧开头，同样不另要关键帧：两处得是一个口径。
+    func testANewVideoOriginThatStartsWithAnOpaqueKeyframeAsksForNothing() async throws {
+        let rig = Rig()
+        let session = try await rig.connect()
+        try await session.send(video(Self.fullKeyframe, keyframe: true, origin: VideoFrame.Origin()))
+        try await rig.waitForShown(1, "原来那条流的关键帧到了")
+        let opaque = Self.unit([Data([0x0C, 0xFF, 0x80])])
+        try await session.send(video(opaque, keyframe: true, origin: VideoFrame.Origin()))
+        await session.teardown()
+        var requests = 0
+        for await event in session.inputEvents where event == .keyframeRequest { requests += 1 }
+        XCTAssertEqual(requests, 0)
     }
 
     func testAnUnusableIDRDoesNotReplaceTheLastGoodReconnectPrimer() async throws {

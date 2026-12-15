@@ -116,6 +116,7 @@ final class NetworkAlreadyUpForANamedCarTests: XCTestCase {
                 $0["reason"]
             }
         }
+        var stages: [String?] { world.notes.notes(about: "ble.cast.stage").map { $0["stage"] } }
 
         /// 蓝牙那一头回来说「车机的网已经通了」。
         func theCarSaysTheNetworkIsUp() async -> BluetoothCarCastAnswer {
@@ -132,10 +133,8 @@ final class NetworkAlreadyUpForANamedCarTests: XCTestCase {
             await controller.bluetoothConnection(.working(.handing))
             let task = Task { await theCarSaysTheNetworkIsUp() }
             try await waitUntil("已经处理蓝牙的交接") {
-                starts > 0 || !notTaken.isEmpty
-                    || world.notes.notes(about: "ble.cast.stage").contains {
-                        $0["stage"] == "waiting_for_listing"
-                    }
+                starts > 0 || !notTaken.isEmpty || stages.contains("waiting_for_listing")
+                    || stages.contains("waiting_for_network")
             }
             return task
         }
@@ -316,6 +315,86 @@ final class NetworkAlreadyUpForANamedCarTests: XCTestCase {
                 await rig.controller.stopCasting()
             }
         }
+    }
+
+    /// 换网还没拿到地址（地址读得到，可一块局域网的都没有）：清单里留着的只能是旧网的公告，不拿它开投。
+    /// 短等地址来；来了照这张新网选，旧网的那一行不算。出过的事：这时算成「没在找」，网段那一道反而关了，
+    /// 不等就向旧地址开投。
+    func testAlreadyUpDoesNotCastToAListingFromBeforeTheSwitchWhileThePhoneHasNoLANAddress() async throws {
+        let rig = try Rig(onLAN: true)
+        await rig.controller.startDiscovery()
+        rig.list("原网里的车", at: "192.168.60.1", huid: "HU-3")
+        try await rig.listed(1)
+        // 手机已经离开原来的网，新网的地址还没到；旧 PTR 还没撤回。
+        rig.addresses?.set([])
+        let task = try await rig.handingOff()
+        defer { task.cancel() }
+        guard rig.startedAt.isEmpty else {
+            XCTFail("手机不在任何局域网上，却向旧网的地址开投了：\(rig.startedAt)")
+            await rig.controller.stopCasting()
+            return
+        }
+        XCTAssertTrue(rig.stages.contains("waiting_for_network"))
+        // 新网的地址到了：旧网的那一行不在这张网上，接着等这张网上的公告。
+        rig.addresses?.set([LocalAddress(interfaceName: "en0", address: "192.168.77.3", prefixLength: 24)])
+        await rig.controller.refreshLocalAddresses()
+        try await waitUntil("开始等新网上的公告") { rig.stages.contains("waiting_for_listing") }
+        XCTAssertEqual(rig.starts, 0)
+        rig.list("当前网里的车", at: "192.168.77.1", huid: "HU-4")
+        try await waitUntil("新网的车报上来") {
+            await rig.controller.snapshot.receivers.rows.contains { $0.peer.identity == "HU-4" }
+        }
+        rig.world.clock.advance(by: .seconds(3))
+        let answer = await task.value
+        XCTAssertEqual(answer, .taken)
+        XCTAssertEqual(rig.startedAt, ["192.168.77.1:10930"])
+        await rig.controller.stopCasting()
+    }
+
+    /// 地址一直没来（手机上只有蜂窝的）：到点不接，旧网的那一行不投。
+    func testAlreadyUpIsNotTakenWhenNoLANAddressArrives() async throws {
+        let rig = try Rig(onLAN: true)
+        await rig.controller.startDiscovery()
+        rig.list("原网里的车", at: "192.168.60.1", huid: "HU-3")
+        try await rig.listed(1)
+        rig.addresses?.set([LocalAddress(interfaceName: "pdp_ip0", address: "10.20.30.40", prefixLength: 8)])
+        let task = try await rig.handingOff()
+        defer { task.cancel() }
+        guard rig.startedAt.isEmpty else {
+            XCTFail("手机不在任何局域网上，却向旧网的地址开投了：\(rig.startedAt)")
+            await rig.controller.stopCasting()
+            return
+        }
+        rig.world.clock.advance(by: .seconds(3))
+        let answer = await task.value
+        XCTAssertEqual(answer, .notTaken)
+        XCTAssertEqual(rig.startedAt, [])
+        XCTAssertEqual(rig.notTaken, ["no_local_network"])
+    }
+
+    /// 还是原来那张网，只是地址晚到：地址回来，清单里那一行就在这张网上，照常投它。
+    func testAlreadyUpCastsToTheListedCarOnceTheSameNetworksAddressArrives() async throws {
+        let rig = try Rig(onLAN: true)
+        await rig.controller.startDiscovery()
+        rig.list("车", at: "192.168.60.1", huid: "HU-3")
+        try await rig.listed(1)
+        rig.addresses?.set([])
+        let task = try await rig.handingOff()
+        defer { task.cancel() }
+        guard rig.startedAt.isEmpty else {
+            XCTFail("手机不在任何局域网上，却不等地址就开投了：\(rig.startedAt)")
+            await rig.controller.stopCasting()
+            return
+        }
+        rig.addresses?.set([LocalAddress(interfaceName: "en0", address: "192.168.60.33", prefixLength: 24)])
+        await rig.controller.refreshLocalAddresses()
+        // 没点名的那一回让这一轮别的公告也有机会到：走完那一段。
+        try await waitUntil("等这一轮的公告") { rig.stages.contains("waiting_for_listing") }
+        rig.world.clock.advance(by: .seconds(3))
+        let answer = await task.value
+        XCTAssertEqual(answer, .taken)
+        XCTAssertEqual(rig.startedAt, ["192.168.60.1:10930"])
+        await rig.controller.stopCasting()
     }
 
     func testAlreadyUpWaitsForTheNamedCarWhenAnotherAnnouncesFirst() async throws {
