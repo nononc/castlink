@@ -23,8 +23,8 @@ import UIKit
 /// 只要还在投、App 在后台，就再向系统要一段兜住。
 ///
 /// 第三道（实验功能「通话期间的处理」选了「通话时使用定位」才有）：通话一长，上面那一段也用完了，App 照样被
-/// 冻住。规则让着满 10 秒就叫定位顶上（`LocationStandIn`），静音播起来再叫它走；选没选是规则每次现问的，
-/// 定位要的权限在开投那一刻备。
+/// 冻住。规则让着满 10 秒（系统说有电话的 3 秒）就叫定位顶上（`LocationStandIn`），静音播起来再叫它走；选没选
+/// 是规则每次现问的。定位要的权限在用户选这一档的那一下问（界面那一头），开投那一刻再备一遍。
 final class LiveKeepAlive: CastKeepAlive {
     private let rules: BackgroundKeepAlive
     private let watcher: SilenceDisturbanceWatcher

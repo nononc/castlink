@@ -18,7 +18,8 @@ public enum LocationAccess: String, Sendable, Equatable, CaseIterable {
 
 /// 定位权限这一头，苹果平台上的实现去问系统；这里只说界面要它会什么。
 public protocol LocationAccessing: Sendable {
-    /// 订上：当场（在主线程上）给一次现在的，之后每变一次给一次。再订一次换掉上一个。
+    /// 订上：先给一次现在的，之后每变一次给一次，都在主线程上叫（头一次可以晚一拍，不保证在这一句返回之前）。
+    /// 再订一次换掉上一个。
     func observe(_ onChange: @escaping @Sendable (LocationAccess) -> Void)
     /// 去问权限（系统的弹窗）：没问过的先问「使用 App 期间」，答应了接着问「始终」。不等结果——答了之后从
     /// `observe` 那里来。已经有答案的、系统不再弹的，什么都不发生。
