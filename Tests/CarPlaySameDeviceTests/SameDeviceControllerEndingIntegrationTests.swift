@@ -866,6 +866,9 @@ final class SameDeviceControllerEndingIntegrationTests: XCTestCase {
         rig.clock.suspendAndWake(for: .seconds(60))
         try? await Task.sleep(nanoseconds: 20_000_000)
         XCTAssertEqual(hangUps().count, 1, "停投之后不应再触发 hangUpOnPhone()")
+        XCTAssertEqual(
+            rig.notes.snapshot().filter { $0.topic == "carplay.same_device.recall" }.count, 1,
+            "停投之后不再看着：冻多久也不再记")
     }
 
     /// 没开这一项（默认）：冻多久醒来都不由我们这头挂断手机——现在的做法不变。

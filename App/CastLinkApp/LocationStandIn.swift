@@ -193,9 +193,13 @@ final class LocationStandIn: KeepAliveStandIn {
 
         private func authorizationChanged() {
             guard let manager else { return }
-            // 刚答应了「使用期间」：接着问「始终」。规则正等着顶上而之前没权限的，这时候开。
+            // 刚答应了「使用期间」：接着问「始终」。规则正等着顶上而之前没权限的，这时候开——还是没权限的不再
+            // 走一遍（定位管理器一建好系统就报一次现在的权限，那一遍只会把「没开成」再记一笔）。
             ask(manager)
-            startIfAllowed()
+            switch manager.authorizationStatus {
+            case .authorizedAlways, .authorizedWhenInUse: startIfAllowed()
+            default: break
+            }
         }
 
         nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {

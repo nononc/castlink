@@ -1264,6 +1264,166 @@ final class BackgroundKeepAliveTests: XCTestCase {
         XCTAssertEqual(world.standIn.log, [])
     }
 
+    /// 上一段「让着」和这一段是同一个原因（都是进出蓝牙通话）：不另记一条，可是这一段照样从它开始算 10 秒。
+    /// 只在「另记一条」的时候才开始一段的话，这一段要等到换了原因（冷却过了、认出在通话）才开始，晚五六秒。
+    func testAHoldForTheSameReasonAsTheLastOneStillStartsItsOwnTenSeconds() {
+        let world = Rig()
+        world.wantsStandIn.turn(true)
+        world.keepAlive.start()
+        world.keepAlive.disturbed(.routeChanged(.involvesHandsFree))
+        world.clock.advance(by: .seconds(20))
+        XCTAssertEqual(world.recorded, ["status=started", "status=held reason=hfp"])
+
+        // 第 20 秒：声音又走了蓝牙通话，这一回静音真的停了。
+        world.playback.inCall(true)
+        world.playback.silence()
+        world.keepAlive.disturbed(.routeChanged(.involvesHandsFree))
+        XCTAssertEqual(world.recorded, ["status=started", "status=held reason=hfp"], "同一个原因：不另记")
+        world.clock.advance(by: .milliseconds(9900))
+        XCTAssertEqual(world.standIn.log, [])
+        world.clock.advance(by: .milliseconds(100))
+        XCTAssertEqual(world.standIn.log, ["begin"], "从这一回开始让着算起满 10 秒")
+    }
+
+    /// 替身那一头的两条不变式，拿一串定了种子的随机折腾来核（单线程、手拨的钟，每一遍都一样）：
+    /// - 替身顶着的时候静音一定没在播（每 2 秒的那一眼看过之后）；
+    /// - 开着、在通话、没有静音，连着这样满 14 秒（10 秒加两眼），替身一定在。
+    /// 另外一顶一走交替、停了之后不在顶着、不留闹钟。
+    func testThroughRandomDisturbancesTheStandInIsThereExactlyWhenSilenceIsNot() {
+        var checkedWhileStandingIn = 0
+        var owed = 0
+        for round in 0..<120 {
+            let world = Rig()
+            world.wantsStandIn.turn(true)
+            world.keepAlive.start()
+            var seed = UInt64(round * 7919 + 3)
+            var silentInCallSince: Int64?
+            for step in 0..<300 {
+                seed = seed &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+                switch (seed >> 33) % 12 {
+                case 0:
+                    world.playback.inCall(true)
+                    world.playback.silence()
+                    world.keepAlive.disturbed(.interruptionBegan)
+                case 1: world.clock.advance(by: .seconds(2))
+                case 2:
+                    world.playback.inCall(false)
+                    world.keepAlive.disturbed(.interruptionEnded)
+                case 3: world.keepAlive.disturbed(.routeChanged(.involvesHandsFree))
+                case 4: world.clock.advance(by: .seconds(11))
+                case 5:
+                    world.keepAlive.stop()
+                    world.keepAlive.start()
+                case 6:
+                    world.playback.silence()
+                    world.keepAlive.disturbed(.routeChanged(.other))
+                case 7: world.keepAlive.disturbed(.routeChanged(.backToMediaBluetooth))
+                case 8: world.playback.refuse(seed & 1 == 0)
+                case 9: world.keepAlive.disturbed(.mediaServicesReset)
+                case 10: world.playback.inCall(seed & 2 == 0)
+                default: world.playback.resumeOnItsOwn()
+                }
+                world.clock.advance(by: .seconds(2))
+                let log = world.standIn.log
+                let standingIn = log.last == "begin"
+                for (index, call) in log.enumerated() {
+                    XCTAssertEqual(call, index % 2 == 0 ? "begin" : "end", "第 \(round) 轮：没有一顶一走交替")
+                }
+                if standingIn {
+                    checkedWhileStandingIn += 1
+                    XCTAssertFalse(world.playback.isPlaying(), "第 \(round) 轮第 \(step) 步：静音在播，替身却顶着")
+                }
+                if !world.keepAlive.isRunning { XCTAssertFalse(standingIn) }
+                if world.keepAlive.isRunning, !world.playback.isPlaying(), world.playback.shouldYield() {
+                    if let since = silentInCallSince {
+                        if world.clock.now().nanos - since >= 14_000_000_000 {
+                            owed += 1
+                            XCTAssertTrue(standingIn, "第 \(round) 轮第 \(step) 步：通话里没有静音满 14 秒，替身没来")
+                        }
+                    } else {
+                        silentInCallSince = world.clock.now().nanos
+                    }
+                } else {
+                    silentInCallSince = nil
+                }
+            }
+            world.keepAlive.stop()
+            XCTAssertNotEqual(world.standIn.log.last, "begin", "第 \(round) 轮：停了之后替身还顶着")
+            XCTAssertEqual(world.clock.pendingCount, 0, "第 \(round) 轮：停了之后还有闹钟")
+        }
+        // 前提：这一串折腾里两种情形都真的出现过很多回（数是定的：种子不变）。
+        XCTAssertGreaterThan(checkedWhileStandingIn, 1000)
+        XCTAssertGreaterThan(owed, 500)
+    }
+
+    /// 几个线程同时折腾（被打断、恢复、路由变化、拨钟、停了又开）：替身那一头看到的永远是一顶一走交替，最后
+    /// 停下来时一定不在顶着、不留闹钟。每一轮先单线程把替身叫上来，再放开——所以这几条不靠碰巧撞上才核得到。
+    func testUnderConcurrentDisturbancesTheStandInStillAlternatesAndIsGoneAfterTheStop() {
+        final class StrictStandIn: KeepAliveStandIn, @unchecked Sendable {
+            private let lock = NSLock()
+            private var on = false
+            private var outOfTurn = 0
+            func begin() {
+                lock.withLock {
+                    if on { outOfTurn += 1 }
+                    on = true
+                }
+            }
+            func end() {
+                lock.withLock {
+                    if !on { outOfTurn += 1 }
+                    on = false
+                }
+            }
+            var state: (on: Bool, outOfTurn: Int) { lock.withLock { (on, outOfTurn) } }
+        }
+        for round in 0..<12 {
+            let playback = FakePlayback()
+            let clock = VirtualClock()
+            let standIn = StrictStandIn()
+            let keepAlive = BackgroundKeepAlive(
+                playback: playback, clock: clock, notes: RecordingNotes(), standIn: standIn)
+            keepAlive.start()
+            playback.inCall(true)
+            playback.silence()
+            clock.advance(by: .seconds(12))
+            XCTAssertTrue(standIn.state.on, "前提：放开之前替身已经顶着")
+
+            DispatchQueue.concurrentPerform(iterations: 6) { worker in
+                var seed = UInt64(round * 131 + worker * 17 + 1)
+                for _ in 0..<200 {
+                    seed = seed &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+                    switch (seed >> 33) % 10 {
+                    case 0:
+                        playback.inCall(true)
+                        playback.silence()
+                        keepAlive.disturbed(.interruptionBegan)
+                    case 1: clock.advance(by: .seconds(3))
+                    case 2:
+                        playback.inCall(false)
+                        keepAlive.disturbed(.interruptionEnded)
+                    case 3: keepAlive.disturbed(.routeChanged(.involvesHandsFree))
+                    case 4: clock.advance(by: .seconds(11))
+                    case 5:
+                        keepAlive.stop()
+                        keepAlive.start()
+                    case 6:
+                        playback.silence()
+                        keepAlive.disturbed(.routeChanged(.other))
+                    case 7: keepAlive.disturbed(.routeChanged(.backToMediaBluetooth))
+                    case 8: playback.refuse(seed & 1 == 0)
+                    default: clock.advance(by: .milliseconds(500))
+                    }
+                }
+            }
+            keepAlive.stop()
+            let seen = standIn.state
+            XCTAssertEqual(seen.outOfTurn, 0, "第 \(round) 轮：连着两次顶上、或者没顶着就叫走")
+            XCTAssertFalse(seen.on, "第 \(round) 轮：停了之后替身还顶着")
+            XCTAssertEqual(clock.pendingCount, 0, "第 \(round) 轮：停了之后还有闹钟")
+        }
+    }
+
     // MARK: - 投屏开始时没播起来也算开着；回到前台叫一声
 
     /// 通话中开投 → 挂断后保活起来。原来开始时让着就算「没开起来」：那一眼没挂上，电话挂了也不再起来。
