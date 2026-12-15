@@ -142,6 +142,24 @@ final class SilenceLoopPlayerTests: XCTestCase {
         XCTAssertTrue(rig.events.isEmpty, "问一句该不该让，不动会话、不建播放器")
     }
 
+    /// 「现在有没有电话」原样答系统说的（保活的规则拿它定让着的那一段多早找替身）；和「该不该让」是两句话——
+    /// 语音助手走蓝牙通话的声道时该让着，可没有电话。不给这一句的（别的用例里的台子）一律答没有。
+    func testCallInProgressAnswersWhatTheSystemSays() {
+        let rig = Rig()
+        XCTAssertFalse(rig.player.callInProgress())
+        rig.onThePhone = true
+        XCTAssertTrue(rig.player.callInProgress())
+        XCTAssertFalse(rig.player.shouldYield(), "两句话各答各的")
+        rig.onThePhone = false
+        rig.yields = true
+        XCTAssertFalse(rig.player.callInProgress())
+        XCTAssertTrue(rig.events.isEmpty, "问一句有没有电话，不动会话、不建播放器")
+
+        let plain = SilenceLoopPlayer(
+            prepareSession: { nil }, makeLoop: { nil }, shouldYield: { true }, notes: nil)
+        XCTAssertFalse(plain.callInProgress())
+    }
+
     // MARK: 去向怎么变的
 
     func testARouteChangeIsSortedIntoThreeKinds() {
@@ -650,11 +668,13 @@ private final class Rig: @unchecked Sendable {
     private var canMake = true
     private var freshPlay = true
     private var yielding = false
+    private var calling = false
 
     private(set) lazy var player = SilenceLoopPlayer(
         prepareSession: { [unowned self] in self.prepare() },
         makeLoop: { [unowned self] in self.make() },
         shouldYield: { [unowned self] in self.yields },
+        callInProgress: { [unowned self] in self.onThePhone },
         notes: notes)
 
     var loops: [FakeLoop] { lock.withLock { made } }
@@ -676,6 +696,10 @@ private final class Rig: @unchecked Sendable {
     var newLoopsPlay: Bool {
         get { lock.withLock { freshPlay } }
         set { lock.withLock { freshPlay = newValue } }
+    }
+    var onThePhone: Bool {
+        get { lock.withLock { calling } }
+        set { lock.withLock { calling = newValue } }
     }
     var yields: Bool {
         get { lock.withLock { yielding } }

@@ -25,6 +25,9 @@ public protocol SilentPlayback: Sendable {
     /// 或者声音正从蓝牙通话（HFP）、听筒出去。只看种类，不读任何设备的名字。
     /// 答「是」的时候规则不会来叫 `play`：这时候去激活声音会话，抢的是通话的声音。
     func shouldYield() -> Bool
+    /// 系统说现在有没有电话（响铃、接通、保留着的都算）。只问「有没有」，不读对方是谁。规则拿它定让着的那一段
+    /// 多早找替身（见 `BackgroundKeepAlive` 的说明）：打断静音的事里只有电话会一打好几分钟。
+    func callInProgress() -> Bool
 }
 
 /// 静音让着通话的那一段，另找一样东西顶着不让系统把 App 挂起（现在只有一种：定位）。
@@ -77,8 +80,12 @@ public protocol KeepAliveStandIn: Sendable {
 /// - **让着的那一段找替身顶着**（`KeepAliveStandIn`，实验功能 `Experiments.callFreeze` 的「通话时使用定位」；
 ///   `wantsStandIn` 答「不用」时这一条整个不做）：让着的时候没有静音在播，系统给后台的那一段（约 30 秒）用完
 ///   App 就被冻住——通话一长必然如此，醒来之后手机那头的声音断断续续一分多钟。所以让着满 `standInAfter`
-///   （10 秒）还没播起来，就叫替身顶上；静音一播起来（或者投屏结束）就叫它走。为什么等 10 秒：导航播报、
-///   语音助手也打断静音，几秒就过去，那些不值得开定位（费电）；10 秒时顶上，离被冻住还有 20 秒左右的余量。
+///   （10 秒）还没播起来，就叫替身顶上；静音一播起来（或者投屏结束）就叫它走。为什么等 10 秒：语音助手也
+///   打断静音（真机上每次 7 秒上下），那些不值得开定位（费电）；10 秒时顶上，离被冻住还有 20 秒左右的余量。
+///   **系统说有电话的时候只等 `standInAfterCall`（3 秒）**：那「约 30 秒」苹果明说不保证、会随系统的状态变，
+///   而打断静音的事里只有电话会一打好几分钟——响铃就算有电话，没接、几秒就挂了的，定位开一下又关掉。别的事
+///   打断着的时候来了电话，下一眼看到它，还剩得比 3 秒久的就换成 3 秒。不是一来就叫：要等每 2 秒的那一眼看过
+///   「静音是不是真的停了」。
 ///   一段让着从头一条「让着」算起，中途换原因（被打断 → 进出蓝牙通话 → 确认在通话）不重新算；电话挂了可
 ///   静音还没播起来（系统不让）的那一会儿替身接着顶。「让着」而静音其实没停的（声音的去向进出蓝牙通话那
 ///   一条不看在不在播）不算：下一眼看到在播，这一段就过去了，替身不来；顶着的时候看到在播也叫它走。
@@ -141,6 +148,8 @@ public final class BackgroundKeepAlive: @unchecked Sendable {
     public static let overdueRetryEvery = TimeSpan.seconds(10)
     /// 让着满这么久还没播起来，才叫替身顶上（见类型说明「让着的那一段找替身顶着」）。
     public static let standInAfter = TimeSpan.seconds(10)
+    /// 系统说有电话的时候只等这么久。
+    public static let standInAfterCall = TimeSpan.seconds(3)
     /// 进后台时没开起来：隔这么久各再开一次。系统给后台的那几秒里就这几次机会。
     public static let backgroundRetryDelays: [TimeSpan] = [
         .milliseconds(500), .milliseconds(1000), .milliseconds(1500),
@@ -189,8 +198,9 @@ public final class BackgroundKeepAlive: @unchecked Sendable {
     private var holding = false
     /// 让着的这一段是第几段（每开始、每过去一段加一）：等替身的那只闹钟到点时认得出「还是不是我等的那一段」。
     private var holdRound = 0
-    /// 等替身的那只闹钟（让着满 `standInAfter` 时响）。
+    /// 等替身的那只闹钟（让着满 `standInAfter` 时响；有电话的换成 `standInAfterCall`）和它几点响。
     private var standInTimer: (any CancelToken)?
+    private var standInDeadline: Instant?
     /// 这一段让着满了 `standInAfter`、静音还没播起来：替身该顶着。
     private var standInDue = false
     /// 叫替身的那两下排队用的锁：握着它现看「该不该顶着」、再去叫——几个线程先后来叫，替身最后停在对的样子上。
@@ -485,7 +495,7 @@ public final class BackgroundKeepAlive: @unchecked Sendable {
             if let why { fields.append(.init("why", why)) }
             notes?.record(DiagnosticNote(topic: Self.topic, fields: fields))
         }
-        if let began { armStandIn(began) }
+        if let began { armStandIn(began) } else { hurryStandInIfOnACall() }
     }
 
     /// 一段让着开始了（调用方持锁）：给这一段的编号。等替身的闹钟由调用方出了锁再挂（`armStandIn`）。
@@ -501,6 +511,7 @@ public final class BackgroundKeepAlive: @unchecked Sendable {
         holding = false
         holdRound += 1
         standInDue = false
+        standInDeadline = nil
         defer { standInTimer = nil }
         return standInTimer
     }
@@ -516,16 +527,39 @@ public final class BackgroundKeepAlive: @unchecked Sendable {
         syncStandIn()
     }
 
-    /// 给这一段让着挂上等替身的闹钟。没有替身、这会儿不用替身的不挂。
+    /// 给这一段让着挂上等替身的闹钟：系统说有电话的等 `standInAfterCall`，别的等 `standInAfter`。没有替身、
+    /// 这会儿不用替身的不挂。
     private func armStandIn(_ round: Int) {
         guard standIn != nil, wantsStandIn() else { return }
-        let token = clock.schedule(after: Self.standInAfter) { [weak self] in self?.standInFired(round) }
-        let stale = lock.withLock { () -> Bool in
-            guard running, holding, holdRound == round else { return true }
+        armStandIn(round, after: playback.callInProgress() ? Self.standInAfterCall : Self.standInAfter)
+    }
+
+    /// 挂上（或者换掉）这一段等替身的闹钟。这一段已经过去、替身已经该顶着的不挂。
+    private func armStandIn(_ round: Int, after delay: TimeSpan) {
+        let deadline = clock.now().adding(delay)
+        let token = clock.schedule(after: delay) { [weak self] in self?.standInFired(round) }
+        let swapped = lock.withLock { () -> (stale: Bool, old: (any CancelToken)?) in
+            guard running, holding, holdRound == round, !standInDue else { return (true, nil) }
+            let old = standInTimer
             standInTimer = token
-            return false
+            standInDeadline = deadline
+            return (false, old)
         }
-        if stale { token.cancel() }
+        if swapped.stale { token.cancel() }
+        swapped.old?.cancel()
+    }
+
+    /// 让着的这一段里（每一眼、每来一件事都走到这里）：系统说有电话，而等替身的那只闹钟还剩得比
+    /// `standInAfterCall` 久——换成这么久。先看闹钟、再问系统：没有闹钟在等的时候不去问。
+    private func hurryStandInIfOnACall() {
+        let soonest = clock.now().adding(Self.standInAfterCall)
+        let pending = lock.withLock { () -> Int? in
+            guard running, holding, !standInDue, let deadline = standInDeadline, soonest < deadline
+            else { return nil }
+            return holdRound
+        }
+        guard let pending, playback.callInProgress() else { return }
+        armStandIn(pending, after: Self.standInAfterCall)
     }
 
     private func standInFired(_ round: Int) {
@@ -538,6 +572,7 @@ public final class BackgroundKeepAlive: @unchecked Sendable {
         let due = lock.withLock { () -> Bool in
             guard running, holding, holdRound == round else { return false }
             standInTimer = nil
+            standInDeadline = nil
             standInDue = true
             return true
         }

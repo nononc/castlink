@@ -14,6 +14,7 @@ final class BackgroundKeepAliveTests: XCTestCase {
         private var playing = false
         private var willPlay = true
         private var yielding = false
+        private var ringing = false
         private var duringPlay: (@Sendable () -> Void)?
 
         func play(rebuild: Bool) -> Bool {
@@ -32,7 +33,9 @@ final class BackgroundKeepAliveTests: XCTestCase {
 
         func isPlaying() -> Bool { lock.withLock { playing } }
 
-        func shouldYield() -> Bool { lock.withLock { yielding } }
+        func shouldYield() -> Bool { lock.withLock { yielding || ringing } }
+
+        func callInProgress() -> Bool { lock.withLock { ringing } }
 
         func stop() {
             lock.withLock {
@@ -49,6 +52,9 @@ final class BackgroundKeepAliveTests: XCTestCase {
         func refuse(_ refusing: Bool) { lock.withLock { willPlay = !refusing } }
         /// 手机在通话（声音从听筒或蓝牙通话出去，或者会话在录音）。
         func inCall(_ calling: Bool) { lock.withLock { yielding = calling } }
+        /// 系统说有电话（响铃、接通都算）：这时也该让着。和上面那一种分开——语音助手走蓝牙通话的那条声道时
+        /// 是「该让着」而不是「有电话」。
+        func onThePhone(_ calling: Bool) { lock.withLock { ringing = calling } }
         /// 下一次 `play` 进行到一半时做这件事（只管一次）。
         func whilePlaying(_ work: @escaping @Sendable () -> Void) { lock.withLock { duringPlay = work } }
     }
@@ -1264,6 +1270,64 @@ final class BackgroundKeepAliveTests: XCTestCase {
         XCTAssertEqual(world.standIn.log, [])
     }
 
+    /// 系统说有电话（响铃就算）：只等 3 秒就叫替身。系统给后台的那一段大约 30 秒、不保证，电话又是打断静音的事
+    /// 里唯一会一打好几分钟的——不值得再等满 10 秒。
+    func testAPhoneCallBringsInTheStandInAfterThreeSeconds() {
+        let world = Rig()
+        world.wantsStandIn.turn(true)
+        world.keepAlive.start()
+
+        world.playback.onThePhone(true)
+        world.playback.silence()
+        world.keepAlive.disturbed(.interruptionBegan)
+        world.clock.advance(by: .milliseconds(2900))
+        XCTAssertEqual(world.standIn.log, [], "响铃还不到 3 秒：不叫")
+        world.clock.advance(by: .milliseconds(100))
+        XCTAssertEqual(world.standIn.log, ["begin"])
+
+        // 响了 5 秒没接、挂了：静音播起来，替身走。
+        world.playback.onThePhone(false)
+        world.keepAlive.disturbed(.interruptionEnded)
+        XCTAssertEqual(world.standIn.log, ["begin", "end"])
+        XCTAssertEqual(world.clock.pendingCount, 1, "只剩每 2 秒的那一眼")
+    }
+
+    /// 别的事打断着（语音助手）的时候来了电话：下一眼看到有电话，还剩得比 3 秒久的那只闹钟换成 3 秒。
+    func testACallArrivingDuringAnotherHoldCutsTheRestOfTheWaitToThreeSeconds() {
+        let world = Rig()
+        world.wantsStandIn.turn(true)
+        world.keepAlive.start()
+        world.keepAlive.disturbed(.interruptionBegan)
+        world.playback.silence()
+        world.clock.advance(by: .seconds(4))
+
+        // 第 4 秒来了电话（没有另一条「被打断」来报）；第 6 秒那一眼看到它，从那时起 3 秒。
+        world.playback.onThePhone(true)
+        world.clock.advance(by: .milliseconds(4900))
+        XCTAssertEqual(world.standIn.log, [], "第 8.9 秒：还没到")
+        XCTAssertEqual(world.clock.pendingCount, 2, "那一眼和等替身的闹钟各一只：换过的那只撤了")
+        world.clock.advance(by: .milliseconds(100))
+        XCTAssertEqual(world.standIn.log, ["begin"], "第 9 秒：比原来的第 10 秒早")
+    }
+
+    /// 电话来得晚，原来的 10 秒眼看就到了：不往后推。
+    func testACallNearTheEndOfTheWaitDoesNotPushTheStandInLater() {
+        let world = Rig()
+        world.wantsStandIn.turn(true)
+        world.keepAlive.start()
+        world.keepAlive.disturbed(.interruptionBegan)
+        world.playback.silence()
+        world.clock.advance(by: .seconds(8))
+
+        world.playback.onThePhone(true)
+        world.clock.advance(by: .milliseconds(1900))
+        XCTAssertEqual(world.standIn.log, [])
+        world.clock.advance(by: .milliseconds(100))
+        XCTAssertEqual(world.standIn.log, ["begin"], "还是第 10 秒")
+        world.clock.advance(by: .seconds(5))
+        XCTAssertEqual(world.standIn.log, ["begin"], "换下来的闹钟不再响一次")
+    }
+
     /// 上一段「让着」和这一段是同一个原因（都是进出蓝牙通话）：不另记一条，可是这一段照样从它开始算 10 秒。
     /// 只在「另记一条」的时候才开始一段的话，这一段要等到换了原因（冷却过了、认出在通话）才开始，晚五六秒。
     func testAHoldForTheSameReasonAsTheLastOneStillStartsItsOwnTenSeconds() {
@@ -1292,15 +1356,17 @@ final class BackgroundKeepAliveTests: XCTestCase {
     func testThroughRandomDisturbancesTheStandInIsThereExactlyWhenSilenceIsNot() {
         var checkedWhileStandingIn = 0
         var owed = 0
+        var owedOnThePhone = 0
         for round in 0..<120 {
             let world = Rig()
             world.wantsStandIn.turn(true)
             world.keepAlive.start()
             var seed = UInt64(round * 7919 + 3)
             var silentInCallSince: Int64?
+            var silentOnThePhoneSince: Int64?
             for step in 0..<300 {
                 seed = seed &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
-                switch (seed >> 33) % 12 {
+                switch (seed >> 33) % 13 {
                 case 0:
                     world.playback.inCall(true)
                     world.playback.silence()
@@ -1321,6 +1387,7 @@ final class BackgroundKeepAliveTests: XCTestCase {
                 case 8: world.playback.refuse(seed & 1 == 0)
                 case 9: world.keepAlive.disturbed(.mediaServicesReset)
                 case 10: world.playback.inCall(seed & 2 == 0)
+                case 11: world.playback.onThePhone(seed & 4 == 0)
                 default: world.playback.resumeOnItsOwn()
                 }
                 world.clock.advance(by: .seconds(2))
@@ -1346,6 +1413,19 @@ final class BackgroundKeepAliveTests: XCTestCase {
                 } else {
                     silentInCallSince = nil
                 }
+                // 系统说有电话的：连着没有静音满 8 秒（那一眼看到电话最多晚 2 秒，加 3 秒，再加两眼的空当）就该在。
+                if world.keepAlive.isRunning, !world.playback.isPlaying(), world.playback.callInProgress() {
+                    if let since = silentOnThePhoneSince {
+                        if world.clock.now().nanos - since >= 8_000_000_000 {
+                            owedOnThePhone += 1
+                            XCTAssertTrue(standingIn, "第 \(round) 轮第 \(step) 步：有电话、没有静音满 8 秒，替身没来")
+                        }
+                    } else {
+                        silentOnThePhoneSince = world.clock.now().nanos
+                    }
+                } else {
+                    silentOnThePhoneSince = nil
+                }
             }
             world.keepAlive.stop()
             XCTAssertNotEqual(world.standIn.log.last, "begin", "第 \(round) 轮：停了之后替身还顶着")
@@ -1354,6 +1434,7 @@ final class BackgroundKeepAliveTests: XCTestCase {
         // 前提：这一串折腾里两种情形都真的出现过很多回（数是定的：种子不变）。
         XCTAssertGreaterThan(checkedWhileStandingIn, 1000)
         XCTAssertGreaterThan(owed, 500)
+        XCTAssertGreaterThan(owedOnThePhone, 200)
     }
 
     /// 几个线程同时折腾（被打断、恢复、路由变化、拨钟、停了又开）：替身那一头看到的永远是一顶一走交替，最后
