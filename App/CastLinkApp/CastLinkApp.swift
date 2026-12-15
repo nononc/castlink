@@ -335,8 +335,8 @@ final class Startup: ObservableObject {
             bluetoothCar: bluetoothCar,
             previewOverride: previewOverride,
             hasWiFiOverride: wifiOverride != nil,
-            asksCarForHotspot: environment.hotspotFlow != nil,
-            locationAccessSource: location)
+            locationAccessSource: location,
+            asksCarForHotspot: environment.hotspotFlow != nil)
         #if DEBUG
         startAutoCastIfAsked(notes: diagnostics?.notes)
         if let stores = diagnostics?.setup.stores {

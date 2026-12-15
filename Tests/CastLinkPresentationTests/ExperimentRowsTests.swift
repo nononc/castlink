@@ -538,7 +538,7 @@ final class ExperimentRowsTests: XCTestCase {
         for wired in [
             "let location = LocationStandIn(notes: diagnostics?.notes)",
             "testPicture: testPicture, startsSourceEarly: startsSourceEarly, location: location)",
-            "locationAccessSource: location)",
+            "locationAccessSource: location,",
         ] {
             XCTAssertTrue(app.contains(wired), "CastLinkApp.swift 里没有 \(wired)")
         }

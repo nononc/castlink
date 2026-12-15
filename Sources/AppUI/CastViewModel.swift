@@ -319,8 +319,8 @@ public final class CastViewModel: ObservableObject {
         previewOperationStart: PreviewOperationStart? = nil,
         settingsStart: SettingsStart? = nil,
         hasWiFiOverride: Bool = false,
-        asksCarForHotspot: Bool = false,
-        locationAccessSource: (any LocationAccessing)? = nil
+        locationAccessSource: (any LocationAccessing)? = nil,
+        asksCarForHotspot: Bool = false
     ) {
         self.controller = controller
         snapshot = initial
