@@ -152,6 +152,7 @@ protocol ProjectionSink {
 
 protocol SinkSession {
     var negotiated: NegotiatedFormat { get }
+    func receiverAccepted() async
     func send(_ frame: MediaFrame) async throws
     var inputEvents: AsyncStream<InputEvent> { get }
     func closed() async
@@ -172,10 +173,11 @@ protocol SinkSession {
 
 接收端实现须遵守以下约定：
 
+- `connect` 返回只表示握手完成。编排器核对目标、应用声音策略后才调用 `receiverAccepted()`；直接使用宿时由调用方确认。
 - `closed()` 在会话判定对端已断开时返回（默认实现一直等待至被取消）。画面静止时编排层不调用 `send`，需依靠该接口感知断开。
 - `send` 所在任务被取消时应尽快返回，是否抛错均可。
 - `teardown` 始终在已取消的任务中调用：告别消息可发则发，不得等待；连接、监听端口、定时器与任务必须照常释放。
-- 包装会话的装饰层须原样转发 `closed()`、`presenceChanges`、`formatChanges`、音频状态与音频控制接口。
+- 包装会话的装饰层须原样转发 `receiverAccepted()`、`closed()`、`presenceChanges`、`formatChanges`、音频状态与音频控制接口。
 
 ## 5. 会话编排
 
@@ -218,8 +220,8 @@ protocol SinkSession {
 
 - 控制器在内容源请求中标明不携带音频（`SourceRequest.carriesAudio`），车载界面内容源不向手机声明投屏音频，
   手机音频保持其原有输出路由。
-- 接收端以 `AudioLeftToPhoneAware.leavingAudioToThePhone()` 的形式连接；亿连会话在建立及整体重建时请求车机
-  切换至蓝牙音乐（`0x20210`）。
+- 接收端以 `AudioLeftToPhoneAware.leavingAudioToThePhone()` 的形式连接；亿连在首次及整体重建的会话被接纳后
+  各请求一次切换至蓝牙音乐（`0x20210`）。仅恢复画面时不切音源。
 - 控制器快照中的音频状态为 `SessionAudio.off(.leftToPhone)`。
 
 **手机未提供音频。** 声明投屏音频后，是否建立音频流由手机在会话建立阶段决定。车载界面内容源在画面流建立时检查
@@ -238,12 +240,17 @@ protocol SinkSession {
 - 被占用状态同时通知内容源（`ProjectionSource.setReceiverHoldsAudio`）。车载界面内容源据此在协议层取走主音频，
   手机暂停播放（可通过 `CarPlaySameDeviceConfig.yieldsMainAudio` 关闭）。用户在车载界面上重新播放时，手机取回主音频，
   内容源经 `audioReclaims()` 报告，编排层执行 `resumeAudio()`。
-- `run` 的 `audioDisplaced` 参数表示该次投屏开始时即处于被占用状态。
+- `run` 的 `audioDisplaced` 参数表示该次投屏开始时即处于被占用状态。控制器只让紧接着自动连回同一台已知车机的
+  投屏在 120 秒内继承该状态，换车和手动开投不继承。
 - 上报的音频状态（`onAudioOutput`）为合成结果，被占用的记录优先于新会话自身的状态。
 - 上述记录随 `run` 结束而清除，不持久化；接收端不跨会话保存音频状态。
 
-已知限制：有声书、播客的句间停顿超过 1 秒时，`AudioRestartWatch` 可能误判为重新起播；以被占用状态自动连接时，
-静音时长自开始投屏起计，手机自行续播也可能触发。电话与语音助手音频属于独立通道，不计入音乐。
+每条会话可开始送帧时重新计静默，等网、握手和重连期间不计。已知限制：有声书、播客的句间停顿超过 1 秒时，
+`AudioRestartWatch` 仍可能误判为重新起播。电话与语音助手音频属于独立通道，不计入音乐。
+
+**亿连播报。** 车机同一轨的 PCM 队列可能还没播空，停止应答不能证明旧块已耗尽。连续播报换格式时，
+`PromptPCM` 将新块换算成已声明的采样率和声道数，直到这条播报轨结束；两路音乐仍独立按连续包数判断切换。
+到期后在写入间隙发停止，不等音乐队列清空；同类还有包待发或正在写时不抢先停。
 
 对应用例：`SessionCoordinatorAudioTests`、`CastControllerAudioTests`、`SessionAudioTests`、
 `AudioCapabilitySwitchesFullChainTests`。
@@ -262,6 +269,8 @@ protocol SinkSession {
 - `.away`、`.recovering` 期间会话保持存活：编排层照常调用 `send`，画面帧由接收端丢弃，音频照常发送，`closed()` 不返回。
 - 编排层在此期间不重连、不计为失败，也不执行会使接收端返回投屏界面的操作，仅通过 `onPresence` 上报状态变化。
 - 接收端返回时由接收端插件自行恢复并请求关键帧；所需格式变化时按 5.5 处理。
+- 亿连在原口重复启动或离屏返回时丢弃未发送的旧画面，等待新关键帧。重复的 SPS/PPS 不能让 P 帧独立起解，
+  也不能提前切换触控视图。正常连续播放不丢带重复参数集的 P 帧。
 - 连接确实断开（`closed()` 返回或 `send` 抛错）时才进入重连。
 
 对应用例：`SessionCoordinatorPresenceTests`。

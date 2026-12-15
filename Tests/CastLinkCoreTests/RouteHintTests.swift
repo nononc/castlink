@@ -58,6 +58,46 @@ final class RouteHintTests: XCTestCase {
         }
     }
 
+    func testVirtualSubnetHonoursAnExplicitPrefixAndAChangedAddress() async throws {
+        let fabric = InMemoryFabric()
+        let car = TransportEndpoint("192.168.43.1:10930")
+        let wifi = LocalAddress(interfaceName: "en0", address: "192.168.42.17", prefixLength: 23)
+        fabric.setInterface(.wifi, address: wifi.address, prefixLength: 23, for: car)
+        _ = try fabric.listen(on: car)
+        let automatic = try await fabric.connect(to: car, route: .matchingSubnet("192.168.43.1"))
+        await automatic.close()
+        let pinned = try await fabric.connect(to: car, route: .localIPv4(wifi))
+        XCTAssertEqual(pinned.localAddress, wifi.address)
+        await pinned.close()
+        fabric.setInterface(.wifi, address: "192.168.43.40", prefixLength: 28, for: car)
+        await assertRefused { try await fabric.connect(to: car, route: .matchingSubnet("192.168.43.1")) }
+        await assertRefused { try await fabric.connect(to: car, route: .localIPv4(wifi)) }
+    }
+
+    func testPersonalHotspotWinsWhenItIsTheOnlyDirectLocalRoute() {
+        let bridge = LocalAddress(interfaceName: "bridge100", address: "172.20.10.1", prefixLength: 28)
+        let other = [
+            LocalAddress(interfaceName: "pdp_ip0", address: "172.20.10.2", prefixLength: 28),
+            LocalAddress(interfaceName: "utun3", address: "172.20.10.4", prefixLength: 30),
+        ]
+        XCTAssertNil(LocalAddress.matching("172.20.10.5", among: other))
+        XCTAssertEqual(LocalAddress.matching("172.20.10.5", among: other + [bridge]), bridge)
+        XCTAssertNil(LocalAddress.matching("172.20.10.5", among: [bridge], on: "en0"))
+    }
+
+    func testAnAdapterWithoutBindingSupportCannotReportAnExactBindAsSuccessful() async throws {
+        struct PlainConnector: TransportConnector {
+            func connect(to endpoint: TransportEndpoint) async throws -> any Transport {
+                InMemoryTransport.pair().0
+            }
+        }
+        let plain = PlainConnector()
+        let wifi = LocalAddress(interfaceName: "en0", address: "192.168.43.10", prefixLength: 24)
+        await assertRefused { try await plain.connect(to: self.endpoint, route: .localIPv4(wifi)) }
+        let fallback = try await plain.connect(to: endpoint, route: .any)
+        await fallback.close()
+    }
+
     func testUnregisteredEndpointRefusesSpecificInterface() async {
         // 未登记接口信息时，带具体接口约束的连接无法确认 → 保守拒绝（.any 仍放行）。
         let fabric = InMemoryFabric()

@@ -19,6 +19,8 @@ public protocol Transport: Sendable {
     /// 不带端口、不带作用域，经双栈套接字进来的 IPv4 对端写成 IPv4 的样子。连接关闭之后仍然读得到。
     /// 上层拿它判断「连进来的是不是我邀请的那一台」；为 nil 时上层无从判断，只能照单全收。
     var peerAddress: String? { get }
+    /// 这条连接实际用的本地 IP（连接期间可读）。没有这个读数就给 nil，不能用计划绑定的地址代替。
+    var localAddress: String? { get }
     /// 这条连接要是我们自己判死关掉的——有数据在途，而对端一个时限里一点都不收——给出判死那一刻已经卡了
     /// 多少毫秒；别的情形都是 nil（还开着、对端关的、调用方 `close()` 的、任务取消造成的）。
     ///
@@ -46,6 +48,7 @@ public protocol Transport: Sendable {
 
 extension Transport {
     public var peerAddress: String? { nil }
+    public var localAddress: String? { nil }
     public var sendStalledMillis: Int? { nil }
     public func setReadingPaused(_ paused: Bool) {}
     public var establishedOrder: UInt64? { nil }

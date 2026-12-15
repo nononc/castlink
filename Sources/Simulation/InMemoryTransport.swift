@@ -11,6 +11,7 @@ public final class InMemoryTransport: Transport, @unchecked Sendable {
     private let peerContinuation: AsyncStream<Data>.Continuation
     /// 对端的地址（写法同真适配器，见 `PeerAddress.normalized`）；不知道为 nil。
     public let peerAddress: String?
+    public let localAddress: String?
     /// 这一对连接是第几条建起来的（两头是同一个号）：`pair` 被调的那一刻取，也就是「连上」的那一刻。
     public let establishedOrder: UInt64?
     /// 对端是「晚收到」的那一头时（`InMemoryLateDelivery`），这一头发的东西和结束先交到这里排着。
@@ -23,6 +24,7 @@ public final class InMemoryTransport: Transport, @unchecked Sendable {
         inContinuation: AsyncStream<Data>.Continuation,
         peerContinuation: AsyncStream<Data>.Continuation,
         peerAddress: String?,
+        localAddress: String?,
         establishedOrder: UInt64,
         late: LateLane?
     ) {
@@ -30,6 +32,7 @@ public final class InMemoryTransport: Transport, @unchecked Sendable {
         self.inContinuation = inContinuation
         self.peerContinuation = peerContinuation
         self.peerAddress = peerAddress
+        self.localAddress = localAddress
         self.establishedOrder = establishedOrder
         self.late = late
     }
@@ -56,11 +59,11 @@ public final class InMemoryTransport: Transport, @unchecked Sendable {
         let slow = late.flatMap { $0.applies(to: endpoint) ? $0 : nil }
         let a = InMemoryTransport(
             incoming: aIn, inContinuation: aCont, peerContinuation: bCont, peerAddress: aSeesPeerAt,
-            establishedOrder: order,
+            localAddress: bSeesPeerAt, establishedOrder: order,
             late: slow?.side == .accepted ? LateLane(to: bCont, delay: slow?.delay) : nil)
         let b = InMemoryTransport(
             incoming: bIn, inContinuation: bCont, peerContinuation: aCont, peerAddress: bSeesPeerAt,
-            establishedOrder: order,
+            localAddress: aSeesPeerAt, establishedOrder: order,
             late: slow?.side == .dialed ? LateLane(to: aCont, delay: slow?.delay) : nil)
         return (a, b)
     }

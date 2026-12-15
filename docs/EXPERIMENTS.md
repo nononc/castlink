@@ -56,16 +56,23 @@
 | 诊断记录 | 含义 |
 |---|---|
 | `carplay.receiver.modes` | 发出 `event=take` 后，手机是否响应 `audio=accessory` 并暂停播放 |
-| `session.audio.returned` | `by=restart\|source quietMs=`：静音后重新起播，或内容源取回主音频；`by=receiver`：接收端归还 |
+| `session.audio.returned` | `by=restart quietMs=`：本条会话内静音后重新起播，等网和重连间隔不计入；`by=source`：内容源取回主音频；`by=receiver`：接收端归还 |
+| `easyconn.audio.totals type=tts` | 播报轨内遇到格式变化时，`converted` 为按当前格式换算的输入包数，`rejectedPCM` 为无法换算的输入包数。两项均为零时省略。不能用包数代替车端播放时长。 |
 
 ### 「投屏时传输声音」
 
 | 取值 | 行为 |
 |---|---|
 | 开（默认） | 音频随投屏发送至接收端 |
-| 关 | 内容源不向手机声明投屏音频（`/info` 不含 `audioFormats`），音频保持手机的默认输出路由；亿连会话在建立及整体重建时发送 `0x20210`（`{"sendPlayEvent":false}`），请求车机切换至蓝牙音乐 |
+| 关 | 内容源不向手机声明投屏音频（`/info` 不含 `audioFormats`），音频保持手机的默认输出路由；亿连在首连和整体重建通过目标核对后发送 `0x20210`（`{"sendPlayEvent":false}`），请求车机切换至蓝牙音乐 |
 
 该设置在开始投屏时读取，并在该次投屏内保持不变；投屏期间修改，下次投屏生效。
+
+### 亿连邀请走哪张网
+
+`easyconn.connected` 的 `local` 是邀请前按实际子网掩码选出的本地地址或脱敏类别，`route` 表示连接时使用的约束。
+`via` 才是用这条邀请连接的本地地址反查到的接口；拿不到或有歧义时为 `unknown`。`route=any` 表示未绑定，
+不保证使用了 `local`。已经选定的接口或地址消失时，旧邀请停止，由上层重新判断网络和目标车。
 
 ### 手机未建立音频流
 

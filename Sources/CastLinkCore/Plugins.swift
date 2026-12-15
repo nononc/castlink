@@ -339,6 +339,10 @@ public protocol SinkSession: Sendable {
     /// 不变）。没报、或者这种接收端谈不上为 nil。会话建好（`connect` 返回）时就要读得出，之后不变。上层拿它认
     /// 「没人宣告、试连到的那一台是哪一台」。默认实现恒为 nil。包在宿外面的包装层要把它原样转给里层。
     var receiverIdentity: String? { get }
+    /// 这一条会话已经通过目标核对，声音策略也已应用。只有到这一步才能请对端切换音源等。
+    /// 首连和整条会话重建各通知一次，握手后被拒或被取消的不通知。直接使用接收端时由调用方确认。
+    /// 默认什么都不做；包装会话须转给里层。
+    func receiverAccepted() async
     /// 接收端跟不跟得上内容源现在出画面的速度（见 `SinkPace`）。**每读一次得到一条独立的订阅**：先给当前的，
     /// 随后每变一次给一个值，会话收尾时结束。一条会话里最多从「跟得上」变成「跟不上」一次，不变回去；
     /// 重连出来的新会话从头算。
@@ -401,6 +405,7 @@ extension SinkSession {
     public var liveStats: SinkLiveStats? { nil }
     public var receiverHasMicrophone: Bool? { nil }
     public var receiverIdentity: String? { nil }
+    public func receiverAccepted() async {}
 
     public var formatChanges: AsyncStream<NegotiatedFormat> {
         let current = negotiated

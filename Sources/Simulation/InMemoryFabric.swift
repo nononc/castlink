@@ -10,7 +10,7 @@ public final class InMemoryFabric: TransportFabric, @unchecked Sendable {
     private var listeners: [String: (serial: UInt64, backlog: AcceptBacklog)] = [:]
     private var nextListenerSerial: UInt64 = 0
     private var impairments: [String: NetworkImpairment] = [:]
-    private var interfaces: [String: (kind: InterfaceKind, address: String?)] = [:]
+    private var interfaces: [String: (kind: InterfaceKind, address: String?, prefixLength: Int?)] = [:]
     private var handOverHook: (@Sendable () async -> Void)?
     private let clock: any TimeSource
     private let lateDelivery: InMemoryLateDelivery?
@@ -29,12 +29,14 @@ public final class InMemoryFabric: TransportFabric, @unchecked Sendable {
         lock.unlock()
     }
 
-    /// 登记某端点可达的网卡类型与本地地址，供 `RouteHint` 匹配（未登记的端点只接受 `.any`）。
+    /// 登记某端点可达的网卡类型、本地地址和前缀。旧用例没给前缀时，自动挑选仍按 /24；
+    /// 给了具体绑定地址的按那份地址的真实前缀。未登记的端点只接受 `.any`。
     public func setInterface(
-        _ kind: InterfaceKind, address: String? = nil, for endpoint: TransportEndpoint
+        _ kind: InterfaceKind, address: String? = nil, prefixLength: Int? = nil,
+        for endpoint: TransportEndpoint
     ) {
         lock.lock()
-        interfaces[endpoint.id] = (kind, address)
+        interfaces[endpoint.id] = (kind, address, prefixLength)
         lock.unlock()
     }
 
@@ -149,32 +151,31 @@ public final class InMemoryFabric: TransportFabric, @unchecked Sendable {
         to endpoint: TransportEndpoint, route: RouteHint
     ) async throws -> any Transport {
         try routeGate(route, endpoint.id)
+        if case .localIPv4(let local) = route {
+            return try await connect(to: endpoint, from: local.address)
+        }
         return try await connect(to: endpoint)
     }
 
     /// 按 `RouteHint` 校验登记的接口信息，不满足即拒（模拟绑错网卡连不上）。
     func routeGate(_ route: RouteHint, _ id: String) throws {
-        let info: (kind: InterfaceKind, address: String?)?
-        lock.lock()
-        info = interfaces[id]
-        lock.unlock()
+        let info = lock.withLock { interfaces[id] }
         switch route {
         case .any:
             return
         case .interface(let kind):
             guard info?.kind == kind else { throw TransportError.refused }
         case .matchingSubnet(let peer):
-            guard let address = info?.address, Self.sameSubnet24(address, peer) else {
-                throw TransportError.refused
-            }
+            guard let address = info?.address, info?.kind != .cellular,
+                LocalAddress(interfaceName: "", address: address, prefixLength: info?.prefixLength ?? 24)
+                    .subnetContains(peer)
+            else { throw TransportError.refused }
+        case .localIPv4(let local):
+            guard info?.address == local.address, info?.kind != .cellular,
+                info?.prefixLength == nil || info?.prefixLength == local.prefixLength,
+                LocalAddress.matching(LocalAddress.host(ofEndpoint: id), among: [local]) != nil
+            else { throw TransportError.refused }
         }
-    }
-
-    /// 两个 IPv4 是否同一 /24（前三段相同）。
-    static func sameSubnet24(_ lhs: String, _ rhs: String) -> Bool {
-        let left = lhs.split(separator: ".").prefix(3)
-        let right = rhs.split(separator: ".").prefix(3)
-        return left.count == 3 && Array(left) == Array(right)
     }
 
     /// 关监听口：放掉端点。连接流的结束、没被取走的连接的收尾在监听口自己那里（`InMemoryListener.close()`）。

@@ -53,13 +53,23 @@ public final class NWTransportFabric: TransportFabric, @unchecked Sendable {
         case .interface(let kind):
             parameters.requiredInterfaceType = Self.interfaceType(kind)
         case .matchingSubnet(let peer):
-            // 把本地地址钉在与对端同一 /24 的那块网卡上：iPhone 同时有蜂窝和热点时，系统默认路由未必走热点。
-            guard let local = Self.localIPv4(inSameSubnet24As: peer) else {
+            guard let local = Self.pickLocalIPv4(onSubnetOf: peer, among: Self.enabledIPv4Addresses()) else {
                 let failure = TransportConnectFailure(reason: .noLocalAddress)
                 failures.failed(endpoint, failure)
                 throw failure.error
             }
             parameters.requiredLocalEndpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(local), port: .any)
+        case .localIPv4(let local):
+            // 选完到建连之间可能已切网。同一地址、前缀和接口仍在才用，不重新挑另一块同网段的卡。
+            guard LocalAddress.matching(host, among: [local]) != nil,
+                Self.enabledIPv4Addresses().contains(local)
+            else {
+                let failure = TransportConnectFailure(reason: .noLocalAddress)
+                failures.failed(endpoint, failure)
+                throw failure.error
+            }
+            parameters.requiredLocalEndpoint = NWEndpoint.hostPort(
+                host: NWEndpoint.Host(local.address), port: .any)
         }
         let connection = NWConnection(host: NWEndpoint.Host(host), port: port, using: parameters)
         let transport = NWTransport(
@@ -119,28 +129,9 @@ public final class NWTransportFabric: TransportFabric, @unchecked Sendable {
         }
     }
 
-    /// 本机已启用的网卡里，与 `peer` 处于同一 /24 的 IPv4 地址。蜂窝、VPN 网卡上的不算（见 `pickLocalIPv4`）。
-    static func localIPv4(inSameSubnet24As peer: String) -> String? {
-        pickLocalIPv4(inSameSubnet24As: peer, among: enabledIPv4Addresses())
-    }
-
-    /// 按给的次序，第一个和 `peer` 同一 /24、而且不在蜂窝或 VPN 网卡上的地址。
-    ///
-    /// 运营商和隧道也常用 `10.x`：蜂窝（`pdp_ip*`）或 VPN（`utun*`）的地址要是恰好和车机落在同一个 /24、又排在
-    /// 前面，连接会被钉到车机根本连不到的那块网卡上。网卡是哪一类按 `LocalAddress.kind` 里
-    /// 网卡名的口径。别的一律照旧算数：地址段不是私有段的网卡（少数热点这样分）、链路本地、回环——车机的地址
-    /// 不会在 `127/8` 里，排除回环换不来什么，而同一 /24 这条路在只有回环的机器上要靠它验。
-    static func pickLocalIPv4(inSameSubnet24As peer: String, among candidates: [LocalAddress]) -> String? {
-        let wanted = peer.split(separator: ".")
-        guard wanted.count == 4 else { return nil }
-        let match = candidates.first { candidate in
-            switch candidate.kind {
-            case .cellular, .vpn: return false
-            case .lan, .linkLocal, .loopback, .publicAddress: break
-            }
-            return candidate.address.split(separator: ".").prefix(3).elementsEqual(wanted.prefix(3))
-        }
-        return match?.address
+    /// 与判网和邀请使用同一选择规则。这里也接受链路本地和回环，便于本机连接。
+    static func pickLocalIPv4(onSubnetOf peer: String, among candidates: [LocalAddress]) -> String? {
+        LocalAddress.matching(peer, among: candidates)?.address
     }
 
     /// 本机已启用网卡上的 IPv4 地址，按系统给的次序。
@@ -160,9 +151,12 @@ public final class NWTransportFabric: TransportFabric, @unchecked Sendable {
             guard getnameinfo(address, length, &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0
             else { continue }
             let text = String(decoding: host.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
-            // 只用来按同一 /24 挑，掩码用不着，填 24。
+            guard let mask = entry.pointee.ifa_netmask else { continue }
+            let prefix = mask.withMemoryRebound(to: sockaddr_in.self, capacity: 1) {
+                $0.pointee.sin_addr.s_addr.nonzeroBitCount
+            }
             let name = String(cString: entry.pointee.ifa_name)
-            found.append(LocalAddress(interfaceName: name, address: text, prefixLength: 24))
+            found.append(LocalAddress(interfaceName: name, address: text, prefixLength: prefix))
         }
         return found
     }
@@ -260,6 +254,8 @@ public final class NWTransport: Transport, @unchecked Sendable {
         lock.withLock { rememberedPeer } ?? Self.address(of: connection.currentPath?.remoteEndpoint)
             ?? Self.address(of: connection.endpoint)
     }
+
+    public var localAddress: String? { Self.address(of: connection.currentPath?.localEndpoint) }
 
     private static func address(of endpoint: NWEndpoint?) -> String? {
         guard case .hostPort(let host, _)? = endpoint else { return nil }

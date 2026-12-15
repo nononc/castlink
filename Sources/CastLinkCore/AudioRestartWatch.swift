@@ -33,7 +33,7 @@ final class AudioRestartWatch: @unchecked Sendable {
     /// 音乐最近一次有响的声音是什么时刻。开始等的那一刻算一次：那时它多半正响着。
     private var lastSoundAt: Instant?
 
-    /// 一次投屏开始：时刻从这只钟上读。
+    /// 这条会话要开始送帧了。重连前没有机会听到的那一段不算静默，从头量。
     func begin(clock: any TimeSource) {
         lock.withLock {
             self.clock = clock
@@ -42,7 +42,7 @@ final class AudioRestartWatch: @unchecked Sendable {
         }
     }
 
-    /// 这一次投屏收场了。
+    /// 这条会话收场了，等网、握手期间即使意愿还是「被占」也不计时。
     func end() {
         lock.withLock {
             clock = nil

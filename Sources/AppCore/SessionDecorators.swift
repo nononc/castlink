@@ -477,6 +477,7 @@ struct TailoredSink: ProjectionSink {
         var liveStats: SinkLiveStats? { inner.liveStats }
         var receiverHasMicrophone: Bool? { inner.receiverHasMicrophone }
         var receiverIdentity: String? { inner.receiverIdentity }
+        func receiverAccepted() async { await inner.receiverAccepted() }
         var paceChanges: AsyncStream<SinkPace> { inner.paceChanges }
         var videoPressureChanges: AsyncStream<Bool> { inner.videoPressureChanges }
         func pauseAudio() async { await inner.pauseAudio() }

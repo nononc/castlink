@@ -222,6 +222,16 @@ final class EasyConnMirrorRebuildTests: XCTestCase {
         /// 只发控制口的心跳，不等应答。
         func sendControlBeat() async { try? await ctrl?.transport.send(EasyConnFraming.control(0x40)) }
 
+        /// 暂停后原口恢复：车机重发启动，没有重建控制口、没有重新协商尺寸。
+        func repeatStart() async throws {
+            let ctrl = try XCTUnwrap(self.ctrl)
+            try await ctrl.transport.send(EasyConnFraming.control(0x70))
+            let reply = try await withTimeout("同口重发启动得到应答", seconds: 10) {
+                try await ctrl.reader.nextControl()
+            }
+            XCTAssertEqual(reply?.command, 0x71)
+        }
+
         /// 在当前这条控制口上发一个触控（`0x20`）：类型（2 按下、3 移动、1 抬起）、位置、手指编号。
         func touch(_ type: UInt32, x: UInt32 = 100, y: UInt32 = 50, slot: UInt32 = 0) async {
             var body = Data()
@@ -461,6 +471,81 @@ final class EasyConnMirrorRebuildTests: XCTestCase {
             _ = try await rig.car.pull("拉到第 \(index) 帧")
         }
         return session
+    }
+
+    /// 同一条 P 片前面放一份尺寸正确的 SPS/PPS，仍然依赖之前的画面。
+    func testRepeatedParameterSetsCannotResumeAfterAPictureGap() async throws {
+        let start = SyntheticH264.startCode
+        let sps = SyntheticH264.sps(displayWidth: 1904, displayHeight: 672)
+        let predicted = start + sps + start + SyntheticH264.pps + start + Data([0x41, 0x9A, 0x42])
+        for markedAsKeyframe in [false, true] {
+            let rig = Rig()
+            let session = try await connectAndShowThreeFrames(rig)
+            let watcher = Watcher(session)
+            let repeated = MediaFrame.video(
+                VideoFrame(codec: .h264, annexB: predicted, ptsNanos: 0, keyframe: false))
+            try await session.send(repeated)
+            let continuous = try await rig.car.pull("连续播放时重复参数集不影响画面")
+            XCTAssertEqual(continuous, predicted)
+            try await rig.car.report(.background)
+            try await session.send(Self.delta())
+            try await rig.car.report(.foreground)
+            try await session.send(
+                .video(VideoFrame(codec: .h264, annexB: predicted, ptsNanos: 0, keyframe: markedAsKeyframe)))
+            try await session.send(Self.delta())
+            try await session.send(Self.keyframe())
+            let next = try await rig.car.pull("缺帧后第一幅必须是新的 IDR")
+            XCTAssertEqual(next, Self.picture, "重复参数集不补参考画面，源标志=\(markedAsKeyframe)")
+            let requests = try await watcher.wholeKeyframeRequests(afterEnding: session)
+            XCTAssertEqual(requests, 1)
+        }
+    }
+
+    func testRepeatedStartOnTheSamePortsRequestsOneNewKeyframe() async throws {
+        let rig = Rig()
+        let session = try await connectAndShowThreeFrames(rig)
+        let watcher = Watcher(session)
+        // 旧队列里有一帧还没给车机。恢复后它和新来的增量帧都不能打头。
+        try await session.send(Self.delta())
+        try await rig.car.repeatStart()
+        try await rig.car.repeatStart()
+        try await rig.car.controlBeat()
+        try await session.send(Self.delta())
+        try await session.send(Self.keyframe())
+        let next = try await rig.car.pull("原控制口恢复的第一帧")
+        XCTAssertEqual(next, Self.picture)
+        let requests = try await watcher.wholeKeyframeRequests(afterEnding: session)
+        XCTAssertEqual(requests, 1, "既不能光应答，也不能为同一轮重发反复重建编码器")
+        XCTAssertEqual(rig.car.invitesAnswered, 1)
+    }
+
+    func testReturningOnTheSameVideoPortCannotReplayAnUnsentDelta() async throws {
+        let rig = Rig()
+        let session = try await connectAndShowThreeFrames(rig)
+        let watcher = Watcher(session)
+        try await session.send(Self.delta())  // 车机还没有拉它，离屏时仍在队中。
+        try await rig.car.report(.background)
+        try await rig.car.report(.foreground)
+        try await rig.car.repeatStart()  // 同一次恢复，前台通知和启动都到了。
+        try await session.send(Self.keyframe())
+        let frame = try await rig.car.pull("恢复时不能先重放旧队尾")
+        XCTAssertEqual(frame, Self.picture)
+        let requests = try await watcher.wholeKeyframeRequests(afterEnding: session)
+        XCTAssertEqual(requests, 1)
+    }
+
+    func testRepeatedStartDoesNotRequestTwiceForANewVideoConnection() async throws {
+        let rig = Rig()
+        let session = try await connectAndShowThreeFrames(rig)
+        let watcher = Watcher(session)
+        let swapped = await rig.car.connectVideo()
+        XCTAssertTrue(swapped)
+        try await waitUntil("换视频连接已经请源补帧") {
+            watcher.keyframeRequests == 1 && rig.count("easyconn.mirror.reopened") == 1
+        }
+        try await rig.car.repeatStart()
+        let requests = try await watcher.wholeKeyframeRequests(afterEnding: session)
+        XCTAssertEqual(requests, 1, "新连接还在等同一幅 IDR")
     }
 
     /// 预先发着的时候（`Rig(prefetch:)` 不是 0）帧先到车机、它的拉帧请求后到手机：`car.pull` 读到帧就返回，

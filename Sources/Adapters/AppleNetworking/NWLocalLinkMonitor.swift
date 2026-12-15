@@ -37,6 +37,8 @@ public final class NWLocalLinkMonitor: ConnectivityMonitor, @unchecked Sendable 
 
     public func castUses(_ endpoint: TransportEndpoint?) { link.castUses(endpoint) }
 
+    public var castInterfaceName: String? { link.castInterfaceName }
+
     public func castAwaitsNewNetwork() { link.castAwaitsNewNetwork() }
 
     public func castFoundItsReceiverOnThePresentNetwork(_ endpoint: TransportEndpoint) -> Bool {

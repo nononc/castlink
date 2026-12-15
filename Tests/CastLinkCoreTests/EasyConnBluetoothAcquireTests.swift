@@ -47,8 +47,13 @@ final class EasyConnBluetoothAcquireTests: XCTestCase {
         /// - Parameter sink: 拿哪一个去连；不给就是这一套里的那一个。
         func connect(_ sink: (any ProjectionSink)? = nil) async throws -> any SinkSession {
             let (sink, peer, env) = (sink ?? self.sink, self.peer, self.env)
+            let previously = notes.notes(about: "easyconn.bluetooth.acquire").count
             return try await withTimeout("连上虚拟车机", seconds: 10) {
-                try await sink.connect(to: peer, env: env)
+                let session = try await sink.connect(to: peer, env: env)
+                // 这里直接使用宿，由用例代替编排器在握手之后接纳会话。
+                XCTAssertEqual(self.notes.notes(about: "easyconn.bluetooth.acquire").count, previously)
+                await session.receiverAccepted()
+                return session
             }
         }
     }
@@ -76,9 +81,91 @@ final class EasyConnBluetoothAcquireTests: XCTestCase {
         await session.teardown()
     }
 
+    /// 即使 sendPlayEvent=false，车机处理这个请求时也会广播切换音源。地址对了还得等上层认车。
+    func testARejectedReceiverNeverGetsTheBluetoothSourceRequest() async throws {
+        for saysWho in [true, false] {
+            let rig = Rig(acquiresBluetoothAudio: true)
+            rig.car.reportsHUID(saysWho ? "other-car" : nil)
+            do {
+                try await SessionCoordinator().run(
+                    source: RecordingSource(frameCount: 0, keepOpen: false),
+                    sink: rig.sink, peer: rig.peer, env: rig.env, firstReceiverMustSay: "my-car",
+                    acceptsSilentReceiver: { _ in false }, audioPaused: true)
+                XCTFail("握手编号不符或旧地址已换车，不应接纳")
+            } catch {
+                XCTAssertTrue(
+                    saysWho
+                        ? error is SessionCoordinator.AnotherReceiverAnswered
+                        : error is SessionCoordinator.ReceiverAddressTaken, "\(error)")
+            }
+            let requests = await rig.car.mirror.bluetoothAudioAcquires
+            XCTAssertEqual(requests, [], "不能先切音源再拆掉错车")
+            XCTAssertTrue(rig.notes.notes(about: "easyconn.bluetooth.acquire").isEmpty)
+        }
+    }
+
+    func testStoppingDuringReceiverConfirmationDoesNotChangeTheAudioSource() async throws {
+        let rig = Rig(acquiresBluetoothAudio: true)
+        rig.car.reportsHUID(nil)
+        let deciding = OneShotSignal()
+        let stay = OneShotSignal()
+        let run = Task {
+            try await SessionCoordinator().run(
+                source: RecordingSource(frameCount: 0, keepOpen: false),
+                sink: rig.sink, peer: rig.peer, env: rig.env,
+                acceptsSilentReceiver: { _ in
+                    deciding.fire()
+                    _ = await stay.wait()
+                    return true
+                }, audioPaused: true)
+        }
+        defer { run.cancel() }
+        _ = try await withTimeout("已握手，正在核对目标车", seconds: 10) { await deciding.wait() }
+        await rig.car.syncP2C()
+        run.cancel()
+        let result = await run.result
+        guard case .failure(let error) = result, error is CancellationError else {
+            return XCTFail("已取消的这一次不应该继续：\(result)")
+        }
+        let requests = await rig.car.mirror.bluetoothAudioAcquires
+        XCTAssertEqual(requests, [])
+        XCTAssertTrue(rig.notes.notes(about: "easyconn.bluetooth.acquire").isEmpty)
+    }
+
+    func testAReplacementReceiverAtTheSameAddressCannotAcquireBluetoothOnReconnect() async throws {
+        let rig = Rig(acquiresBluetoothAudio: true)
+        rig.car.reportsHUID("first-car")
+        let started = OneShotSignal()
+        let backoff = TimeSpan.milliseconds(200)
+        let run = Task {
+            try await SessionCoordinator().run(
+                source: RecordingSource(frameCount: 0), sink: rig.sink, peer: rig.peer, env: rig.env,
+                maxReconnects: 1, backoff: backoff,
+                onEvent: { event in if case .streaming = event { started.fire() } }, audioPaused: true)
+        }
+        defer { run.cancel() }
+        try await waitUntil("第一台车已经收到了唯一的请求", timeoutSeconds: 10) {
+            started.isFired
+                && rig.notes.notes(about: "easyconn.bluetooth.acquire").contains { $0["state"] == "acked" }
+        }
+        rig.car.reportsHUID("second-car")
+        let mark = rig.clock.scheduledCount
+        await rig.car.dropSession()
+        let armed = await rig.clock.newTimer(since: mark, lasting: backoff)
+        XCTAssertTrue(armed, "已进入断线重连的退避")
+        rig.clock.advance(by: backoff)
+        let result = try await withTimeout("重连接入的是另一台车", seconds: 10) { await run.result }
+        guard case .failure(let error) = result, error is SessionCoordinator.AnotherReceiverAnswered else {
+            return XCTFail("第二台必须未被接纳：\(result)")
+        }
+        let sent = rig.notes.notes(about: "easyconn.bluetooth.acquire").filter { $0["state"] == "sent" }
+        XCTAssertEqual(sent.count, 1, "只向第一台发过，重连也要先核对身份")
+    }
+
     func testAcquiresBluetoothAudioOnStartOnlyNotOnForegroundReturn() async throws {
         let rig = Rig(acquiresBluetoothAudio: true)
         let session = try await rig.connect()
+        await session.receiverAccepted()  // 同一条会话重复确认不得再切一次。
 
         try await waitUntil("开投连成后车机收到 0x20210 并回执", timeoutSeconds: 10) {
             let acquires = await rig.car.mirror.bluetoothAudioAcquires

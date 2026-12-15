@@ -278,6 +278,33 @@ final class EasyConnFormatChangeTests: XCTestCase {
 
     // MARK: - 会话中途车机改尺寸
 
+    func testNewSizeParameterSetsOnAPredictedPictureDoNotMoveTheTouchSurface() async throws {
+        let rig = Rig()
+        let session = try await rig.connect()
+        let touches = Touches(session)
+        try await session.send(keyframe(1904, 672))
+        _ = try await rig.timeline(2, "旧尺寸已经出画")
+        let configured = await rig.car.reconfigure(width: 1280, height: 720)
+        XCTAssertTrue(try XCTUnwrap(configured) == (1280, 720))
+        let start = SyntheticH264.startCode
+        let sps = SyntheticH264.sps(displayWidth: 1280, displayHeight: 720)
+        let predicted = start + sps + start + SyntheticH264.pps + start + Data([0x41, 0x9A, 0x77])
+        try await session.send(
+            .video(VideoFrame(codec: .h264, annexB: predicted, ptsNanos: 0, keyframe: false)))
+        await rig.car.touchDown(viewX: 476, viewY: 168)
+        await rig.car.touch(.up, viewX: 476, viewY: 168)
+        let old = try await touches.next(1, "P 片不能让触控提前换视图")
+        XCTAssertEqual(old.x, 0.25, accuracy: 1e-9)
+        XCTAssertEqual(old.y, 0.25, accuracy: 1e-9)
+        try await session.send(keyframe(1280, 720))
+        _ = try await rig.timeline(4, "新尺寸 IDR 到达")
+        await rig.car.touchDown(viewX: 320, viewY: 540)
+        let new = try await touches.next(2, "IDR 之后才照新图换算")
+        XCTAssertEqual(new.x, 0.25, accuracy: 1e-9)
+        XCTAssertEqual(new.y, 0.75, accuracy: 1e-9)
+        await session.teardown()
+    }
+
     /// 车机在同一条连接上再发一次视频配置（1280×720）：
     /// - 应答新尺寸，会话的 `negotiated` 和 `formatChanges` 都换成新格式；
     /// - 从应答起，旧尺寸的画面（增量帧、关键帧）一帧都不再发；

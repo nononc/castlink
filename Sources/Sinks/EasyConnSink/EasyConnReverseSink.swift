@@ -372,9 +372,10 @@ public struct EasyConnReverseSink: ProjectionSink, AudioLeftToPhoneAware, Sendab
             }
         }
         let invites = InviteTally()
-        // 邀请走哪条路由（见 `pinsInviteToPeerSubnet`）。本机在车机那个网段上的地址只为记进现场记录。
-        let local = Self.localAddress(onTheSubnetOf: peer, among: env.localAddresses)
-        let routing = InviteRouting(routes: inviteRoutes(to: peer)) { from, to, reason in
+        let path = InvitePath(
+            host: Self.ipv4Host(of: peer.id), pin: pinsInviteToPeerSubnet, fallback: route, env: env)
+        let local = path.local
+        let routing = InviteRouting(path: path) { from, to, reason in
             env.note(
                 "easyconn.invite.rerouted",
                 [
@@ -557,6 +558,7 @@ public struct EasyConnReverseSink: ProjectionSink, AudioLeftToPhoneAware, Sendab
                     "connectTimeouts": "\(count.connectTimeouts)",
                     "answerTimeouts": "\(count.answerTimeouts)",
                     "route": InviteRouting.label(routing.current), "local": local,
+                    "via": routing.connectedVia,
                     "rejectedCallbacks": "\(gate.rejected)",
                 ])
             recentEndpoints.note(peer.id)
@@ -604,7 +606,9 @@ public struct EasyConnReverseSink: ProjectionSink, AudioLeftToPhoneAware, Sendab
                     to: peer, fabric: fabric, clock: clock, tally: tally, routing: routing, giveUpAt: giveUpAt
                 )
             } catch {
-                await closeHeldIfTheCarRefused(peer, fabric: fabric, error: error)
+                if routing.path.isCurrent {
+                    await closeHeldIfTheCarRefused(peer, fabric: fabric, error: error)
+                }
                 throw error
             }
             do {
@@ -615,6 +619,9 @@ public struct EasyConnReverseSink: ProjectionSink, AudioLeftToPhoneAware, Sendab
                 await heldConnections.closeFirst(peer.id, by: "invite")
                 // 建连接的这一会儿里可能已经被取消了（用户喊停，或握手已经有了结论）：邀请就不发了，
                 // 免得车机照着它白连一趟。
+                try Task.checkCancellation()
+                // 连出去的工夫里热点可能已换。确认本次仍是原来的网络再请这台车反连。
+                guard routing.checkConnection(invite) else { throw TransportError.refused }
                 try Task.checkCancellation()
                 // 先记数再发：车机收到邀请就动手反连，握手可能赶在这边的 `send` 返回之前走完，
                 // 那时记下的邀请数里要已经有这一个。没发出去再减掉。
@@ -695,6 +702,8 @@ public struct EasyConnReverseSink: ProjectionSink, AudioLeftToPhoneAware, Sendab
     ) async throws -> any Transport {
         let endpoint = TransportEndpoint(peer.id)
         while true {
+            try Task.checkCancellation()
+            guard routing.path.isCurrent else { throw TransportError.refused }
             let route = routing.current
             let connected: (any Transport)?
             do {
@@ -726,29 +735,11 @@ public struct EasyConnReverseSink: ProjectionSink, AudioLeftToPhoneAware, Sendab
         (error as? TransportError).map { String(describing: $0) } ?? ErrorDigest.of(error)
     }
 
-    /// 邀请可以走的路由，按先后：车机地址是 IPv4 且开着 `pinsInviteToPeerSubnet` 时，先钉同网段、再用 `route`；
-    /// 否则只有 `route`。
-    private func inviteRoutes(to peer: DiscoveredPeer) -> [RouteHint] {
-        guard pinsInviteToPeerSubnet, let host = Self.ipv4Host(of: peer.id) else { return [route] }
-        return [.matchingSubnet(host), route]
-    }
-
     /// 端点标识（`地址:端口`）里的 IPv4 地址；主机名或别的写法返回 nil。
     static func ipv4Host(of endpoint: String) -> String? {
         guard let colon = endpoint.lastIndex(of: ":") else { return nil }
         let host = String(endpoint[..<colon])
         return ipv4Octets(host) == nil ? nil : host
-    }
-
-    /// 本机在车机那个网段（/24，和路由约束的算法一致）上的地址，记进现场记录用。没有就是 "none"；
-    /// 车机地址不是 IPv4、或运行环境没给本机地址表，无从判断，记 "unknown"。在蜂窝、VPN 网卡上的只记类别和网卡名。
-    private static func localAddress(
-        onTheSubnetOf peer: DiscoveredPeer, among provider: (any LocalAddressProvider)?
-    ) -> String {
-        guard let provider, let host = ipv4Host(of: peer.id) else { return "unknown" }
-        let subnet = host.split(separator: ".").prefix(3)
-        let match = provider.currentAddresses().first { $0.address.split(separator: ".").prefix(3) == subnet }
-        return match.map { $0.addressMayBeWritten ? $0.address : $0.categoryText } ?? "none"
     }
 
     /// 在时限内等一次连接的结果：连上了返回它；到点还没有结果就取消这次连接，返回 nil；连接自己报的错
@@ -1270,7 +1261,7 @@ actor MediaChannel {
     private var kicks = 0
     private var kicksHandled = 0
     private var writerGaveUp = false
-    /// 接收端每换一次画面尺寸加一（由会话给）。比它旧的帧是按上一个尺寸放行的，不再收。
+    /// 换尺寸、原口暂停重开都换代（由会话给）。在缺口之前放行、晚到的帧不再收。
     private var formatEpoch = 0
     /// 到了、还没答的拉帧请求各是什么时刻到的（按先后）。提前发出去的帧对应的请求不进这里。
     private var waitingPulls: [Int64] = []
@@ -1391,6 +1382,7 @@ actor MediaChannel {
     func enqueue(_ data: Data, keyframe: Bool, formatEpoch epoch: Int = 0) async {
         // 放行之后、入队之前接收端换了尺寸：这一帧是旧尺寸的，和清掉的那些一样不要。
         guard epoch >= formatEpoch else { return }
+        if epoch > formatEpoch { discardQueued(startingFormatEpoch: epoch) }
         // 这条连接上一次发送失败过（它不可用了，还没被放下）：帧来了也不排——排了也没人发，只会排满、清队、
         // 白向源要关键帧。等它被放下、车机连一条新的来，从关键帧接上。
         guard !writerGaveUp else { return }
@@ -1420,6 +1412,7 @@ actor MediaChannel {
     @discardableResult
     func prime(_ keyframe: Data, formatEpoch epoch: Int = 0, onlyWhileWaiting: Bool = false) async -> Bool {
         guard !closed, epoch >= formatEpoch else { return false }
+        if epoch > formatEpoch { discardQueued(startingFormatEpoch: epoch) }
         if onlyWhileWaiting, !core.isWaitingForKeyframe { return false }
         // 入队与进入等关键帧态之间不留挂起点：否则这中间入队的增量帧会跟在补帧后面被发出去。
         core.enqueue(Queued(data: keyframe, keyframe: true), keyframe: true, nowNanos: now())
@@ -1502,16 +1495,19 @@ actor MediaChannel {
         reportQueueHeadIfChanged()
     }
 
-    /// 接收端换了画面尺寸：队里按旧尺寸编的帧都用不上了，全部丢掉；此后只收按第 `epoch` 个尺寸
-    /// （或更新的）放行的帧，并且从关键帧接上。已经出队、正在往线上写的那一帧收不回来。
+    /// 换尺寸或原口恢复：丢弃上一代画面，已出队的写收不回来。同一连接仍欠车机的拉帧应答不能清。
+    /// 交新帧的任务可能比清队通知先到；先到的负责清，迟到的不能再清一次把新 IDR 也丢掉。
     func discardQueued(startingFormatEpoch epoch: Int) {
-        formatEpoch = max(formatEpoch, epoch)
+        guard epoch > formatEpoch else { return }
+        formatEpoch = epoch
+        lastPictureFromSourceAt = nil
         while core.depth > 0 { _ = core.dequeue(nowNanos: now()) }
         core.beginWaitingForKeyframe()
         reportQueueHeadIfChanged()
     }
 
     var depth: Int { core.depth }
+    var isWaitingForKeyframe: Bool { core.isWaitingForKeyframe }
     var creditSnapshot: Int { credit }
     /// 预先发了、车机的拉帧请求还没处理到的有几幅；手上没有连接（视频口没了、收尾了）是 0。
     var framesAheadOfPulls: Int { transport == nil ? 0 : max(-credit, 0) }
@@ -2069,21 +2065,84 @@ struct HandshakeProgress: Equatable {
     }
 }
 
+/// 一次邀请只做一次选择。`local` 是当时的候选，不是已经连通的证明。
+private struct InvitePath: Sendable {
+    let routes: [RouteHint]
+    let local: String
+    let addresses: (any LocalAddressProvider)?
+    private let chosen: LocalAddress?
+    private let monitor: (any ConnectivityMonitor)?
+    let scoped: String?
+
+    init(host: String?, pin: Bool, fallback: RouteHint, env: RuntimeEnv) {
+        addresses = env.localAddresses
+        monitor = env.connectivity
+        let scope = pin && host != nil ? env.connectivity?.castInterfaceName : nil
+        scoped = scope
+        let table = env.localAddresses?.currentAddresses() ?? []
+        let match = host.flatMap { LocalAddress.matching($0, among: table, on: scope) }
+        if let host, env.localAddresses != nil {
+            // 只有蜂窝或隧道地址匹配时仍给出类别，但不能拿它绑定或记录地址。
+            let masked = table.first { !$0.addressMayBeWritten && $0.subnetContains(host) }
+            local =
+                match.map { $0.addressMayBeWritten ? $0.address : $0.categoryText }
+                ?? masked?.categoryText ?? "none"
+        } else {
+            local = "unknown"
+        }
+        chosen = pin ? match : nil
+        if let chosen {
+            routes = [.localIPv4(chosen), fallback]
+        } else if pin, let host, LocalLinkMonitor.localNetworks(in: table).isEmpty {
+            // 没有本地网卡快照时仍允许适配器临连前现查一次，失败后走原来的兼容回退。
+            routes = [.matchingSubnet(host), fallback]
+        } else {
+            routes = [fallback]
+        }
+    }
+
+    /// 同一张网仍在时可以不绑定再试。已认定的网消失了，就该让上层等网和重新认车，
+    /// 不能趁报断前的宽限期向刚好用了同一个地址的另一张网发邀请。
+    var isCurrent: Bool {
+        if let scoped, monitor?.castInterfaceName != scoped { return false }
+        guard let addresses else { return true }
+        guard let chosen else { return scoped == nil }
+        if let current = monitor?.castInterfaceName, current != chosen.interfaceName { return false }
+        return addresses.currentAddresses().contains(chosen)
+    }
+}
+
 /// 一次握手里邀请的连接走哪条路由：在几种路由里轮换，哪一种没连通，下一次用下一种；连通了就不换。
 /// 头一回换的时候叫一次 `onFirstSwitch`（记一笔用），之后不再叫。
 /// 重发邀请的任务和握手并行，所以带锁。
-final class InviteRouting: @unchecked Sendable {
+private final class InviteRouting: @unchecked Sendable {
     private let lock = NSLock()
-    private let routes: [RouteHint]
+    let path: InvitePath
+    private var routes: [RouteHint] { path.routes }
+    private var via = "unknown"
+    var connectedVia: String { lock.withLock { via } }
     private let onFirstSwitch: @Sendable (_ from: RouteHint, _ to: RouteHint, _ reason: String) -> Void
     private var turn = 0
 
     init(
-        routes: [RouteHint],
+        path: InvitePath,
         onFirstSwitch: @escaping @Sendable (_ from: RouteHint, _ to: RouteHint, _ reason: String) -> Void
     ) {
-        self.routes = routes
+        self.path = path
         self.onFirstSwitch = onFirstSwitch
+    }
+
+    /// 用连接本身报告的地址反查网卡。适配器不知道、或有两块网卡同址时不猜。
+    func checkConnection(_ connection: any Transport) -> Bool {
+        guard path.isCurrent else { return false }
+        let actual = connection.localAddress
+        if let actual, case .localIPv4(let selected) = current, actual != selected.address { return false }
+        let matches =
+            actual.flatMap { ip in path.addresses?.currentAddresses().filter { $0.address == ip } } ?? []
+        let name = matches.count == 1 ? matches.first?.interfaceName : nil
+        if let name, let scoped = path.scoped, name != scoped { return false }
+        lock.withLock { via = name ?? "unknown" }
+        return true
     }
 
     /// 这一次该用的路由。
@@ -2091,8 +2150,7 @@ final class InviteRouting: @unchecked Sendable {
 
     /// 这条路由是不是「钉在车机网段」的那一种，而且还有别的可以换。
     func isPinned(_ route: RouteHint) -> Bool {
-        guard routes.count > 1, case .matchingSubnet = route else { return false }
-        return true
+        routes.count > 1 && route == routes.first && route != routes.last
     }
 
     /// 当前这一种没连通，换下一种。只有一种路由时什么都不做。
@@ -2111,7 +2169,7 @@ final class InviteRouting: @unchecked Sendable {
         switch route {
         case .any: return "any"
         case .interface: return "interface"
-        case .matchingSubnet: return "peerSubnet"
+        case .matchingSubnet, .localIPv4: return "peerSubnet"
         }
     }
 }
@@ -2142,7 +2200,7 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
         /// 刚回来（车机不在投屏页面期间的帧都没发，见 `backToShowingLocked`）。
         /// 为真时增量帧都丢，直到来一个关键帧。
         var awaitingKeyframe = true
-        /// 这是这条会话的第几个画面尺寸（从 0 起，车机每改一次尺寸加一）。
+        /// 画面代次。尺寸变化、同一视频口暂停后重开都让上一代排着的帧失效。
         var epoch = 0
         /// `videoBlocked` 期间丢了几帧。闸重新打开时记一笔、清零。
         var droppedWhileBlocked = 0
@@ -2401,17 +2459,17 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
     ///
     /// 另外，一条会话发出去的第一帧必须是关键帧：在那之前到的增量帧不发。它们是上一条会话断开前后源
     /// 攒下的（重连后尺寸变了的话还是旧尺寸的，而增量帧里没有尺寸可核对），车机反正解不了。
-    private func admitVideo(_ frame: Data, keyframe: Bool) -> Admission? {
+    private func admitVideo(_ frame: Data, keyframe: Bool, epoch: Int) -> Admission? {
         let decision: AdmissionDecision
         if let coded = Self.codedSize(ofWireFrame: frame) {
             // 触控换算只会在带参数集的帧上换视图；换视图和放开还按着的手指，对触控那一路要是一步。
             decision = touchDelivery.withLock {
-                let decision = decideAdmission(coded: coded, keyframe: keyframe)
+                let decision = decideAdmission(coded: coded, keyframe: keyframe, epoch: epoch)
                 if decision.touchSwitched { releaseHeldTouchesLocked() }
                 return decision
             }
         } else {
-            decision = decideAdmission(coded: nil, keyframe: keyframe)
+            decision = decideAdmission(coded: nil, keyframe: keyframe, epoch: epoch)
         }
         if let note = decision.note { notes?.note(note.topic, note.fields) }
         return decision.admission
@@ -2424,7 +2482,9 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
         var note: (topic: String, fields: KeyValuePairs<String, String>)?
     }
 
-    private func decideAdmission(coded: (width: Int, height: Int)?, keyframe: Bool) -> AdmissionDecision {
+    private func decideAdmission(coded: (width: Int, height: Int)?, keyframe: Bool, epoch: Int)
+        -> AdmissionDecision
+    {
         var note: (topic: String, fields: KeyValuePairs<String, String>)?
         var touchSwitched = false
         let admission = negotiationLock.withLock { () -> Admission? in
@@ -2432,10 +2492,17 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
                 let fallback = NegotiatedFormat.hd1080p30
                 return Admission(epoch: 0, width: fallback.width, height: fallback.height)
             }
+            guard current.epoch == epoch else { return nil }
             defer { negotiation = current }
             let wanted = "\(current.format.width)x\(current.format.height)"
             if let coded {
                 if coded.width == current.format.width, coded.height == current.format.height {
+                    // SPS 只证明尺寸，不能替代缺失的参考画面。正常连续播放中的 SPS + P 照发；
+                    // 等新尺寸或恢复时必须有真正的关键画面，触控也等到那时才换。
+                    if !keyframe && (current.videoBlocked || current.awaitingKeyframe) {
+                        if current.videoBlocked { current.droppedWhileBlocked += 1 }
+                        return nil
+                    }
                     if current.videoBlocked {
                         note = (
                             "easyconn.video.size.matched",
@@ -2750,6 +2817,8 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
     private let recordsUnhandledCommandBodies: Bool
     private let ignoresActivation: Bool
     private let acquiresBluetoothAudio: Bool
+    /// 由 lifecycle 保护。切音源是整条会话被接纳的副作用，不是控制口握手的副作用。
+    private var requestedBluetoothAudio = false
     private let asksForMicrophoneEvenIfTheCarSaysNone: Bool
     private let microphoneFirstPacketTimeout: TimeSpan?
     /// 这条会话里对 `0x103B0` 回了几次空的「收到」（`ignoresActivation` 开着才可能，见 `noteActivationIgnored`）。
@@ -3013,7 +3082,6 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
         }
         // 握手有自己的时限；握完手开始判活。
         armLiveness()
-        await acquireBluetoothAudio(why: "start")
     }
 
     /// 拿上一个关键帧垫了一下，记一笔：这一幅是多久以前的、多大、是会话重连还是画面口回来。车机屏上
@@ -3699,8 +3767,8 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
     private func carRunStatusChanged(_ status: EasyConnCarStatus.RunStatus) async {
         switch status {
         case .background:
-            let (entered, timer) = lifecycle.withLock { () -> (Bool, (any CancelToken)?) in
-                guard !tornDown, !failed, mirrorPhase != .away else { return (false, nil) }
+            let (entered, timer, epoch) = lifecycle.withLock { () -> (Bool, (any CancelToken)?, Int?) in
+                guard !tornDown, !failed, mirrorPhase != .away else { return (false, nil, nil) }
                 mirrorPhase = .away
                 nudge = MirrorNudge()
                 carIsAway = true
@@ -3712,11 +3780,12 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
                 mirrorWaitEpoch += 1
                 mirrorRecovering = false
                 defer { mirrorTimer = nil }
-                return (true, mirrorTimer)
+                return (true, mirrorTimer, invalidatePicturesLocked())
             }
             Interleaving.at(.backgroundJudged)
             timer?.cancel()
             guard entered else { return }
+            if let epoch { await media.discardQueued(startingFormatEpoch: epoch) }
             // 车机的投屏页面不在屏上了（切到别的界面、弹出倒车影像）：按着的手指它不会再报「抬起」——有的
             // 车机这时连控制口都不关——在上层那头放开。
             touchDelivery.withLock { releaseHeldTouchesLocked() }
@@ -3751,6 +3820,33 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
                 beginMirrorWait(while: .returning, failingWith: "easyconn.foreground.timeout")
             }
         }
+    }
+
+    /// 拿着 lifecycle 调。与送帧时取代次同一顺序：先 lifecycle，后 negotiationLock。
+    private func invalidatePicturesLocked(unlessAlreadyWaiting: Bool = false) -> Int? {
+        negotiationLock.withLock {
+            guard var current = negotiation else { return nil }
+            if unlessAlreadyWaiting && (current.awaitingKeyframe || current.videoBlocked) { return nil }
+            current.epoch += 1
+            current.awaitingKeyframe = true
+            negotiation = current
+            return current.epoch
+        }
+    }
+
+    /// 车机也可能保留两个口，只重发启动，不另报前后台。一次缺口只请源补一幅。
+    private func restartOnSameControl(_ generation: Int) async {
+        // 刚单独换了视频口（或排队溢出）时通道已在等新帧。不清掉刚刚给新解码器垫的那一幅。
+        guard !(await media.isWaitingForKeyframe) else { return }
+        let epoch = lifecycle.withLock { () -> Int? in
+            guard !failed, !tornDown, ctrlGeneration == generation, ctrlAttached, mediaAttached,
+                mirrorPhase == .showing
+            else { return nil }
+            return invalidatePicturesLocked(unlessAlreadyWaiting: true)
+        }
+        guard let epoch else { return }
+        await media.discardQueued(startingFormatEpoch: epoch)
+        inputContinuation.yield(.keyframeRequest)
     }
 
     /// 画面这一路回来时要带出锁外的东西：要撤的时限、车机是不是从后台回来的、在后台待了多久。
@@ -3954,18 +4050,24 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
     /// 请车机切换车机蓝牙音频通道（P2C `0x20210`，`{"sendPlayEvent":false}`）。
     /// 仅在这一遍的声音留给手机自己走时（「投屏时传输声音」关着开的投）于开投连成与整条会话断线重建时发出；
     /// 发送失败只记诊断不拆会话。
-    private func acquireBluetoothAudio(why: String) async {
-        guard acquiresBluetoothAudio, let biz = bizTransport,
-            lifecycle.withLock({ !tornDown && !failed })
-        else { return }
+    public func receiverAccepted() async {
+        guard acquiresBluetoothAudio, !Task.isCancelled, let biz = bizTransport else { return }
+        let requested = lifecycle.withLock {
+            guard established, !tornDown, !failed, rejection == nil, !stopRequested,
+                !requestedBluetoothAudio
+            else { return false }
+            requestedBluetoothAudio = true
+            return true
+        }
+        guard requested, !Task.isCancelled else { return }
         let packet = EasyConnFraming.business(
             EasyConnAudio.acquireBluetoothCommand,
             EasyConnAudio.encodeAcquireBluetooth(sendPlayEvent: false))
         do {
             try await biz.send(packet)
-            notes?.note("easyconn.bluetooth.acquire", ["state": "sent", "why": why])
+            notes?.note("easyconn.bluetooth.acquire", ["state": "sent", "why": "start"])
         } catch {
-            notes?.note("easyconn.bluetooth.acquire", ["state": "failed", "why": why])
+            notes?.note("easyconn.bluetooth.acquire", ["state": "failed", "why": "start"])
         }
     }
 
@@ -4475,13 +4577,16 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
             // 多两份）。单独发给车机也没有用处：车机的解码器只在关键帧那里用得上参数集。
             guard !prepared.parameterSetsOnly else { return }
             // 车机不在投屏页面（或者正在等它说在不在）：画面不发，也不排队——它回来时从新的关键帧开始。
-            guard lifecycle.withLock({ mirrorPhase == .showing }) else { return }
+            guard
+                let (format, epoch) = lifecycle.withLock({
+                    mirrorPhase == .showing ? negotiatedWithEpoch : nil
+                })
+            else { return }
             Interleaving.at(.videoAllowed)
             // 整理不成车机要的样子的关键帧照发（和以前一样），但车机不会认：记一笔，黑屏时看得出原因。
             if let problem = prepared.problem { keyframeUnusable(problem) }
             let frame = prepared.frame
             guard !frame.isEmpty else { return }
-            let format = negotiated  // 只取一次（计算属性带锁），别在热路径上反复取
             // 单帧上限：不超过协商宽高对应的未压缩单帧上限（3 × 宽 × 高 / 2），超限帧接收端会出错，
             // 因此直接丢弃不发，且后续增量帧也不发（少了这一帧，后面的解不出来），
             // 直到下一个关键帧；同时向源要一个。正常的压缩帧远小于这个数，撞上的只会是异常数据。
@@ -4493,17 +4598,20 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
                 return
             }
             // 尺寸对不上的画面一帧都不发（见 `admitVideo`）。
-            guard let admitted = admitVideo(frame, keyframe: video.keyframe) else { return }
+            // 只在规整时认不出画面单元、也没有参数集的占位流上沿用源标记。明确的非 IDR
+            // 片即使被源标成关键帧，也不能用于开闸、垫帧或清队恢复。
+            let keyframe = video.keyframe && (prepared.firstPictureIsIDR ?? (prepared.parameterSets == nil))
+            guard let admitted = admitVideo(frame, keyframe: keyframe, epoch: epoch) else { return }
             Interleaving.at(.videoAdmitted)
             // R-C：缓存关键帧（连同它被放行时的协商尺寸）供重连立即重发。
-            if video.keyframe {
+            if keyframe {
                 keyframeCache?.store(
                     frame, width: admitted.width, height: admitted.height, at: clock?.now().nanos ?? 0,
                     shownTo: receiverIdentity)
                 if prepared.problem == nil { negotiationLock.withLock { unusableKeyframeNoted = nil } }
             }
             // 入队即交给 MediaChannel 按信用主动推（可领先车机一帧），清队时它回调要关键帧。
-            await media.enqueue(frame, keyframe: video.keyframe, formatEpoch: admitted.epoch)
+            await media.enqueue(frame, keyframe: keyframe, formatEpoch: admitted.epoch)
         case .audio(let audio):
             // 音频走业务通道，但交给独立的保序/实时发送器入队即返回：不让音频的网络写
             // 阻塞发帧循环里的视频（见 AudioSender）。首帧前它会发 AudioStart。
@@ -5229,6 +5337,7 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
 
     private func runCtrl(_ ctrl: any Transport, generation: Int, promise: FormatPromise) async {
         let reader = ChannelReader(ctrl)
+        var started = false
         while let packet = try? await reader.nextControl() {
             noteInbound(.control, periodic: packet.command == 0x40)
             heardControl(generation: generation)
@@ -5306,6 +5415,8 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
                 if change.first { await promise.resolve(.success(format)) }
             } else if packet.command == 0x70 {
                 noteHeaderTrailer(of: packet)
+                if started { await restartOnSameControl(generation) }
+                started = true
                 try? await ctrl.send(EasyConnFraming.control(0x71))
             } else if packet.command == 0x40 {
                 // 控制通道心跳 → 回 0x41。

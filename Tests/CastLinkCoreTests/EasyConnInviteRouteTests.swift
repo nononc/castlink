@@ -3,8 +3,9 @@ import CastLinkPorts
 import EasyConnProtocol
 import EasyConnSink
 import Foundation
-import Simulation
 import XCTest
+
+@testable import Simulation
 
 /// 发邀请的连接走哪块网卡（`pinsInviteToPeerSubnet`）。
 ///
@@ -13,7 +14,8 @@ import XCTest
 /// 时限都走虚拟时钟：等宿停在某一步（看时钟上挂着的定时器），再把时间推过去。
 final class EasyConnInviteRouteTests: XCTestCase {
     private static let carAddress = "192.168.43.1"
-    private static let pinned = RouteHint.matchingSubnet(carAddress)
+    private static let pinned = RouteHint.localIPv4(
+        LocalAddress(interfaceName: "en0", address: "192.168.43.10", prefixLength: 24))
 
     private struct Rig {
         let wire = InMemoryFabric()
@@ -25,10 +27,15 @@ final class EasyConnInviteRouteTests: XCTestCase {
         let peer: DiscoveredPeer
 
         /// - Parameter host: 车机的地址；默认是一个 IPv4 地址，也可以给主机名。
-        init(host: String = EasyConnInviteRouteTests.carAddress) {
+        init(host: String = EasyConnInviteRouteTests.carAddress, watchesLink: Bool = false) {
             fabric = RouteRecordingFabric(wire)
+            let link =
+                watchesLink
+                ? LocalLinkMonitor(addresses: addresses, clock: clock, policy: .init(recheckEvery: nil))
+                : nil
             env = RuntimeEnv(
-                clock: clock, random: DeterministicRandom(), fabric: fabric, localAddresses: addresses,
+                clock: clock, random: DeterministicRandom(), fabric: fabric, connectivity: link,
+                localAddresses: addresses,
                 notes: notes)
             peer = DiscoveredPeer(id: "\(host):10930", name: "亿连车机", sinkID: SinkID("easyconn.reverse"))
         }
@@ -105,8 +112,120 @@ final class EasyConnInviteRouteTests: XCTestCase {
         let connected = rig.notes.notes(about: "easyconn.connected")
         XCTAssertEqual(connected.first?["route"], "peerSubnet")
         XCTAssertEqual(connected.first?["local"], "192.168.43.10")
+        XCTAssertEqual(connected.first?["via"], "en0")
         XCTAssertEqual(rig.notes.topics, ["easyconn.car", "easyconn.connected"], "没有换过路由，不另记")
         await session.teardown()
+    }
+
+    /// 给同一台车的邀请和判网看同一份地址表。虚拟链路只在给定本机地址上可用。
+    func testInviteMatchesTheRealPrefixInsteadOfTheFirstThreeOctets() async throws {
+        let cases: [(LocalAddress, Bool)] = [
+            (.init(interfaceName: "en0", address: "192.168.42.17", prefixLength: 23), true),
+            (.init(interfaceName: "en0", address: "192.168.43.40", prefixLength: 28), false),
+        ]
+        for (local, sameSubnet) in cases {
+            let rig = Rig()
+            _ = rig.startCar()
+            rig.addresses.set([local])
+            rig.wire.setInterface(.wifi, address: local.address, for: rig.carEndpoint)
+            XCTAssertEqual(local.subnetContains(Self.carAddress), sameSubnet)
+            let session = try await rig.finish(rig.startConnecting(rig.sink()), "按实际前缀选择，允许兼容回退")
+            let connected = try XCTUnwrap(rig.notes.notes(about: "easyconn.connected").first)
+            XCTAssertEqual(connected["route"], sameSubnet ? "peerSubnet" : "any", "/\(local.prefixLength)")
+            XCTAssertEqual(connected["local"], sameSubnet ? local.address : "none", "/\(local.prefixLength)")
+            XCTAssertEqual(rig.fabric.routes, sameSubnet ? [.localIPv4(local)] : [.any])
+            if sameSubnet { XCTAssertEqual(rig.fabric.routes.count, 1, "能钉住的第一次就走对") }
+            await session.teardown()
+        }
+    }
+
+    func testOverlappingHotspotAndWiFiUseTheReachableInterfaceInEitherOrder() async throws {
+        let bridge = LocalAddress(interfaceName: "bridge100", address: "172.20.10.1", prefixLength: 28)
+        let wifi = LocalAddress(interfaceName: "en0", address: "172.20.10.34", prefixLength: 24)
+        for list in [[bridge, wifi], [wifi, bridge]] {
+            let rig = Rig(host: "172.20.10.60")
+            XCTAssertEqual(LocalAddress.matching("172.20.10.60", among: list), wifi)
+            _ = rig.startCar()
+            rig.addresses.set(list)
+            rig.wire.setInterface(.wifi, address: wifi.address, for: rig.carEndpoint)
+            let session = try await rig.finish(rig.startConnecting(rig.sink()), "只有 en0 的网段覆盖车机")
+            let connected = try XCTUnwrap(rig.notes.notes(about: "easyconn.connected").first)
+            XCTAssertEqual(connected["local"], wifi.address)
+            XCTAssertEqual(connected["route"], "peerSubnet")
+            XCTAssertEqual(rig.fabric.routes, [.localIPv4(wifi)])
+            XCTAssertEqual(rig.fabric.routes.count, 1)
+            await session.teardown()
+        }
+    }
+
+    func testInviteKeepsTheAlreadyChosenWiFiWhenAnotherMatchingBridgeAppears() async throws {
+        let rig = Rig(watchesLink: true)
+        _ = rig.startCar()
+        rig.joinTheCarsNetwork()
+        let link = try XCTUnwrap(rig.env.connectivity as? LocalLinkMonitor)
+        defer { link.stop() }
+        link.castUses(rig.carEndpoint)
+        let bridge = LocalAddress(interfaceName: "bridge100", address: "192.168.43.2", prefixLength: 28)
+        rig.addresses.set(rig.addresses.currentAddresses() + [bridge])
+        link.recheck()
+        let session = try await rig.finish(rig.startConnecting(rig.sink()), "投屏已选 en0，不中途改道")
+        let connected = try XCTUnwrap(rig.notes.notes(about: "easyconn.connected").first)
+        XCTAssertEqual(connected["local"], "192.168.43.10")
+        XCTAssertEqual(connected["route"], "peerSubnet")
+        XCTAssertEqual(connected["via"], "en0")
+        await session.teardown()
+    }
+
+    func testInviteCannotFallBackOntoAnotherNetworkAfterTheSelectedInterfaceGoesAway() async throws {
+        let rig = Rig(watchesLink: true)
+        let car = rig.startCar()
+        rig.joinTheCarsNetwork()
+        let link = try XCTUnwrap(rig.env.connectivity as? LocalLinkMonitor)
+        defer { link.stop() }
+        link.castUses(rig.carEndpoint)
+        rig.fabric.stall(Self.pinned)
+        let connecting = rig.startConnecting(rig.sink())
+        try await rig.settled(routes: [Self.pinned], timers: [1000], "邀请卡在 en0")
+        rig.addresses.set([
+            LocalAddress(interfaceName: "bridge100", address: "192.168.43.2", prefixLength: 28)
+        ])
+        link.recheck()
+        XCTAssertEqual(link.isPresentNow(), false)
+        rig.clock.advance(by: .seconds(1))
+        do {
+            let session = try await rig.finish(connecting, "换网后旧邀请要收场")
+            await session.teardown()
+            XCTFail("旧车的网卡已经消失，不能经另一张网继续邀请同一个地址")
+        } catch let error as TransportError {
+            XCTAssertEqual(error, .refused)
+        }
+        XCTAssertEqual(rig.fabric.routes, [Self.pinned])
+        let invites = await car.mirror.invitesAnswered
+        XCTAssertEqual(invites, 0)
+    }
+
+    func testAddressLostDuringTheDialPreventsTheInvitationItself() async throws {
+        let rig = Rig(watchesLink: true)
+        let car = rig.startCar()
+        rig.joinTheCarsNetwork()
+        let link = try XCTUnwrap(rig.env.connectivity as? LocalLinkMonitor)
+        defer { link.stop() }
+        link.castUses(rig.carEndpoint)
+        // 连出去的路由当时没错，连接交还之前同一块卡却换了网络。不能再把旧邀请写到线上。
+        let addresses = rig.addresses
+        rig.wire.beforeHandOver {
+            addresses.set([LocalAddress(interfaceName: "en0", address: "192.168.1.42", prefixLength: 24)])
+        }
+        do {
+            let session = try await rig.finish(rig.startConnecting(rig.sink()), "拨通时地址已撤销")
+            await session.teardown()
+            XCTFail("网络已换，不能继续旧握手")
+        } catch let error as TransportError {
+            XCTAssertEqual(error, .refused)
+        }
+        let invites = await car.mirror.invitesAnswered
+        XCTAssertEqual(invites, 0)
+        XCTAssertEqual(rig.fabric.routes, [Self.pinned])
     }
 
     /// 和车机同网段的那个地址在蜂窝网卡上（运营商也会分私有地址段）：现场记录只写类别和网卡名，不写地址。
@@ -130,7 +249,7 @@ final class EasyConnInviteRouteTests: XCTestCase {
         rig.stayOffTheCarsNetwork()
 
         let session = try await rig.finish(rig.startConnecting(rig.sink()), "钉不上，退到不钉的，连上")
-        XCTAssertEqual(rig.fabric.routes, [Self.pinned, .any])
+        XCTAssertEqual(rig.fabric.routes, [.matchingSubnet(Self.carAddress), .any])
         let rerouted = rig.notes.notes(about: "easyconn.invite.rerouted")
         XCTAssertEqual(rerouted.count, 1)
         XCTAssertEqual(rerouted.first?["from"], "peerSubnet")
@@ -162,6 +281,7 @@ final class EasyConnInviteRouteTests: XCTestCase {
         XCTAssertEqual(rerouted.first?["local"], "192.168.43.10")
         let connected = rig.notes.notes(about: "easyconn.connected")
         XCTAssertEqual(connected.first?["route"], "any")
+        XCTAssertEqual(connected.first?["via"], "unknown", "回退时不能把计划的接口当成已证实")
         XCTAssertEqual(connected.first?["connectTimeouts"], "1")
         await session.teardown()
     }
@@ -204,7 +324,7 @@ final class EasyConnInviteRouteTests: XCTestCase {
         } catch let error as TransportError {
             XCTAssertEqual(error, .refused)
         }
-        XCTAssertEqual(rig.fabric.routes, [Self.pinned, .any])
+        XCTAssertEqual(rig.fabric.routes, [.matchingSubnet(Self.carAddress), .any])
         let failed = rig.notes.notes(about: "easyconn.invite.failed")
         XCTAssertEqual(failed.first?["reason"], "unreachable")
         XCTAssertEqual(failed.first?["route"], "any")

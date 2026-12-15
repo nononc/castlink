@@ -4,7 +4,7 @@ import XCTest
 
 @testable import AppleNetworking
 
-/// 「把本地地址钉在和车机同一 /24 的那块网卡上」挑的是哪一个地址（`NWTransportFabric.pickLocalIPv4`）。
+/// 「把本地地址钉在和车机同网段的那块网卡上」挑的是哪一个地址（`NWTransportFabric.pickLocalIPv4`）。
 /// 纯挑选，不碰网卡：给一张本机地址表，看挑出来的是谁。
 final class NWLocalAddressPickTests: XCTestCase {
     private func address(_ interface: String, _ text: String) -> LocalAddress {
@@ -12,7 +12,7 @@ final class NWLocalAddressPickTests: XCTestCase {
     }
 
     private func pick(_ peer: String, among candidates: [LocalAddress]) -> String? {
-        NWTransportFabric.pickLocalIPv4(inSameSubnet24As: peer, among: candidates)
+        NWTransportFabric.pickLocalIPv4(onSubnetOf: peer, among: candidates)
     }
 
     func testPicksTheAddressOnTheSameSubnetAsTheCar() {
@@ -50,9 +50,17 @@ final class NWLocalAddressPickTests: XCTestCase {
         XCTAssertEqual(pick("127.0.0.9", among: [address("lo0", "127.0.0.1")]), "127.0.0.1")
     }
 
-    func testTheFirstMatchInTheGivenOrderWins() {
+    func testEqualPrefixesAreStableAcrossEnumerationOrders() {
         let table = [address("en1", "192.168.43.10"), address("en0", "192.168.43.20")]
         XCTAssertEqual(pick("192.168.43.1", among: table), "192.168.43.10")
+        XCTAssertEqual(pick("192.168.43.1", among: table.reversed()), "192.168.43.10")
+    }
+
+    func testTheInterfaceMaskRatherThanThreeOctetsDeterminesTheMatch() {
+        let wide = LocalAddress(interfaceName: "en0", address: "192.168.42.17", prefixLength: 23)
+        let narrow = LocalAddress(interfaceName: "bridge100", address: "192.168.43.40", prefixLength: 28)
+        XCTAssertEqual(pick("192.168.43.1", among: [narrow, wide]), wide.address)
+        XCTAssertNil(pick("192.168.43.1", among: [narrow]))
     }
 
     func testAPeerThatIsNotADottedQuadMeansNone() {

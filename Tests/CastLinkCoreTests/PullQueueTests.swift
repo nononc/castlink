@@ -430,6 +430,23 @@ final class MediaChannelTests: XCTestCase {
         await channel.close()
     }
 
+    /// 读控制口的任务刚在锁里换代，交新画面的任务先到了视频队列。晚来的清队不能再丢新画面。
+    func testAnEarlyNewKeyframeSurvivesTheDelayedDiscardOfTheOldPictures() async {
+        let transport = RecordingTransport()
+        let channel = MediaChannel(prefetch: 0, holdNanos: 0)
+        await channel.attach(transport, keyframeSink: {})
+        await channel.enqueueAndWrite(delta, keyframe: false)
+        let fresh = Data([0x65, 0x88, 0x33])
+        await channel.enqueueAndWrite(fresh, keyframe: true, formatEpoch: 2)
+        await channel.discardQueued(startingFormatEpoch: 1)
+        await channel.discardQueued(startingFormatEpoch: 2)
+        await channel.enqueueAndWrite(key, keyframe: true, formatEpoch: 1)
+        await channel.enqueueAndWrite(delta, keyframe: false, formatEpoch: 2)
+        for _ in 0..<3 { await channel.grantCreditAndWrite() }
+        XCTAssertEqual(transport.sent, [EasyConnFraming.pullFrame(fresh), EasyConnFraming.pullFrame(delta)])
+        await channel.close()
+    }
+
     /// 补帧也认尺寸：关键帧是按旧尺寸取出来的、交到这里时接收端已经换了尺寸——不补（车机拿新尺寸校验
     /// 首帧，旧尺寸的进去就一直黑着）。按现在的尺寸取出来的照补。
     func testPrimeIgnoresAKeyframeTakenBeforeTheFormatChanged() async throws {

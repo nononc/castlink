@@ -25,13 +25,28 @@ extension LocalAddress {
         return own & mask == other & mask
     }
 
+    /// 判网和发邀请共用。投屏已经认定网卡时只在它上面选；否则优先最具体的直连网段。
+    /// 相同前缀按地址和网卡名稳定决胜，不取决于系统枚举顺序。蜂窝和隧道不参与。
+    public static func matching(
+        _ host: String, among addresses: [LocalAddress], on interface: String? = nil
+    ) -> LocalAddress? {
+        addresses.lazy.filter { candidate in
+            if let interface, candidate.interfaceName != interface { return false }
+            guard candidate.kind != .cellular, candidate.kind != .vpn else { return false }
+            return candidate.subnetContains(host)
+        }.min {
+            if $0.prefixLength != $1.prefixLength { return $0.prefixLength > $1.prefixLength }
+            return ($0.address, $0.interfaceName) < ($1.address, $1.interfaceName)
+        }
+    }
+
     /// 「主机:端口」里的主机；没有冒号的原样给回。
     public static func host(ofEndpoint endpoint: String) -> String {
         endpoint.lastIndex(of: ":").map { String(endpoint[..<$0]) } ?? endpoint
     }
 
     /// 四段、每段 0…255 的十进制数（除了单独一个 0 不以 0 开头）写成一个数；别的写法为 nil。
-    private static func ipv4(_ text: String) -> UInt32? {
+    static func ipv4(_ text: String) -> UInt32? {
         let parts = text.split(separator: ".", omittingEmptySubsequences: false)
         guard parts.count == 4 else { return nil }
         var value: UInt32 = 0

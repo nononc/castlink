@@ -127,6 +127,7 @@ final class BreakableSink: ProjectionSink, AudioLeftToPhoneAware, @unchecked Sen
         var presenceChanges: AsyncStream<SinkPresence> { inner.presenceChanges }
         var terminalFailure: (any Error)? { inner.terminalFailure }
         var pullStats: SinkPullStats? { inner.pullStats }
+        func receiverAccepted() async { await inner.receiverAccepted() }
         func pauseAudio() async { await inner.pauseAudio() }
         func displaceAudio() async { await inner.displaceAudio() }
         func resumeAudio() async { await inner.resumeAudio() }

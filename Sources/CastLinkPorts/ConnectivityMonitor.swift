@@ -28,6 +28,8 @@ public protocol ConnectivityMonitor: Sendable {
     /// 之后只看那一块——手机开着个人热点时网桥一直带着地址，不认的话 Wi‑Fi 掉了它看不出来。别的实现不用管：
     /// 默认什么都不做。
     func castUses(_ endpoint: TransportEndpoint?)
+    /// 当前投屏认定的本地网卡，未认定时为 nil。短暂掉线时仍保留，不能用别的同址网络顶替。
+    var castInterfaceName: String? { get }
     /// 这一次投屏要先等手机连上一个**新的**网络，此刻连着的都不算（蓝牙拿到车机热点的名称密码之后请系统去连
     /// 的那一种）：从这一刻起读数是「断」，等到一块网卡上出现了
     /// 新的地址、或者一块网卡掉过又回来，才是「通」，之后只看那块网卡。投完了照旧用 `castUses(nil)` 放开。
@@ -65,6 +67,7 @@ public protocol ConnectivityMonitor: Sendable {
 
 extension ConnectivityMonitor {
     public func castUses(_ endpoint: TransportEndpoint?) {}
+    public var castInterfaceName: String? { nil }
     public func castAwaitsNewNetwork() {}
     public func castFoundItsReceiverOnThePresentNetwork(_ endpoint: TransportEndpoint) -> Bool { false }
     public func castNetworkIsInPlace() -> Bool { false }

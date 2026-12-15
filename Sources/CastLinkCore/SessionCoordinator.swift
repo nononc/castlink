@@ -214,6 +214,8 @@ public actor SessionCoordinator {
                 await session.pauseAudio()
             }
         }
+        // 连接成功不等于接纳。这一步在首连和重连的身份核对之后；被拒的车不应收到切音源请求。
+        if !Task.isCancelled, !sinkGate.isClosed { await session.receiverAccepted() }
         publishAudio()
         let changes = session.audioOutputChanges
         audioWatcher = Task { [weak self] in
@@ -261,6 +263,7 @@ public actor SessionCoordinator {
 
     /// 当前会话没了（中断、结束）：不再听它。意愿留着，给下一条会话用。
     private func releaseForAudio() {
+        audioRestart.end()
         audioWatcher?.cancel()
         audioWatcher = nil
         currentSession = nil
@@ -291,6 +294,12 @@ public actor SessionCoordinator {
         audioIntentChanged()
         publishAudio()
         await tellSourceWhoHoldsAudio()
+    }
+
+    /// 只在有机会收到音乐的这段时间内量静默。等网、握手、起源、重连中丢帧或停解码的时间都不算。
+    private func startListeningForAudioRestart(on clock: any TimeSource) {
+        audioRestart.begin(clock: clock)
+        audioIntentChanged()
     }
 
     /// 意愿可能变了：是「被占」就等内容源的音乐重新开始（`AudioRestartWatch`），别的不等。
@@ -747,8 +756,6 @@ public actor SessionCoordinator {
         audioIntent = audioPaused ? .paused : audioDisplaced ? .displaced : .play
         toldSourceReceiverHoldsAudio = false
         audioRun += 1
-        audioRestart.begin(clock: env.clock)
-        audioIntentChanged()
         reportedAudio = nil
         self.onAudioOutput = onAudioOutput
         self.audioNotes = env.notes
@@ -924,6 +931,7 @@ public actor SessionCoordinator {
             // 不能指望内容源的 stop() 一定会把流结束，否则留下一个永远等着的任务。
             feed.close()
         }
+        startListeningForAudioRestart(on: env.clock)
         onEvent?(.streaming)
         var failures = 0
         var sessionStart = env.clock.now()
@@ -1115,6 +1123,7 @@ public actor SessionCoordinator {
                 await source.stop()
                 throw formatFailure ?? ProtocolError.negotiationFailed("内容源不能改画面格式")
             }
+            startListeningForAudioRestart(on: env.clock)
             onEvent?(.streaming)
         }
 

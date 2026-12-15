@@ -72,7 +72,7 @@ public struct EasyConnAudioCushion: Sendable, Equatable {
 actor AudioSender {
     /// 积压上限（帧）。按 ~20ms/帧算约 1 秒；只有链路真卡住才会触发丢弃。
     static let maxBacklog = 50
-    /// 同一种类型上来了另一种格式的帧：连着来够这么多帧（中间没有夹着当前格式的帧）才换过去。
+    /// 两路音乐共用一种类型：新格式连着来够这么多帧（中间没有夹着当前格式的帧）才换过去。
     /// 按 ~20ms/帧算约 0.1 秒。见 `deliver`。
     static let framesBeforeSwitching = 5
 
@@ -118,6 +118,9 @@ actor AudioSender {
     private var declared: [EasyConnAudio.AudioType: Format] = [:]
     /// 和某种类型当前声明的格式不一样、先扣着没发的帧（见 `deliver`）。
     private var waitingToSwitch: [EasyConnAudio.AudioType: [AudioFrame]] = [:]
+    private var promptPCM = PromptPCM()
+    private var convertedPrompts = 0
+    private var rejectedPrompts = 0
     /// 因为两路抢同一种类型丢过帧的类型：每次接上业务通道，每种类型只记一笔。
     private var skippingNoted: Set<EasyConnAudio.AudioType> = []
     private let notes: (any DiagnosticNotes)?
@@ -278,13 +281,12 @@ actor AudioSender {
         let number = writerNumber
         writer = Task { [weak self] in
             writing: for await _ in wakeups {
-                guard await self?.payOwedStops(on: transport) != false else { break }
+                guard await self?.checkStops(on: transport) != false else { break }
                 while let frame = await self?.dequeue() {
                     guard await self?.deliver(frame, on: transport) == true,
-                        await self?.payOwedStops(on: transport) != false
+                        await self?.checkStops(on: transport) != false
                     else { break writing }
                 }
-                guard await self?.stopWhatHasEnded(on: transport) != false else { break }
             }
             await self?.writerEnded(number)
         }
@@ -366,16 +368,20 @@ actor AudioSender {
         await withCheckedContinuation { pausing.append($0) }
     }
 
-    /// 写任务在每一帧之前、两帧之间调：`pause` 留下的停止在这里发，等着的那几次 `pause` 放行。返回 false
-    /// 表示写任务该退出了。
-    private func payOwedStops(on transport: any Transport) async -> Bool {
-        guard !owedStops.isEmpty || !pausing.isEmpty else { return true }
-        let (types, waiting) = (owedStops, pausing)
-        owedStops = []
-        pausing = []
-        await stop(types, on: transport)
-        waiting.forEach { $0.resume() }
-        return !Task.isCancelled
+    /// 只有写任务能停播放。每包之间先办用户要求的停止，再处理已到期的播报：
+    /// 即使音乐一直有下一包，也不能让车机一直压着其他声音。
+    private func checkStops(on transport: any Transport) async -> Bool {
+        guard !Task.isCancelled else { return false }
+        if !owedStops.isEmpty || !pausing.isEmpty {
+            let (types, waiting) = (owedStops, pausing)
+            owedStops = []
+            pausing = []
+            await stop(types, on: transport)
+            waiting.forEach { $0.resume() }
+            guard !Task.isCancelled else { return false }
+        }
+        if silent.isEmpty && ended.isEmpty { return true }
+        return await stopWhatHasEnded(on: transport)
     }
 
     /// 欠着的停止不发了（换了业务通道、收尾了、写任务没了）：等着的 `pause` 放行。
@@ -500,8 +506,14 @@ actor AudioSender {
                 totals.fields.append(.init("quiets", "\(quieted)"))
                 totals.fields.append(.init("unsent", "\(saved)"))
             }
+            if type == .tts, convertedPrompts + rejectedPrompts > 0 {
+                totals.fields.append(.init("converted", "\(convertedPrompts)"))
+                totals.fields.append(.init("rejectedPCM", "\(rejectedPrompts)"))
+            }
             notes?.record(totals)
         }
+        convertedPrompts = 0
+        rejectedPrompts = 0
         paddings = [:]
         gaps = [:]
         endings = [:]
@@ -530,7 +542,7 @@ actor AudioSender {
     // MARK: - 私有
 
     private func dequeue() -> AudioFrame? {
-        guard wake != nil, !pending.isEmpty else { return nil }
+        guard !Task.isCancelled, wake != nil, !pending.isEmpty else { return nil }
         return pending.removeFirst()
     }
 
@@ -546,6 +558,7 @@ actor AudioSender {
         droppedSinceSent.removeAll()
         declared.removeAll()
         waitingToSwitch.removeAll()
+        promptPCM = PromptPCM()
         playout.removeAll()
         lastGapAt.removeAll()
         quietTimers.values.forEach { $0.cancel() }
@@ -556,6 +569,7 @@ actor AudioSender {
     /// 刚发出去一包音乐以外的声音：从现在起 `promptEndsAfter` 之内没有下一包，就算放完了。
     private func watchForTheEnd(of type: EasyConnAudio.AudioType) {
         guard let clock, type != .music else { return }
+        ended[type] = nil
         let sent = (packetsSent[type] ?? 0) + 1
         packetsSent[type] = sent
         quietTimers[type]?.cancel()
@@ -580,6 +594,7 @@ actor AudioSender {
             guard !pending.contains(where: { Self.audioType(for: $0.lane) == type }) else { continue }
             declared[type] = nil
             waitingToSwitch[type] = nil
+            if type == .tts { promptPCM = PromptPCM() }
             playout[type] = nil
             ended[type] = nil
             quietTimers.removeValue(forKey: type)?.cancel()
@@ -591,13 +606,23 @@ actor AudioSender {
                 notes?.note("easyconn.audio.quiet", ["type": Self.name(type), "n": "\(count)"])
             }
         }
+        return await stopExpiredPrompts(on: transport)
+    }
+
+    /// 到点时同类还有包排着，等它写成后换新计时；它若被丢弃了，下一次检查仍能收掉旧轨。
+    private func stopExpiredPrompts(on transport: any Transport) async -> Bool {
+        guard !Task.isCancelled else { return false }
         for type in EasyConnAudio.AudioType.allCases {
-            guard let sentWhenQuiet = ended.removeValue(forKey: type) else { continue }
-            guard declared[type] != nil, packetsSent[type] == sentWhenQuiet,
-                !pending.contains(where: { Self.audioType(for: $0.lane) == type })
-            else { continue }
+            guard let sentWhenQuiet = ended[type] else { continue }
+            guard declared[type] != nil, packetsSent[type] == sentWhenQuiet else {
+                ended[type] = nil
+                continue
+            }
+            guard !pending.contains(where: { Self.audioType(for: $0.lane) == type }) else { continue }
+            ended[type] = nil
+            quietTimers.removeValue(forKey: type)?.cancel()
             declared[type] = nil
-            waitingToSwitch[type] = nil
+            if type == .tts { promptPCM = PromptPCM() }
             playout[type] = nil
             await stop([type], on: transport)
             guard !Task.isCancelled else { return false }
@@ -622,7 +647,8 @@ actor AudioSender {
     ///
     /// 每种声音类型第一帧之前先声明（AudioStart，带这一帧的采样率和声道数）。之后这种类型上来的帧：
     /// - 格式和声明的一样：照发。
-    /// - 格式不一样（同一路换了格式，或者走同一种类型的另一路开始响了）：先扣着。连着来够
+    /// - 播报可能只来一块。旧播报还没结束时，按旧轨格式转换后立即送，等结束后才重新选格式。
+    /// - 音乐格式不一样（同一路换了格式，或者走同一种类型的另一路开始响了）：先扣着。连着来够
     ///   `framesBeforeSwitching` 帧、中间没有夹着当前格式的帧，说明原来那一路停了——先 AudioStop 再按新格式
     ///   AudioStart，扣着的几帧接着发。在一版真接收端上不先停就再来一个 AudioStart 时新的一路被拒（实测）；
     ///   播放器不换、声音照旧格式放导致变调是推出来的。
@@ -645,10 +671,23 @@ actor AudioSender {
             return await send(frame, as: type, on: transport)
         }
         if current == format {
+            if type == .tts { promptPCM = PromptPCM() }
             if let skipped = waitingToSwitch.removeValue(forKey: type), let first = skipped.first {
                 noteSkipping(type, first, playing: current)
             }
             return await send(frame, as: type, on: transport)
+        }
+        if type == .tts {
+            // Carbit 的 AudioStop 不是旧队列已排空的确认。立即停、开新格式，旧块可能被当成新格式播放。
+            guard let converted = promptPCM.convert(frame, to: current.sampleRate, channels: current.channels)
+            else {
+                rejectedPrompts += 1
+                noteSkipping(type, frame, playing: current)
+                return true
+            }
+            convertedPrompts += 1
+            guard !converted.payload.isEmpty else { return true }
+            return await send(converted, as: type, on: transport)
         }
         var waiting = waitingToSwitch[type] ?? []
         // 扣着的是第三种格式的：从这一帧重新数。
@@ -706,11 +745,19 @@ actor AudioSender {
         _ frame: AudioFrame, as type: EasyConnAudio.AudioType, on transport: any Transport
     ) async -> Bool {
         let command = EasyConnAudio.dataCommand(for: type)
+        // 音乐头一帧可能含声明和几十块垫音。每一块写完都是可以停止「另一轨」的边界。
+        if type == .music, !ended.isEmpty {
+            guard await stopExpiredPrompts(on: transport) else { return false }
+            guard !isHeld(type), declared[type] == Format(frame) else { return true }
+        }
         for silence in padding(before: frame, as: type) {
             guard (try? await transport.send(EasyConnFraming.business(command, silence))) != nil else {
                 return false
             }
             guard !Task.isCancelled else { return false }
+            if type == .music, !ended.isEmpty {
+                guard await stopExpiredPrompts(on: transport) else { return false }
+            }
             // 发静音的这一会儿里这种类型被叫停了、或者换了格式重新声明：这一帧不跟在后面发。
             guard !isHeld(type), declared[type] == Format(frame) else { return true }
         }

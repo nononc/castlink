@@ -366,6 +366,46 @@ final class CastControllerAudioTests: XCTestCase {
 
     // MARK: 重连与自动连接不打断车机正在放的
 
+    func testAnotherKnownCarNeverInheritsTheFirstCarsRadio() async throws {
+        let world = World(withAudio: true)
+        let first = world.startCar()
+        let other = world.startCar(at: "192.168.43.78")
+        let camper = DiscoveredPeer(
+            id: "192.168.43.78:10930", name: "旅行车", sinkID: world.sink.id, identity: "HU-0002")
+        RememberedCars(store: world.store).used(camper, at: Date(timeIntervalSince1970: 1_800_000_000))
+        var environment = CastEnvironment(
+            runtime: world.runtime, sinks: [world.sink], sources: world.sources, store: world.store,
+            localAddresses: VirtualLocalAddresses([
+                LocalAddress(interfaceName: "en0", address: "192.168.43.20", prefixLength: 24)
+            ]))
+        environment.carListProtocols = [world.sink.id]
+        let controller = CastController(environment)
+        await controller.cast(to: try await discoverCar(world, controller))
+        try await waitUntil("先在第一台车出画面") { isStreaming(await controller.snapshot) }
+        try await world.emitFrame(0)
+        try await emitPacket(world, 0)
+        try await switchCarToRadio(first, afterHearing: 1)
+        try await waitUntil("第一台车正放收音机") { await audio(controller) == .displaced }
+        world.captures.latestCapture?.finish()
+        try await waitUntil("第一台车投屏自然结束") { await controller.snapshot.session == nil }
+        world.directory.withdraw(carServiceID)
+        try await waitUntil("第一台下线") { await controller.snapshot.receivers.rows.isEmpty }
+        world.announceCar(at: "192.168.43.78", huid: camper.identity)
+        try await waitUntil("另一台用过的车自动投上了") {
+            let snapshot = await controller.snapshot
+            return isStreaming(snapshot) && snapshot.session?.peer.identity == camper.identity
+        }
+        XCTAssertEqual(world.notes.notes(about: "cast.start").last?["by"], "auto")
+        let initial = await audio(controller)
+        XCTAssertEqual(initial, .idle, "第一台车的让声不能套给第二台")
+        try await emitPacket(world, 1)
+        try await world.emitFrame(1)
+        try await waitUntil("第二台车收到画面") { await other.recorder.videoCount() > 0 }
+        let state = await audio(controller)
+        XCTAssertNotEqual(state, .displaced)
+        await controller.stopCasting()
+    }
+
     /// 声音被车机切走之后掉线重连：新会话不声明声音，车机正在放的不被打断；快照里仍是「车机在放别的」。
     func testAfterTheCarTookTheSoundAReconnectDoesNotTakeItBack() async throws {
         let world = World(withAudio: true)

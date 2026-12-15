@@ -122,11 +122,12 @@ final class SessionCoordinatorAudioTests: XCTestCase {
         let coordinator = SessionCoordinator()
         let log = Log()
 
-        init() {
+        init(link: VirtualConnectivityMonitor? = nil) {
             // 车机一直拉帧，直到会话被断掉。
             car = VirtualEasyConnCar(pullCount: 1_000_000, reconnectable: true)
             env = RuntimeEnv(
-                clock: clock, random: DeterministicRandom(), fabric: InMemoryFabric(), notes: notes)
+                clock: clock, random: DeterministicRandom(), fabric: InMemoryFabric(),
+                connectivity: link, notes: notes)
             car.start(env: env)
         }
 
@@ -245,6 +246,60 @@ final class SessionCoordinatorAudioTests: XCTestCase {
     }
 
     // MARK: - 声音被车机别的音源占用
+
+    /// 网络断掉的时候编排器丢帧，内容源也可以停解码。这 1.6 秒不是播放器停了 1.6 秒。
+    func testReconnectTimeIsNotASilentMusicInterval() async throws {
+        let rig = Rig()
+        let casting = rig.cast()
+        defer { casting.cancel() }
+        try await rig.streaming(1, "开始投屏")
+        rig.source.emitLoud(1)
+        try await rig.played(1, "最初的音乐")
+        try await rig.focus(.lostPermanently)
+        try await rig.audioLog([.idle, .playing, .displaced], "用户切到收音机")
+        try await rig.dropAndWaitForBackoff()
+        rig.clock.advance(by: .milliseconds(1600))
+        try await rig.streaming(2, "整条会话重建")
+        rig.source.emitLoud(2)
+        try await rig.pictureArrives(mark: 61, "重连后紧跟着来的有声音乐已处理")
+        XCTAssertEqual(rig.returned(), [], "没有听到音乐的机会不能当成音乐自己停过")
+        XCTAssertEqual(rig.log.audio.last, .displaced)
+
+        rig.clock.advance(by: .seconds(1))
+        rig.source.emitLoud(3)
+        try await rig.pictureArrives(mark: 62, "会话内确实静了一秒才又响")
+        try await waitUntil("恢复后音乐写到车机", timeoutSeconds: 10) {
+            await rig.playedIndices().contains(3)
+        }
+        let played = await rig.playedIndices()
+        XCTAssertEqual(played, [1, 3])
+        XCTAssertEqual(rig.returned(), ["by=restart quietMs=1000"])
+        try await rig.stop(casting)
+    }
+
+    func testWaitingForInitialNetworkIsNotASilentMusicInterval() async throws {
+        let link = VirtualConnectivityMonitor(initial: .down)
+        let rig = Rig(link: link)
+        await rig.car.changeAudioFocus(.lostPermanently)
+        let casting = rig.cast(audioDisplaced: true)
+        defer { casting.cancel() }
+        try await waitUntil("已开始等网", timeoutSeconds: 10) { link.subscriberCount > 0 }
+        rig.clock.advance(by: .seconds(4))
+        link.set(.up)
+        try await rig.streaming(1, "入网后首连")
+        rig.source.emitLoud(1)
+        try await rig.pictureArrives(mark: 71, "第一包音乐已经处理")
+        XCTAssertEqual(rig.returned(), [])
+        XCTAssertEqual(rig.log.audio.last, .displaced)
+        await rig.coordinator.resumeAudio()
+        rig.source.emitLoud(2)
+        try await waitUntil("用户要求恢复照常生效", timeoutSeconds: 10) {
+            await rig.playedIndices().contains(2)
+        }
+        let played = await rig.playedIndices()
+        XCTAssertEqual(played, [2])
+        try await rig.stop(casting)
+    }
 
     /// 车机切到收音机之后掉线、自动重连：新会话不声明声音，收音机不被打断，往上报的仍是「被占用」。
     /// 编排器收到恢复触发（`resumeAudio()`）才重新出声。

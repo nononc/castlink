@@ -849,9 +849,9 @@ public actor CastController {
     private var shortcutProbeRounds = 0
     private var awaitRounds = 0
 
-    /// 上一次投屏不是用户停的，而且结束时声音正被接收端别的音源占着。接下来要是自动连上（不是用户的动作），
+    /// 上一次投屏不是用户停的，而且结束时声音正被接收端别的音源占着。接下来要是自动连上同一台，
     /// 那一次也先不出声：一声明声音就会把车机正在放的打断。下一次投屏一开始（不管是谁发起的）就清掉。
-    private var audioDisplacedAtLastEnding: (at: Instant, wall: Date)?
+    private var audioDisplacedAtLastEnding: (car: String, at: Instant, wall: Date)?
     /// 「上一次结束时声音被车机别的音源占着」这份记忆管多久：只管紧接着的那一次自动连上（Wi‑Fi 闪了一下、
     /// 车机重启了投屏应用）。过了这么久再自动连上的——熄火之后第二天上车——从有声开始：用户不可能猜到没声音
     /// 是因为昨天切过一次收音机。
@@ -960,9 +960,22 @@ public actor CastController {
         autoConnectHeldOffFor = (receiver, why, environment.runtime.clock.now(), environment.wallClock())
     }
 
-    /// 上一次结束时声音被占着，而且就是刚才的事。两只钟都看：程序的钟（手机睡着时不走）和墙上的钟。
-    private func audioWasDisplacedJustNow() -> Bool {
-        guard let ended = audioDisplacedAtLastEnding else { return false }
+    /// 两台车的热点地址可以相同；没有稳定编号时也不能靠同协议的共用设置键认车。
+    private func rememberDisplacement(of session: ActiveSession) {
+        let peer = session.standsIn?.awaited ?? session.progress.peer
+        guard session.audio.snapshot == .displaced, let identity = peer.identity, !identity.isEmpty else {
+            audioDisplacedAtLastEnding = nil
+            return
+        }
+        let key = ReceiverInterfaceSize.key(sinkID: peer.sinkID.raw, identity: identity)
+        audioDisplacedAtLastEnding = (key, environment.runtime.clock.now(), environment.wallClock())
+    }
+
+    /// 这台车上一次结束时声音被占着，而且就是刚才的事。两只钟都看：程序的钟（手机睡着时不走）和墙上的钟。
+    private func audioWasDisplacedJustNow(on peer: DiscoveredPeer) -> Bool {
+        guard let ended = audioDisplacedAtLastEnding,
+            ended.car == ReceiverInterfaceSize.key(sinkID: peer.sinkID.raw, identity: peer.identity)
+        else { return false }
         let limit = Self.displacedAudioMemory.nanos
         let byClock = environment.runtime.clock.now().nanos &- ended.at.nanos
         let byWall = environment.wallClock().timeIntervalSince(ended.wall) * 1_000_000_000
@@ -4114,10 +4127,6 @@ public actor CastController {
             // 蓝牙一键开投：手机此刻连着的网络都不算，要等它连上车机的那一个。
             environment.runtime.connectivity?.castAwaitsNewNetwork()
         }
-        // 自动连上的这一次，声音先不先停着看上一次是怎么结束的。这份记忆只管紧接着的这一次开始：
-        // 用户自己点的投屏不带着它，而且把它清掉（之后他停了、车机再出现自动连上，照常出声）。
-        let inheritsDisplacedAudio = automatic && audioWasDisplacedJustNow()
-        audioDisplacedAtLastEnding = nil
         formatRestarts = 0
         fellBehindInThisCast = false
         nextSessionNumber += 1
@@ -4138,6 +4147,10 @@ public actor CastController {
             : nil
         // 带热点起投的临时行没有编号；首握手仍应核对点选的那台车曾经确认过的编号。
         let stand = given ?? standInOnItsOwnRow(knownAs ?? peer, keepsWaiting: !automatic)
+        // 只管紧接着的一次自动投同一台。换车、用户手动投都会清掉这份记忆。
+        let inheritsDisplacedAudio =
+            automatic && audioWasDisplacedJustNow(on: stand?.awaited ?? knownAs ?? peer)
+        audioDisplacedAtLastEnding = nil
         // 这一遍的声音经不经投屏走，照这一刻的「投屏时传输声音」：投着的时候再拨，下一次开投才读到。
         run(
             option, to: peer, via: sink, number: nextSessionNumber,
@@ -5638,9 +5651,7 @@ public actor CastController {
         // 是「这一台不自动连」里存下来的那两种）：记录里看这一次的 `cast.end cause=receiverAskedToStop`。
         if cause == .receiverAskedToStop { disconnectedByHand(.receiverAskedToStop) }
         // 不是用户停的。结束时声音正被接收端别的音源占着的话记下来：接下来要是自动连上，那一次也先不出声。
-        audioDisplacedAtLastEnding =
-            session.audio.snapshot == .displaced
-            ? (environment.runtime.clock.now(), environment.wallClock()) : nil
+        rememberDisplacement(of: session)
         // 没成的：该不该隔一会儿自动再试。不是没成的收场（车机自己要求停、等它等到了期限……）碰上自动再试的
         // 那一轮还在：那一轮到此为止。
         if case .failed(let failure) = cause {
@@ -6269,9 +6280,7 @@ public actor CastController {
     private func decideTheReceiverDidNotReturn(_ session: ActiveSession) -> Int? {
         guard session.firsts.hasSeenPicture else { return nil }
         // 结束时声音正被接收端别的音源占着的话记下来：接下来要是自动连上，那一次也先不出声（不是用户停的）。
-        audioDisplacedAtLastEnding =
-            session.audio.snapshot == .displaced
-            ? (environment.runtime.clock.now(), environment.wallClock()) : nil
+        rememberDisplacement(of: session)
         intent += 1
         // 上面那一句把在它之前占的位都作废了，排着队等着开投的那一台跟着清掉。等着的那一台出现时控制器当场占了位
         // （`claim`）、它另起的那个任务还没轮到，这一步正好插在中间的话，那个任务醒来看到自己作废就走了，没人

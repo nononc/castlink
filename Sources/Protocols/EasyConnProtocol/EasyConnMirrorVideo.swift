@@ -65,6 +65,8 @@ public enum EasyConnMirrorVideo {
         public var problem: KeyframeProblem?
         /// 这一帧的第一个画面单元是哪一种片（没有画面单元、或者片头读不出，是 nil）。只给诊断用。
         public var slice: H264SliceKind?
+        /// 首个画面单元是否为 NAL 5。I 片不一定是 IDR；没有可识别的画面单元为 nil。
+        public var firstPictureIsIDR: Bool?
         /// 这一帧里只有参数集、没有画面（去掉定界符和增强信息之后）。车载界面的手机除了开头，流中途也会
         /// 单独交这么一个单元（个数是记录里读到的：74 条流里 72 条不带画面的单元数为 `2 × 关键帧数 − 1`，
         /// 开流一份、之后每多一个关键帧多两份；先后怎么排没有记录能证），源还把它标成关键帧。它不是能起解的一帧：
@@ -74,12 +76,14 @@ public enum EasyConnMirrorVideo {
         public init(
             frame: Data, parameterSets: ParameterSets?, problem: KeyframeProblem?,
             slice: H264SliceKind? = nil,
+            firstPictureIsIDR: Bool? = nil,
             parameterSetsOnly: Bool = false
         ) {
             self.frame = frame
             self.parameterSets = parameterSets
             self.problem = problem
             self.slice = slice
+            self.firstPictureIsIDR = firstPictureIsIDR
             self.parameterSetsOnly = parameterSetsOnly
         }
     }
@@ -128,7 +132,7 @@ public enum EasyConnMirrorVideo {
         var sequence: [Range<Data.Index>] = []
         var picture: [Range<Data.Index>] = []
         var rest: [Range<Data.Index>] = []  // 参数集以外的
-        var hasPicture = false
+        var firstPictureIsIDR: Bool?
         var slice: H264SliceKind?
         // 这一帧是不是已经是线上的样子——没有要去掉的单元，每个起始码都是四字节、紧挨着上一个单元
         // （开头没有多余的字节）。是的话，单元的先后也不用动时，出来的和进去的一字节不差，原样交出去，
@@ -147,9 +151,9 @@ public enum EasyConnMirrorVideo {
             case 7: sequence.append(range)
             case 8: picture.append(range)
             default:
-                if (1...5).contains(type) {
-                    if !hasPicture { slice = H264SliceKind.of(annexB[range]) }
-                    hasPicture = true
+                if firstPictureIsIDR == nil, (1...5).contains(type) {
+                    firstPictureIsIDR = type == 5
+                    slice = H264SliceKind.of(annexB[range])
                 }
                 rest.append(range)
             }
@@ -165,6 +169,7 @@ public enum EasyConnMirrorVideo {
         func result(_ frame: Data, problem: KeyframeProblem? = nil) -> Prepared {
             Prepared(
                 frame: frame, parameterSets: parameterSets, problem: problem, slice: slice,
+                firstPictureIsIDR: firstPictureIsIDR,
                 parameterSetsOnly: rest.isEmpty && !kept.isEmpty)
         }
         /// 各单元前面各加一个四字节起始码，连成一帧。只在这里拷一遍。
@@ -179,7 +184,9 @@ public enum EasyConnMirrorVideo {
         func here(_ ranges: [Range<Data.Index>]) -> [Data] { ranges.map { annexB[$0] } }
 
         // 增量帧，或者里面没有画面（只有参数集，或者认不出是什么）：各单元照原来的先后。
-        guard keyframe, hasPicture else { return result(alreadyWire ? annexB : joined(here(kept))) }
+        guard keyframe, firstPictureIsIDR != nil else {
+            return result(alreadyWire ? annexB : joined(here(kept)))
+        }
 
         guard let lead = known.sequence.first else {
             return result(alreadyWire ? annexB : joined(here(kept)), problem: .noParameterSets)

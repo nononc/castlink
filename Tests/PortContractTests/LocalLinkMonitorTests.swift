@@ -317,6 +317,24 @@ final class LocalLinkMonitorTests: XCTestCase {
 
     private static let car = TransportEndpoint(host: "192.168.1.1", port: 10930)
 
+    func testOverlappingNetworksPickTheMostSpecificLivePrefixBeforeWatching() {
+        let broad = LocalAddress(interfaceName: "bridge100", address: "192.168.1.30", prefixLength: 24)
+        let narrow = LocalAddress(interfaceName: "en0", address: "192.168.1.2", prefixLength: 28)
+        for waitingForNetwork in [false, true] {
+            let world = World([broad, narrow])
+            defer { world.monitor.stop() }
+            if waitingForNetwork {
+                world.monitor.castAwaitsNewNetwork()
+                XCTAssertTrue(world.monitor.castFoundItsReceiverOnThePresentNetwork(Self.car))
+            } else {
+                world.monitor.castUses(Self.car)
+            }
+            XCTAssertEqual(world.scopedStory.last(where: { $0.hasPrefix("scope=") }), "scope=en0")
+            world.addresses.set([broad])
+            XCTAssertEqual(world.monitor.isPresentNow(), false, "已经认定的那张网掉了，网桥不顶替")
+        }
+    }
+
     /// 手机同时开着个人热点并连着车机热点投屏时，若 Wi‑Fi 断开但网桥仍带着地址，
     /// 不按网段过滤会漏报断网。说了接收端在哪个地址之后只看和它同一个网段的那块网卡：Wi‑Fi 掉了照样报断，回来立刻报通。
     func testDuringACastTheHotspotBridgeDoesNotStandInForTheWiFiTheReceiverIsOn() async {

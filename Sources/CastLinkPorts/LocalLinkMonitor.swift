@@ -66,9 +66,9 @@ public final class LocalLinkMonitor: ConnectivityMonitor, @unchecked Sendable {
         /// 没有在投的，或者说不出接收端的地址：哪一块本地网卡带着地址都算通。
         case any
         /// 知道接收端的地址，还没见到和它同一个网段的网卡：先照 `any` 判，见到了就认定那一块。
-        case seeking(peer: UInt32)
+        case seeking(peer: String)
         /// 认定了（`peer` 是当时给的地址）：只看这一块网卡。
-        case interface(String, peer: UInt32)
+        case interface(String, peer: String)
         /// 在等一个新的网络（`castAwaitsNewNetwork()`）：`old` 是开始等的那一刻就有的地址，都不算；`dropped`
         /// 是那之后见过空着的网卡——它们再带上地址（哪怕和原来一样）算新的。等到了就认定那一块（`joined`）。
         case awaitingNew(old: Set<LocalAddress>, dropped: Set<String>)
@@ -109,6 +109,16 @@ public final class LocalLinkMonitor: ConnectivityMonitor, @unchecked Sendable {
     }
 
     public func current() -> LinkConnectivity { broadcast.current ?? .down }
+
+    public var castInterfaceName: String? {
+        serial.withLock {
+            guard !stopped else { return nil }
+            switch scope {
+            case .interface(let name, _), .joined(let name): return name
+            case .any, .seeking, .awaitingNew: return nil
+            }
+        }
+    }
 
     public func castUses(_ endpoint: TransportEndpoint?) {
         let peer = endpoint.flatMap { Self.ipv4(ofHostIn: $0) }
@@ -170,7 +180,7 @@ public final class LocalLinkMonitor: ConnectivityMonitor, @unchecked Sendable {
         let found = serial.withLock { () -> Bool in
             guard !stopped, case .awaitingNew = scope else { return false }
             let local = Self.localNetworks(in: addresses.currentAddresses())
-            guard let card = local.first(where: { Self.subnet(of: $0, contains: peer) }) else { return false }
+            guard let card = LocalAddress.matching(peer, among: local) else { return false }
             // 认定和它同网段的那一块。`why=present`：不是等来的，是本来就连着的。
             scope = .interface(card.interfaceName, peer: peer)
             notes?.note("link.scope", ["via": card.interfaceName, "why": "present"])
@@ -298,7 +308,7 @@ public final class LocalLinkMonitor: ConnectivityMonitor, @unchecked Sendable {
         case .any:
             return local
         case .seeking(let peer):
-            guard let found = local.first(where: { Self.subnet(of: $0, contains: peer) }) else {
+            guard let found = LocalAddress.matching(peer, among: local) else {
                 return local
             }
             scope = .interface(found.interfaceName, peer: peer)
@@ -330,7 +340,7 @@ public final class LocalLinkMonitor: ConnectivityMonitor, @unchecked Sendable {
         case .any:
             return local
         case .seeking(let peer):
-            guard let found = local.first(where: { Self.subnet(of: $0, contains: peer) }) else {
+            guard let found = LocalAddress.matching(peer, among: local) else {
                 return local
             }
             return local.filter { $0.interfaceName == found.interfaceName }
@@ -345,31 +355,11 @@ public final class LocalLinkMonitor: ConnectivityMonitor, @unchecked Sendable {
         }
     }
 
-    private static func subnet(of local: LocalAddress, contains peer: UInt32) -> Bool {
-        guard (1...32).contains(local.prefixLength), let own = ipv4(local.address) else { return false }
-        let mask = UInt32.max << UInt32(32 - local.prefixLength)
-        return own & mask == peer & mask
-    }
-
-    /// 端点里的主机要是点分十进制的 IPv4 地址，写成一个数；主机名、IPv6、不是「主机:端口」的都是 nil。
-    private static func ipv4(ofHostIn endpoint: TransportEndpoint) -> UInt32? {
+    /// 只取端点里的合法点分十进制 IPv4；主机名、IPv6、不是「主机:端口」的都是 nil。
+    private static func ipv4(ofHostIn endpoint: TransportEndpoint) -> String? {
         guard let colon = endpoint.id.lastIndex(of: ":") else { return nil }
-        return ipv4(String(endpoint.id[..<colon]))
-    }
-
-    /// 四段、每段是 0…255 的十进制数，除了单独一个 0 之外不以 0 开头（`010` 有的地方当八进制读）。别的写法
-    /// 不认——认不出的照旧哪一块网卡都算，不会更糟。
-    private static func ipv4(_ text: String) -> UInt32? {
-        let parts = text.split(separator: ".", omittingEmptySubsequences: false)
-        guard parts.count == 4 else { return nil }
-        var bits: UInt32 = 0
-        for part in parts {
-            guard (1...3).contains(part.count), part.utf8.allSatisfy({ (48...57).contains($0) }),
-                part.count == 1 || part.first != "0", let octet = UInt8(part)
-            else { return nil }
-            bits = bits << 8 | UInt32(octet)
-        }
-        return bits
+        let host = String(endpoint.id[..<colon])
+        return LocalAddress.ipv4(host) == nil ? nil : host
     }
 
     private static func names(_ addresses: [LocalAddress]) -> String {

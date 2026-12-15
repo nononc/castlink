@@ -37,7 +37,10 @@ final class EasyConnMirrorVideoTests: XCTestCase {
         let frame = unit([sps, pps, idr])
         let prepared = Video.prepare(annexB: frame, keyframe: true, remembered: nil)
         XCTAssertEqual(
-            prepared, Prepared(frame: frame, parameterSets: remembered, problem: nil, slice: .intra))
+            prepared,
+            Prepared(
+                frame: frame, parameterSets: remembered, problem: nil, slice: .intra, firstPictureIsIDR: true)
+        )
         XCTAssertEqual(prepared.frame, Video.wireFrame(annexB: frame))
     }
 
@@ -56,10 +59,15 @@ final class EasyConnMirrorVideoTests: XCTestCase {
             annexB: unit([delimiter, slice]), keyframe: false, remembered: remembered)
         XCTAssertEqual(
             prepared,
-            Prepared(frame: unit([slice]), parameterSets: remembered, problem: nil, slice: .predicted))
+            Prepared(
+                frame: unit([slice]), parameterSets: remembered, problem: nil, slice: .predicted,
+                firstPictureIsIDR: false))
         let bare = Video.prepare(annexB: unit([slice]), keyframe: false, remembered: nil)
         XCTAssertEqual(
-            bare, Prepared(frame: unit([slice]), parameterSets: nil, problem: nil, slice: .predicted))
+            bare,
+            Prepared(
+                frame: unit([slice]), parameterSets: nil, problem: nil, slice: .predicted,
+                firstPictureIsIDR: false))
 
         let refresh = Video.prepare(annexB: unit([idr]), keyframe: false, remembered: remembered)
         XCTAssertEqual(refresh.frame, unit([idr]), "不补参数集")
@@ -76,7 +84,9 @@ final class EasyConnMirrorVideoTests: XCTestCase {
         let prepared = Video.prepare(annexB: unit([idr]), keyframe: true, remembered: remembered)
         XCTAssertEqual(
             prepared,
-            Prepared(frame: unit([sps, pps, idr]), parameterSets: remembered, problem: nil, slice: .intra))
+            Prepared(
+                frame: unit([sps, pps, idr]), parameterSets: remembered, problem: nil, slice: .intra,
+                firstPictureIsIDR: true))
     }
 
     /// 没有可补的：帧照原样（和以前一样发出去），说明原因。
@@ -84,13 +94,17 @@ final class EasyConnMirrorVideoTests: XCTestCase {
         let prepared = Video.prepare(annexB: unit([delimiter, idr]), keyframe: true, remembered: nil)
         XCTAssertEqual(
             prepared,
-            Prepared(frame: unit([idr]), parameterSets: nil, problem: .noParameterSets, slice: .intra))
+            Prepared(
+                frame: unit([idr]), parameterSets: nil, problem: .noParameterSets, slice: .intra,
+                firstPictureIsIDR: true))
         // 只记着图像参数集、没有序列参数集，也补不了。
         let onlyPicture = Sets(sequence: [], picture: [pps])
         let half = Video.prepare(annexB: unit([idr]), keyframe: true, remembered: onlyPicture)
         XCTAssertEqual(
             half,
-            Prepared(frame: unit([idr]), parameterSets: onlyPicture, problem: .noParameterSets, slice: .intra)
+            Prepared(
+                frame: unit([idr]), parameterSets: onlyPicture, problem: .noParameterSets, slice: .intra,
+                firstPictureIsIDR: true)
         )
     }
 
@@ -218,7 +232,7 @@ final class EasyConnMirrorVideoTests: XCTestCase {
             Video.prepare(annexB: unit([idr]), keyframe: true, remembered: odd),
             Prepared(
                 frame: unit([oddSequence, pps, idr]), parameterSets: odd, problem: .unsupportedProfile(88),
-                slice: .intra))
+                slice: .intra, firstPictureIsIDR: true))
         // 短到没有档次那个字节的序列参数集。
         let stub = Video.prepare(annexB: unit([Data([0x67]), pps, idr]), keyframe: true, remembered: nil)
         XCTAssertEqual(stub.problem, .unsupportedProfile(-1))
@@ -273,6 +287,9 @@ final class EasyConnMirrorVideoTests: XCTestCase {
         XCTAssertEqual(kind([bidirectional]), .bidirectional)
         XCTAssertEqual(kind([bidirectionalAll]), .bidirectional)
         XCTAssertEqual(kind([intraSlice]), .intra)
+        XCTAssertEqual(
+            Video.prepare(annexB: unit([intraSlice]), keyframe: true, remembered: remembered)
+                .firstPictureIsIDR, false)
         XCTAssertEqual(kind([sps, pps, idr], keyframe: true), .intra, "即时刷新图像：slice_type 7")
         XCTAssertEqual(kind([delimiter, bidirectional, predictedSlice]), .bidirectional, "看第一个画面单元")
         XCTAssertNil(kind([sps, pps], keyframe: true))
@@ -390,6 +407,8 @@ final class EasyConnMirrorVideoTests: XCTestCase {
         func made(_ units: [Data], problem: Video.KeyframeProblem? = nil) -> Prepared {
             Prepared(
                 frame: unit(units), parameterSets: sets, problem: problem, slice: kind,
+                firstPictureIsIDR: all.compactMap(\.first).map { $0 & 0x1F }.first { (1...5).contains($0) }
+                    .map { $0 == 5 },
                 parameterSetsOnly: !kept.isEmpty
                     && kept.allSatisfy { [7, 8].contains(($0.first ?? 0) & 0x1F) })
         }

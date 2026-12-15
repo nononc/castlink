@@ -44,6 +44,16 @@ final class EasyConnPromptEndTests: XCTestCase {
             waiting.forEach { $0.resume() }
         }
 
+        var prompts: [Data] {
+            lock.withLock { frames }.compactMap { data in
+                var buffer = data
+                guard let packet = try? EasyConnFraming.next(&buffer, business: true),
+                    packet.command == EasyConnAudio.dataCommand(for: .tts)
+                else { return nil }
+                return packet.body
+            }
+        }
+
         /// 发出去的东西念成一行一件：「开始 播报」「停 播报」「播报 7」（数据包，7 是载荷的第一个字节；
         /// 全是 0 的记「播报 静音」）。
         var story: [String] {
@@ -190,6 +200,156 @@ final class EasyConnPromptEndTests: XCTestCase {
         try await Task.sleep(nanoseconds: 20_000_000)
         XCTAssertEqual(rig.wire.story, ["开始 音乐", "音乐 1"])
         XCTAssertEqual(rig.clock.pendingCount, 0, "没有为音乐挂定时器")
+        await rig.sender.close()
+    }
+
+    /// 车机播报队列里的字节没有各自的格式。旧块还没播完时，不能换轨让旧块照新格式解释，
+    /// 也不能等同类凑够五块才发（短提示就一块）。用后来的音乐包作屏障，确保发送器处理完了。
+    func testShortPromptChangesFormatWithoutDroppingAudioOrReplacingTheLiveTrack() async throws {
+        for count in [1, 4, 5] {
+            for returnsToOld in [false, true] {
+                let rig = await Rig()
+                await rig.sender.enqueue(rig.prompt(1))
+                await rig.watching(since: 0, "先在车机上开 48 kHz 单声道播报")
+                rig.clock.advance(by: .milliseconds(200))
+                for _ in 0..<count {
+                    let next = AudioFrame(
+                        encoding: .pcm, payload: Data(repeating: 11, count: 960), ptsNanos: 0,
+                        sampleRate: 24000, channels: 1, lane: .alternate)
+                    await rig.sender.enqueue(next)
+                }
+                if returnsToOld { await rig.sender.enqueue(rig.prompt(3)) }
+                await rig.sender.enqueue(rig.music(99))
+                let wire = rig.wire
+                try await waitUntil("新播报之后的音乐也发完了") { wire.story.last == "音乐 99" }
+                let expected: [UInt8] = [1] + Array(repeating: 11, count: count) + (returnsToOld ? [3] : [])
+                XCTAssertEqual(wire.prompts.compactMap(\.first), expected)
+                XCTAssertEqual(
+                    wire.prompts.map(\.count), Array(repeating: 1920, count: expected.count),
+                    "每个新块也应按已声明的 48 kHz 单声道播放 20 ms")
+                XCTAssertEqual(wire.story.filter { $0 == "开始 播报" }.count, 1)
+                XCTAssertFalse(wire.story.contains("停 播报"))
+                rig.clock.advance(by: .seconds(1))
+                try await rig.noted("easyconn.audio.ended", 1, "最后一块确实播完后再停")
+                XCTAssertEqual(wire.story.filter { $0 == "停 播报" }.count, 1)
+                await rig.sender.close()
+            }
+        }
+    }
+
+    func testExpiredPromptStopsAtTheNextWriteBoundaryEvenWithMusicBacklogged() async throws {
+        let rig = await Rig()
+        await rig.sender.enqueue(rig.prompt(1))
+        await rig.watching(since: 0, "播报已写完")
+        await rig.sender.enqueue(rig.music(2))
+        try await rig.said(["开始 播报", "播报 1", "开始 音乐", "音乐 2"], "两轨都在播")
+        let wire = rig.wire
+        wire.stall()
+        defer { wire.release() }
+        await rig.sender.enqueue(rig.music(3))
+        try await waitUntil("音乐 3 在途") { wire.parkedCount == 1 }
+        for mark in UInt8(4)...12 { await rig.sender.enqueue(rig.music(mark)) }
+        rig.clock.advance(by: .seconds(1))
+        // 到点的真实回调需进 actor；同步重放同一个序号，保证放行前已处理到期，不靠睡眠。
+        await rig.sender.wentQuiet(.tts, after: 1)
+        XCTAssertEqual(wire.parkedCount, 1, "不能另起并发写把停止插到在途包前面")
+        wire.release()
+        try await waitUntil("积压音乐和停止都已上线") {
+            wire.story.contains("停 播报") && wire.story.contains("音乐 12")
+        }
+        XCTAssertEqual(
+            wire.story,
+            ["开始 播报", "播报 1", "开始 音乐", "音乐 2", "音乐 3", "停 播报"]
+                + (4...12).map { "音乐 \($0)" })
+        await rig.sender.close()
+    }
+
+    func testShortPromptKeepsSignedStereoLevelAndDurationAcrossUnevenPackets() async throws {
+        let rig = await Rig()
+        // 旧播报 44.1 kHz 双声道。新句 48 kHz 单声道，每块独立取整会丢样本。
+        await rig.sender.enqueue(
+            AudioFrame(
+                encoding: .pcm, payload: Data(count: 882 * 4), ptsNanos: 0,
+                sampleRate: 44100, channels: 2, lane: .alternate))
+        await rig.watching(since: 0, "车机按 44.1 kHz 双声道播放")
+        for frames in [151, 151, 151, 27] {
+            await rig.sender.enqueue(
+                AudioFrame(
+                    encoding: .pcm, payload: Data(repeating: 0xE7, count: frames * 2), ptsNanos: 0,
+                    sampleRate: 48000, channels: 1, lane: .alternate))
+        }
+        await rig.sender.enqueue(rig.music(9))
+        let wire = rig.wire
+        try await waitUntil("音乐在新句之后上线") { wire.story.last == "音乐 9" }
+        XCTAssertEqual(
+            wire.prompts.dropFirst().reduce(into: Data()) { $0.append($1) },
+            Data(repeating: 0xE7, count: 441 * 4), "10 ms，两个声道都是原来的负值")
+        await rig.sender.close()
+    }
+
+    func testShortStereoPromptIsMixedForTheLiveTrackOnlyUntilItEnds() async throws {
+        let rig = await Rig()
+        await rig.sender.enqueue(
+            AudioFrame(
+                encoding: .pcm, payload: Data(count: 960), ptsNanos: 0,
+                sampleRate: 24000, channels: 1, lane: .alternate))
+        await rig.watching(since: 0, "旧轨 24 kHz 单声道")
+        // 左 16384、右 -8192，平均为 4096。每个声道各有 960 个样本。
+        var stereo = Data()
+        for _ in 0..<960 { stereo.append(contentsOf: [0, 0x40, 0, 0xE0]) }
+        let next = AudioFrame(
+            encoding: .pcm, payload: stereo, ptsNanos: 0, sampleRate: 48000, channels: 2, lane: .alternate)
+        await rig.sender.enqueue(next)
+        await rig.sender.enqueue(rig.music(8))
+        let wire = rig.wire
+        try await waitUntil("两句之后的音乐") { wire.story.last == "音乐 8" }
+        var mono = Data()
+        for _ in 0..<480 { mono.append(contentsOf: [0, 0x10]) }
+        XCTAssertEqual(wire.prompts, [Data(count: 960), mono])
+        rig.clock.advance(by: .seconds(1))
+        try await rig.noted("easyconn.audio.ended", 1, "旧轨结束")
+        await rig.sender.enqueue(next)
+        await rig.sender.enqueue(rig.music(9))
+        try await waitUntil("新开轨道之后的音乐") { wire.story.last == "音乐 9" }
+        XCTAssertEqual(wire.prompts.last, stereo, "旧轨已结束，新的一句按自己原本的格式送")
+        await rig.sender.close()
+    }
+
+    func testExpiredPromptDoesNotWaitForAllTheNewMusicPadding() async throws {
+        let rig = await Rig(cushion: .standard)
+        await rig.sender.enqueue(rig.prompt(1))
+        await rig.watching(since: 0, "播报最后一包已经写完")
+        let wire = rig.wire
+        wire.stall()
+        defer { wire.release() }
+        await rig.sender.enqueue(rig.music(3))
+        try await waitUntil("音乐声明在途") { wire.parkedCount == 1 }
+        rig.clock.advance(by: .seconds(1))
+        await rig.sender.wentQuiet(.tts, after: 1)
+        wire.release()
+        try await waitUntil("停止和音乐都发了") {
+            wire.story.contains("停 播报") && wire.story.contains("音乐 3")
+        }
+        let story = wire.story
+        let music = try XCTUnwrap(story.firstIndex(of: "开始 音乐"))
+        XCTAssertEqual(Array(story.dropFirst(music).prefix(3)), ["开始 音乐", "停 播报", "音乐 静音"])
+        await rig.sender.close()
+    }
+
+    func testAQueuedNewPromptSurvivesItsPredecessorsTimeoutWhileMusicIsInFlight() async throws {
+        let rig = await Rig()
+        await rig.sender.enqueue(rig.prompt(1))
+        await rig.watching(since: 0, "第一句已写完")
+        let wire = rig.wire
+        wire.stall()
+        defer { wire.release() }
+        await rig.sender.enqueue(rig.music(3))
+        try await waitUntil("音乐在途") { wire.parkedCount == 1 }
+        await rig.sender.enqueue(rig.prompt(2))
+        await rig.sender.wentQuiet(.tts, after: 1)
+        wire.release()
+        await rig.watching(since: 1, "新句写完重新计时")
+        XCTAssertEqual(wire.story, ["开始 播报", "播报 1", "开始 音乐", "音乐 3", "播报 2"])
         await rig.sender.close()
     }
 
