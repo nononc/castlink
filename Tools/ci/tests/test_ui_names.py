@@ -137,13 +137,13 @@ class UINamesTests(unittest.TestCase):
             [sys.executable, str(CI / "ui-names.py")], capture_output=True, text=True, env=env, check=False)
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
 
-    def test_the_protocol_name_shown_in_settings_is_not_listed_and_the_other_names_still_are(self):
-        # 设置的「投屏协议」一栏用 EasyConn 作第一种协议的名字；另一种车机协议只写简写，全名照旧拦。
+    def test_the_protocol_names_shown_in_settings_are_not_listed_and_the_other_names_still_are(self):
+        # 设置的「投屏协议」一栏用 EasyConn、CarLife 作两种车机协议的名字；名单上其余的名字照旧拦。
         shutil.copy(CI / "ui-names.txt", self.root / "Tools/ci/ui-names.txt")
         self.screen('    let a = "EasyConn"', '    let b = "CarLife 车机"', '    let c = "亿连车机"', '    let d = "carplay 界面"')
         code, found, _ = self.check()
         self.assertEqual(code, 1, found)
-        self.assertEqual([line.split(":")[1] for line in found], ["3", "4", "5"], found)
+        self.assertEqual([line.split(":")[1] for line in found], ["4", "5"], found)
 
 
 if __name__ == "__main__":

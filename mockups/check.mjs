@@ -536,9 +536,9 @@ try {
   const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const nameRes = uiNames.map((n) => [n, /[A-Za-z]/.test(n) ? new RegExp(`(?<![A-Za-z])${escapeRe(n)}(?![A-Za-z])`, 'i') : new RegExp(escapeRe(n))]);
   const namesIn = (t) => nameRes.filter(([, re]) => re.test(t)).map(([n]) => n);
-  // 设置的「投屏协议」一栏用 EasyConn 作第一种协议的名字，所以它不在名单里；名单上其余的照旧拦
-  const stillCaught = ['亿连车机', 'CarLife 车机', 'carplay', '百度地图', 'Baidu Maps'].filter((t) => namesIn(t).length === 0);
-  check(namesIn('EasyConn：车机上的投屏应用（默认）。').length === 0 && stillCaught.length === 0, '协议名 EasyConn 不算第三方名称；名单上其余的名字照旧拦得住', `没拦住：${stillCaught.join('、')}；EasyConn 被拦：${namesIn('EasyConn').join('、')}`);
+  // 设置的「投屏协议」一栏用 EasyConn、CarLife 作两种车机协议的名字，所以它们不在名单里；名单上其余的照旧拦
+  const stillCaught = ['亿连车机', 'carplay', '百度地图', 'Baidu Maps'].filter((t) => namesIn(t).length === 0);
+  check(namesIn('EasyConn：车机上的投屏应用（默认）。CarLife：另一种车机投屏应用').length === 0 && stillCaught.length === 0, '协议名 EasyConn、CarLife 不算第三方名称；名单上其余的名字照旧拦得住', `没拦住：${stillCaught.join('、')}；协议名被拦：${namesIn('EasyConn CarLife').join('、')}`);
   // 仿真面板里接口快照的 JSON 是内部数据（和诊断导出一样，含内核写死的 CarLife 条目名），不算界面；
   // 其余可见文字里，引号里的全小写标识与点分标识（easyconn.reverse、carplay.loopback）是代码标识符
   const withoutIdentifiers = (t) => t.replace(/"[a-z0-9._:\-]+"/g, '""').replace(/(?<![A-Za-z0-9])[a-z0-9_]+(?:[.:][a-z0-9_]+)+/g, '');
@@ -1087,9 +1087,9 @@ try {
   const protoRow = `#ios [data-act="push"][data-id="protocol"]`;
   check((await page.eval(`[document.querySelector('#ios .content .row')?.dataset.id, document.querySelector(${JSON.stringify(protoRow)} + ' .trail')?.innerText.trim()].join(' ')`)) === 'protocol EasyConn', '设置最上面是「投屏协议」，默认 EasyConn', String(await page.eval(`document.querySelector(${JSON.stringify(protoRow)})?.outerHTML.slice(0, 300)`)));
   await click(protoRow, '「投屏协议」');
-  check((await page.eval(`[...document.querySelectorAll('#ios [data-act="protocol"]')].map((b) => b.innerText.trim()).join(',')`)) === 'EasyConn,CL,浏览器', '下拉三项：EasyConn、CL、浏览器（第一种写协议名，另一种车机协议只写简写）');
+  check((await page.eval(`[...document.querySelectorAll('#ios [data-act="protocol"]')].map((b) => b.innerText.trim()).join(',')`)) === 'EasyConn,CarLife,浏览器', '下拉三项：EasyConn、CarLife、浏览器（两种车机协议都写协议名）');
   const tick = await page.eval(`JSON.stringify([...document.querySelectorAll('#ios [data-act="protocol"]')].map((b) => { const s = b.querySelector('.trail svg'); return s ? Math.round(s.getBoundingClientRect().width) : 0; }))`);
-  check(/^\[[1-9]\d*,0,0\]$/.test(tick) && (await text()).includes('CL：另一种车机投屏应用'), '选中的那一项有看得见的对勾（量了大小），页脚说清三项各是什么', tick);
+  check(/^\[[1-9]\d*,0,0\]$/.test(tick) && (await text()).includes('CarLife：另一种车机投屏应用'), '选中的那一项有看得见的对勾（量了大小），页脚说清三项各是什么', tick);
   await click(`#ios [data-act="protocol"][data-id="browser.receiver"]`, '选「浏览器」');
   await click(`#ios [data-act="tab"][data-id="cast"]`, '回到「投屏」');
   check((await bText()).includes('开始投屏') && !(await page.eval(`!!document.querySelector('#ios .content [data-id*="192.168.43.77"]')`)), '选了浏览器：首页只有「开始投屏」，不找车机');

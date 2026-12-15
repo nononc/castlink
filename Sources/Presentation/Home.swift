@@ -156,7 +156,7 @@ public struct CastHomeRow: Sendable, Equatable, Identifiable {
     public let canAct: Bool
 }
 
-/// 设置里的「投屏协议」：EasyConn / CL / 浏览器下拉选一个。投着的时候不能改。
+/// 设置里的「投屏协议」：EasyConn / CarLife / 浏览器下拉选一个。投着的时候不能改。
 public struct ProtocolChoice: Sendable, Equatable {
     public struct Option: Sendable, Equatable, Identifiable {
         public let id: SinkID

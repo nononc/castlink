@@ -1141,7 +1141,7 @@ final class ScreensTests: XCTestCase {
     func testTheProtocolIsChosenInSettingsAndLockedWhileCasting() {
         let protocols = [Self.easyConn, SinkID("carlife"), Self.browser]
         let idle = chinese.protocolChoice(protocols, selected: Self.easyConn, casting: false)
-        XCTAssertEqual(idle.options.map(\.title), ["EasyConn", "CL", "浏览器"], "第一种写协议名，另一种车机协议只写简写")
+        XCTAssertEqual(idle.options.map(\.title), ["EasyConn", "CarLife", "浏览器"], "两种车机协议都写协议名")
         XCTAssertEqual(idle.selected, Self.easyConn)
         XCTAssertTrue(idle.enabled)
         XCTAssertNil(idle.lockedNote)
@@ -1152,7 +1152,7 @@ final class ScreensTests: XCTestCase {
         XCTAssertEqual(
             CastPresentation(copy: .english).protocolChoice(protocols, selected: nil, casting: false).options
                 .map(
-                    \.title), ["EasyConn", "CL", "Browser"])
+                    \.title), ["EasyConn", "CarLife", "Browser"])
     }
 
     // MARK: 首页不显示证书状态

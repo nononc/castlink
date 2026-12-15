@@ -177,7 +177,7 @@ struct SettingsView: View {
             set: { model.setSendsAudio($0) })
     }
 
-    /// 「投屏协议」：EasyConn / CL / 浏览器下拉选一个，首页只搜这一种。投着的时候是灰的。
+    /// 「投屏协议」：EasyConn / CarLife / 浏览器下拉选一个，首页只搜这一种。投着的时候是灰的。
     private var protocolSection: some View {
         let copy = model.copy
         let choice = model.presentation.protocolChoice(

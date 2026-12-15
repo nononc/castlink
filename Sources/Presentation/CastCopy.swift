@@ -217,12 +217,12 @@ public struct CastCopy: Sendable, Equatable {
 
     // MARK: 协议与源的名字
 
-    /// 设置里的「投屏协议」。各项的名字：第一种写协议名 EasyConn，另一种车机协议只写简写 CL。
+    /// 设置里的「投屏协议」。各项的名字：两种车机协议各写协议名（EasyConn、CarLife）。
     public var castProtocol: String { pick("投屏协议", "Cast Protocol") }
     public func protocolShortName(_ sink: SinkID) -> String {
         switch sink.raw {
         case "easyconn.reverse", "easyconn": return "EasyConn"
-        case "carlife": return "CL"
+        case "carlife": return "CarLife"
         case "browser.receiver": return pick("浏览器", "Browser")
         default: return sink.raw
         }
@@ -230,11 +230,11 @@ public struct CastCopy: Sendable, Equatable {
     public var protocolLockedWhileCasting: String {
         pick("正在投屏，停止后可更改。", "Can be changed after casting stops.")
     }
-    /// 三项各是什么：只写名字不利于初次使用者理解。除 EasyConn 这个协议名之外，不出现第三方名称。
+    /// 三项各是什么：只写名字不利于初次使用者理解。除 EasyConn、CarLife 这两个协议名之外，不出现第三方名称。
     public var protocolExplanation: String {
         pick(
-            "EasyConn：车机上的投屏应用（默认）。CL：另一种车机投屏应用，尚未经实车验证，不传输声音。浏览器：在车机或电脑的浏览器中打开地址观看。",
-            "EasyConn: the projection app on the car (default). CL: another projection app for cars, not yet verified with a real car, without audio. Browser: open an address in the car’s or a computer’s browser to watch."
+            "EasyConn：车机上的投屏应用（默认）。CarLife：另一种车机投屏应用，尚未经实车验证，不传输声音。浏览器：在车机或电脑的浏览器中打开地址观看。",
+            "EasyConn: the projection app on the car (default). CarLife: another projection app for cars, not yet verified with a real car, without audio. Browser: open an address in the car’s or a computer’s browser to watch."
         )
     }
     /// 选了浏览器时首页唯一的按钮：不用找车机，点了就开始发。

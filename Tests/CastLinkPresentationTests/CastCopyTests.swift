@@ -371,18 +371,20 @@ final class CastCopyTests: XCTestCase {
         }
     }
 
-    /// 设置的「投屏协议」一栏里第一种协议写它的协议名 EasyConn，所以这个名字不在名单里；
-    /// 另一种车机协议只写简写 CL，名单上其余的名字照旧拦。
-    func testTheProtocolNameIsShownAndTheOtherThirdPartyNamesAreStillCaught() throws {
+    /// 设置的「投屏协议」一栏里两种车机协议都写各自的协议名（EasyConn、CarLife），所以这两个名字不在名单里；
+    /// 名单上其余的名字照旧拦。
+    func testTheProtocolNamesAreShownAndTheOtherThirdPartyNamesAreStillCaught() throws {
         for copy in languages {
             XCTAssertEqual(copy.protocolShortName(SinkID("easyconn.reverse")), "EasyConn")
-            XCTAssertEqual(copy.protocolShortName(SinkID("carlife")), "CL")
+            XCTAssertEqual(copy.protocolShortName(SinkID("carlife")), "CarLife")
             XCTAssertTrue(copy.protocolExplanation.hasPrefix("EasyConn"))
+            XCTAssertTrue(copy.protocolExplanation.contains("CarLife"), "页脚照下拉里的名字说")
         }
         let patterns = try thirdPartyNamePatterns()
         XCTAssertEqual(thirdPartyNames(in: "EasyConn：车机上的投屏应用（默认）。", patterns), [])
+        XCTAssertEqual(thirdPartyNames(in: "CarLife：另一种车机投屏应用。", patterns), [])
         for (text, name) in [
-            ("亿连车机", "亿连"), ("亿联", "亿联"), ("CarLife 车机", "CarLife"), ("carplay", "CarPlay"),
+            ("亿连车机", "亿连"), ("亿联", "亿联"), ("carplay", "CarPlay"),
             ("百度地图", "百度"), ("Baidu Maps", "Baidu"),
         ] {
             XCTAssertTrue(thirdPartyNames(in: text, patterns).contains(name), "「\(text)」里的「\(name)」没被拦住")

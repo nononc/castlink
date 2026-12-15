@@ -2045,7 +2045,7 @@ const COPY_V2 = {
       chooseCar: '选择车机', otherCars: '其他车机',
       castToSection: '投屏到',
       // 设置里的投屏协议、首页那一行右边的按钮、浏览器的「开始投屏」
-      protocol: '投屏协议', protocolNames: { 'easyconn.reverse': 'EasyConn', carlife: 'CL', 'browser.receiver': '浏览器' },
+      protocol: '投屏协议', protocolNames: { 'easyconn.reverse': 'EasyConn', carlife: 'CarLife', 'browser.receiver': '浏览器' },
       protocolLocked: '正在投屏，停止后可更改。', startCasting: '开始投屏', notCasting: '未在投屏', setWiFi: '设置车机热点', changeWiFi: '修改车机热点', wifiNeeded: '尚未设置车机热点',
       held: { wifiNameMismatch: '上次热点名称不匹配，未自动连接', receiverNotActivated: '上次投屏应用未激活，未自动连接' },
       // 上一次是车机那边自己停的（= CastCopy.receiverAskedToStop / receiverAskedToStopHow）：首页那一行、详情里跟在下面的说明
@@ -2214,7 +2214,7 @@ const COPY_V2 = {
         micNone: '车机报告无麦克风',
         footer: '每秒更新。「丢帧」为未送达车机的帧数；「积压」为尚未发出的数据：毫秒表示最早一帧已等待的时间，KB 表示数据量。',
       },
-      protocolExplanation: 'EasyConn：车机上的投屏应用（默认）。CL：另一种车机投屏应用，尚未经实车验证，不传输声音。浏览器：在车机或电脑的浏览器中打开地址观看。',
+      protocolExplanation: 'EasyConn：车机上的投屏应用（默认）。CarLife：另一种车机投屏应用，尚未经实车验证，不传输声音。浏览器：在车机或电脑的浏览器中打开地址观看。',
       // 车机热点：每台车机各记一份，车载界面请手机来连时带上它。这一组是表单（= WiFiEditorSheet）和详情里那一行的字
       wifi: {
         title: '车机热点', name: '名称', required: '必填', password: '密码', saved: '已保存', optional: '此热点的密码', save: '保存', saveAndCast: '保存并投屏', clear: '清除车机热点信息', clearMessage: '已保存的车机热点名称和密码将从本机删除。',
@@ -2408,7 +2408,7 @@ const COPY_V2 = {
       searchingHint: 'Make sure the phone and the car are on the same network.', choose: (n) => `${n} cars available. Select one.`,
       chooseCar: 'Select a Car', otherCars: 'Other Cars',
       castToSection: 'Cast To',
-      protocol: 'Cast Protocol', protocolNames: { 'easyconn.reverse': 'EasyConn', carlife: 'CL', 'browser.receiver': 'Browser' },
+      protocol: 'Cast Protocol', protocolNames: { 'easyconn.reverse': 'EasyConn', carlife: 'CarLife', 'browser.receiver': 'Browser' },
       net: { onCarHotspot: 'Phone is on the car’s hotspot', title: 'Phone Network', on: 'On the car’s hotspot', off: 'Not on the car’s hotspot',
         onNote: 'While the phone is on the car’s hotspot, the status bar may keep showing cellular and no Wi‑Fi icon. This is normal.',
         searchNoWiFi: 'The phone isn’t on Wi‑Fi. Join the car’s hotspot in the phone’s Settings › Wi‑Fi, and open the projection app on the car.',
@@ -2527,7 +2527,7 @@ const COPY_V2 = {
         delivery: { received: 'data received', handedOff: 'handed off', buffered: 'buffering', written: 'written', failed: 'forwarding failed' },
         footer: 'Updated every second. Dropped frames never reached the car. Queued is what hasn’t been sent yet: in ms, how long the oldest frame has waited; in KB, how much data.',
       },
-      protocolExplanation: 'EasyConn: the projection app on the car (default). CL: another projection app for cars, not yet verified with a real car, without audio. Browser: open an address in the car’s or a computer’s browser to watch.',
+      protocolExplanation: 'EasyConn: the projection app on the car (default). CarLife: another projection app for cars, not yet verified with a real car, without audio. Browser: open an address in the car’s or a computer’s browser to watch.',
       wifi: {
         title: 'Car Hotspot', name: 'Name', required: 'Required', password: 'Password', saved: 'Saved', optional: 'This hotspot’s password', save: 'Save', saveAndCast: 'Save and Cast', clear: 'Clear Car Hotspot Details', clearMessage: 'The saved hotspot name and password will be removed from this phone.',
         notSet: 'Not Set',
