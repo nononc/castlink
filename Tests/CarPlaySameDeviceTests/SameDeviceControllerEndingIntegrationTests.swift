@@ -812,6 +812,10 @@ final class SameDeviceControllerEndingIntegrationTests: XCTestCase {
         let hangUps: @Sendable () -> [DiagnosticNote] = {
             rig.notes.snapshot().filter { $0.topic == "carplay.receiver.control" && $0["event"] == "hungUp" }
         }
+        // 这一遍配成了什么，开头那一笔里看得到：真机上拿它确认开关到了内容源。
+        XCTAssertEqual(
+            rig.notes.snapshot().last { $0.topic == "carplay.same_device.started" }?["recallAfterFreezeMs"],
+            "5000")
 
         // 1. 冻了 3 秒（闹钟晚 2 秒）：不到 5 秒的门槛，不动手机。
         let beforeShortFreeze = rig.clock.scheduledCount
@@ -867,6 +871,9 @@ final class SameDeviceControllerEndingIntegrationTests: XCTestCase {
     /// 没开这一项（默认）：冻多久醒来都不由我们这头挂断手机——现在的做法不变。
     func testWithoutTheOptionWakingFromAFreezeLeavesThePhoneAlone() async throws {
         let rig = try await startFreezeRig(recallsPhoneAfterFreeze: nil)
+        XCTAssertNil(
+            rig.notes.snapshot().last { $0.topic == "carplay.same_device.started" }?["recallAfterFreezeMs"],
+            "没开的不带这一项")
 
         rig.clock.suspendAndWake(for: .seconds(30))
         try? await Task.sleep(nanoseconds: 50_000_000)

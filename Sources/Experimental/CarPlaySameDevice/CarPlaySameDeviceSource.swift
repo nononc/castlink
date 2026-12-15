@@ -738,6 +738,10 @@ public final class CarPlaySameDeviceSource: InitialScreenAdjustable, Sendable {
         if config.declaresAudio, config.enablesSiriMicrophoneUplink || config.forwardsSiriAudio {
             startedFields.append(DiagnosticNote.Field("siriCarMic", "1"))
         }
+        // 「恢复后重新连接」开着的那一遍带上门槛（毫秒）；没开的不带这一项。
+        if let recall = config.recallsPhoneAfterFreeze, recall.nanos > 0 {
+            startedFields.append(DiagnosticNote.Field("recallAfterFreezeMs", "\(recall.nanos / 1_000_000)"))
+        }
         env.notes?.record(DiagnosticNote(topic: "carplay.same_device.started", fields: startedFields))
 
         let dropDelay = dropPhoneAfter
