@@ -80,7 +80,8 @@ public protocol KeepAliveStandIn: Sendable {
 ///   （10 秒）还没播起来，就叫替身顶上；静音一播起来（或者投屏结束）就叫它走。为什么等 10 秒：导航播报、
 ///   语音助手也打断静音，几秒就过去，那些不值得开定位（费电）；10 秒时顶上，离被冻住还有 20 秒左右的余量。
 ///   一段让着从头一条「让着」算起，中途换原因（被打断 → 进出蓝牙通话 → 确认在通话）不重新算；电话挂了可
-///   静音还没播起来（系统不让）的那一会儿替身接着顶。
+///   静音还没播起来（系统不让）的那一会儿替身接着顶。「让着」而静音其实没停的（声音的去向进出蓝牙通话那
+///   一条不看在不在播）不算：下一眼看到在播，这一段就过去了，替身不来；顶着的时候看到在播也叫它走。
 ///
 /// 记的是 `app.keepalive`：`status=started`、`status=failed`（开的时候没播起来）、
 /// `status=revived reason=… n=…`、`status=revive_failed reason=… n=…`、`status=held reason=…`（让着，
@@ -179,6 +180,13 @@ public final class BackgroundKeepAlive: @unchecked Sendable {
     /// 这一次开着以来播起来过（开的那一下，或者之后恢复的）。开着而一次都没播起来过的时候，用户把开关关了
     /// 就不再去播。
     private var playedThisRun = false
+    /// 正在让着的一段里：从头一条「让着」起，到静音又在播（规则播起来的，或者看到它在播）或者停了为止。
+    ///
+    /// 不拿 `held` 当这个用：`held` 只管「同一种原因记一条」，静音其实没停的时候它会一直留着——声音的去向进出
+    /// 蓝牙通话那一条不管在不在播都记「让着」，之后每一眼看到在播就直接返回，没有人清它。拿它当「没有静音
+    /// 在播」的话，替身会在静音好好播着的时候顶上来、一直顶到投屏结束；后面真来了电话又因为「已经在让着」
+    /// 不重新算那 10 秒。
+    private var holding = false
     /// 让着的这一段是第几段（每开始、每过去一段加一）：等替身的那只闹钟到点时认得出「还是不是我等的那一段」。
     private var holdRound = 0
     /// 等替身的那只闹钟（让着满 `standInAfter` 时响）。
@@ -366,7 +374,10 @@ public final class BackgroundKeepAlive: @unchecked Sendable {
     ///   做法不因它而变。
     @discardableResult
     private func revive(reason: String, onlyIfSilent: Bool, resume: Bool? = nil) -> Bool {
-        if onlyIfSilent, playback.isPlaying() { return true }
+        if onlyIfSilent, playback.isPlaying() {
+            silenceIsPlaying()
+            return true
+        }
         // 开着而一次都没播起来过，这当口用户把开关关了：不去播（播起来过的照旧管到这一次投屏结束）。
         if !lock.withLock({ playedThisRun }), !isAllowed() { return false }
         let now = clock.now()
@@ -414,7 +425,7 @@ public final class BackgroundKeepAlive: @unchecked Sendable {
             guard running, generation == turn.round else { return false }
             if revived {
                 rebuildPending = false
-                if held != nil { standInWait = holdEndedLocked() }
+                if holding { standInWait = holdEndedLocked() }
                 held = nil
                 heldWhy = nil
                 playedThisRun = true
@@ -458,36 +469,51 @@ public final class BackgroundKeepAlive: @unchecked Sendable {
     /// - Parameter why: 系统说的被打断的原因（只有「开始」那条通知带），记成 `why=`。同一种让着的原因下，
     ///   它和记过的不一样才另记一条；不带它的（每 2 秒那一眼接着让）不另记。
     private func hold(_ reason: String, why: String? = nil) {
-        // 原来没在让：一段让着从这里开始（中途换原因的不算新的一段）。
+        // 原来不在让着的一段里：一段从这里开始（中途换原因的不算新的一段）。这一条和下面「记不记」分开看——
+        // 上一段留下的 `held` 和这一次同一个原因时不另记，可是一段照样要开始。
         var began: Int?
         let fresh = lock.withLock { () -> Bool in
             guard running else { return false }
+            if !holding { began = holdBeganLocked() }
             if held == reason, why == nil || why == heldWhy { return false }
-            if held == nil { began = holdBeganLocked() }
             held = reason
             heldWhy = why
             return true
         }
-        guard fresh else { return }
-        var fields = [DiagnosticNote.Field("status", "held"), .init("reason", reason)]
-        if let why { fields.append(.init("why", why)) }
-        notes?.record(DiagnosticNote(topic: Self.topic, fields: fields))
+        if fresh {
+            var fields = [DiagnosticNote.Field("status", "held"), .init("reason", reason)]
+            if let why { fields.append(.init("why", why)) }
+            notes?.record(DiagnosticNote(topic: Self.topic, fields: fields))
+        }
         if let began { armStandIn(began) }
     }
 
     /// 一段让着开始了（调用方持锁）：给这一段的编号。等替身的闹钟由调用方出了锁再挂（`armStandIn`）。
     private func holdBeganLocked() -> Int {
+        holding = true
         holdRound += 1
         return holdRound
     }
 
-    /// 一段让着过去了——播起来了，或者停了（调用方持锁）：替身不该再顶着；给出等替身的那只闹钟，调用方出了锁
-    /// 撤掉它、再叫 `syncStandIn`。没在让的时候叫也不出事。
+    /// 一段让着过去了——静音又在播，或者停了（调用方持锁）：替身不该再顶着；给出等替身的那只闹钟，调用方出了锁
+    /// 撤掉它、再叫 `syncStandIn`。不在一段里的时候叫也不出事。
     private func holdEndedLocked() -> (any CancelToken)? {
+        holding = false
         holdRound += 1
         standInDue = false
         defer { standInTimer = nil }
         return standInTimer
+    }
+
+    /// 看到静音在播（不是规则这一下播起来的）：正在让着的一段到此为止。`held` 不动——记不记是它的事。
+    private func silenceIsPlaying() {
+        let ended = lock.withLock { () -> (wait: (any CancelToken)?, ended: Bool) in
+            guard running, holding else { return (nil, false) }
+            return (holdEndedLocked(), true)
+        }
+        guard ended.ended else { return }
+        ended.wait?.cancel()
+        syncStandIn()
     }
 
     /// 给这一段让着挂上等替身的闹钟。没有替身、这会儿不用替身的不挂。
@@ -495,7 +521,7 @@ public final class BackgroundKeepAlive: @unchecked Sendable {
         guard standIn != nil, wantsStandIn() else { return }
         let token = clock.schedule(after: Self.standInAfter) { [weak self] in self?.standInFired(round) }
         let stale = lock.withLock { () -> Bool in
-            guard running, held != nil, holdRound == round else { return true }
+            guard running, holding, holdRound == round else { return true }
             standInTimer = token
             return false
         }
@@ -503,8 +529,14 @@ public final class BackgroundKeepAlive: @unchecked Sendable {
     }
 
     private func standInFired(_ round: Int) {
+        guard lock.withLock({ running && holding && holdRound == round }) else { return }
+        // 到点的这一刻静音正好在播（每 2 秒的那一眼还没来得及看到）：不用替身，这一段到此为止。
+        if playback.isPlaying() {
+            silenceIsPlaying()
+            return
+        }
         let due = lock.withLock { () -> Bool in
-            guard running, held != nil, holdRound == round else { return false }
+            guard running, holding, holdRound == round else { return false }
             standInTimer = nil
             standInDue = true
             return true

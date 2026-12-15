@@ -47,7 +47,7 @@ final class LiveKeepAlive: CastKeepAlive {
     ) {
         self.experiments = experiments
         #if canImport(UIKit)
-        let standIn = LocationStandIn(notes: notes)
+        let standIn = LocationStandIn(notes: notes) { LiveKeepAlive.usesLocation(experiments) }
         self.standIn = standIn
         #else
         let standIn: (any KeepAliveStandIn)? = nil

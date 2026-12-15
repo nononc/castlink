@@ -18,8 +18,9 @@ import UIKit
 /// - **只在规则叫的那一段开**，电话挂了、静音播起来就关：定位费电。精度要最粗的一档（三公里，用不着卫星）。
 /// - **打开后台定位之前先看 `Info.plist` 的后台模式里有没有「定位」**：没有的话系统在那一句上让 App 当场崩。
 /// - **要「始终」权限**才能在后台开起来：电话多半是 App 在后台时来的，只有「使用期间」的话系统不让在后台新开
-///   定位。权限在开投那一刻备（`prepare`，那时 App 多半在前台）：没问过的先问「使用期间」，答应了接着问
-///   「始终」。在后台开的投（快捷指令、蓝牙）问不了——系统在后台不弹窗；要先在前台投一次，或者去系统设置里给。
+///   定位。权限在开投那一刻备（`prepare`）：没问过的先问「使用期间」，答应了接着问「始终」。在后台开的投
+///   （快捷指令、蓝牙）当时问不了——系统在后台不弹窗——留到 App 下一次回到前台时问；一次都没问过的 App 在
+///   系统设置里没有「位置」那一栏，用户自己也给不了。问之前先看这一档还选着没有。
 ///
 /// 记的是 `app.keepalive.location`：`state=asked for=whenInUse|always`（问了权限）、`state=began auth=… app=…`
 /// （开了；`app` 是那一刻 App 在前台还是后台）、`state=skipped reason=auth|no_background_mode auth=…`（没开成）、
@@ -30,8 +31,9 @@ final class LocationStandIn: KeepAliveStandIn {
 
     private let worker: Worker
 
-    init(notes: (any DiagnosticNotes)?) {
-        worker = Worker(notes: notes)
+    /// - Parameter isWanted: 实验功能里这一档这会儿选着没有。问权限之前现问：没选着的不弹窗。
+    init(notes: (any DiagnosticNotes)?, isWanted: @escaping @Sendable () -> Bool) {
+        worker = Worker(notes: notes, isWanted: isWanted)
     }
 
     /// 开投的那一刻叫：把权限备好。已经有答案（给了、拒了）的什么都不做。
@@ -55,6 +57,7 @@ final class LocationStandIn: KeepAliveStandIn {
     @MainActor
     private final class Worker: NSObject, CLLocationManagerDelegate {
         private let notes: (any DiagnosticNotes)?
+        private let isWanted: @Sendable () -> Bool
         private var manager: CLLocationManager?
         /// 规则叫了顶上、还没叫走。
         private var wanted = false
@@ -63,11 +66,16 @@ final class LocationStandIn: KeepAliveStandIn {
         /// 这一段来了几次位置（只数，不读）、系统报了几次错。
         private var updates = 0
         private var failures = 0
-        /// 这一次运行里问过「始终」了：系统只弹一回，不反复去问。
+        /// 这一次运行里问过了（各一回）：系统对同一句只弹一回，不反复去问、不反复记。
+        private var askedForWhenInUse = false
         private var askedForAlways = false
+        /// 在后台时想问而没问成：App 一回到前台就问。
+        private var asksWhenActive = false
+        private var activeObserver: (any NSObjectProtocol)?
 
-        nonisolated init(notes: (any DiagnosticNotes)?) {
+        nonisolated init(notes: (any DiagnosticNotes)?, isWanted: @escaping @Sendable () -> Bool) {
             self.notes = notes
+            self.isWanted = isWanted
             super.init()
         }
 
@@ -96,10 +104,21 @@ final class LocationStandIn: KeepAliveStandIn {
             ask(locationManager())
         }
 
-        /// 照现在的权限问下一步：没问过的问「使用期间」；只有「使用期间」的问「始终」（一次运行只问一回）。
+        /// 照现在的权限问下一步：没问过的问「使用期间」；只有「使用期间」的问「始终」。各一回——定位管理器一建好
+        /// 系统就会报一次现在的权限（走到 `authorizationChanged`），和开投那一下撞在一起会问两遍。
+        ///
+        /// App 在后台时不问：系统在后台不弹窗，这时候问了等于把这一次运行里的那一回用掉，回到前台也不再弹。
+        /// 留到 App 回到前台的那一下再问（`becameActive`）。
         private func ask(_ manager: CLLocationManager) {
+            guard isWanted() else { return }
+            guard UIApplication.shared.applicationState != .background else {
+                askWhenActive()
+                return
+            }
             switch manager.authorizationStatus {
             case .notDetermined:
+                guard !askedForWhenInUse else { return }
+                askedForWhenInUse = true
                 notes?.note(LocationStandIn.topic, ["state": "asked", "for": "whenInUse"])
                 manager.requestWhenInUseAuthorization()
             case .authorizedWhenInUse:
@@ -110,6 +129,22 @@ final class LocationStandIn: KeepAliveStandIn {
             default:
                 break
             }
+        }
+
+        private func askWhenActive() {
+            asksWhenActive = true
+            guard activeObserver == nil else { return }
+            activeObserver = NotificationCenter.default.addObserver(
+                forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.becameActive() }
+            }
+        }
+
+        private func becameActive() {
+            guard asksWhenActive, let manager else { return }
+            asksWhenActive = false
+            ask(manager)
         }
 
         func begin() {

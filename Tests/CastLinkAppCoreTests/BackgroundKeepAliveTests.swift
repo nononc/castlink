@@ -44,6 +44,8 @@ final class BackgroundKeepAliveTests: XCTestCase {
         var log: [String] { lock.withLock { calls } }
         /// 系统把它停了（会话被关、被打断……）。
         func silence() { lock.withLock { playing = false } }
+        /// 没人叫它播，它自己又在播了（打断过去之后系统替我们接着播的那一种）。
+        func resumeOnItsOwn() { lock.withLock { playing = true } }
         func refuse(_ refusing: Bool) { lock.withLock { willPlay = !refusing } }
         /// 手机在通话（声音从听筒或蓝牙通话出去，或者会话在录音）。
         func inCall(_ calling: Bool) { lock.withLock { yielding = calling } }
@@ -1180,6 +1182,86 @@ final class BackgroundKeepAliveTests: XCTestCase {
         world.playback.refuse(false)
         world.clock.advance(by: .seconds(2))
         XCTAssertEqual(world.standIn.log, ["begin", "end"])
+    }
+
+    /// 声音的去向进出蓝牙通话（电话挂断之后补来的那一条、车机切了一下通话声道），静音其实一直在播：这不是
+    /// 「没有静音在播」的那一段，替身不该来——来了就一直顶到投屏结束（之后每一眼看到的都是「在播」，没有人去
+    /// 叫它走）。
+    func testAHandsFreeRouteChangeWhileSilenceKeepsPlayingNeverBringsInTheStandIn() {
+        let world = Rig()
+        world.wantsStandIn.turn(true)
+        world.keepAlive.start()
+
+        world.keepAlive.disturbed(.routeChanged(.involvesHandsFree))
+        XCTAssertEqual(world.recorded.last, "status=held reason=hfp")
+        XCTAssertTrue(world.playback.isPlaying(), "前提：静音没被停")
+        world.clock.advance(by: .seconds(60))
+
+        XCTAssertEqual(world.standIn.log, [], "静音一直在播：不叫替身")
+        XCTAssertEqual(world.clock.pendingCount, 1, "只剩每 2 秒的那一眼，等替身的闹钟撤了")
+        XCTAssertFalse(world.recorded.contains { $0.hasPrefix("status=standin") })
+    }
+
+    /// 接着上一条：那一次「让着」留下的记号不能把后面真的那通电话挡住——电话来了照样从它开始算 10 秒。
+    func testACallAfterAHoldThatSilenceOutlastedStillBringsInTheStandIn() {
+        let world = Rig()
+        world.wantsStandIn.turn(true)
+        world.keepAlive.start()
+        world.keepAlive.disturbed(.routeChanged(.involvesHandsFree))
+        world.clock.advance(by: .seconds(20))
+        XCTAssertEqual(world.standIn.log, [])
+
+        // 第 20 秒来了电话：被打断、静音停了、声音走蓝牙通话。
+        world.playback.inCall(true)
+        world.keepAlive.disturbed(.interruptionBegan)
+        world.keepAlive.disturbed(.routeChanged(.involvesHandsFree))
+        world.playback.silence()
+        world.clock.advance(by: .milliseconds(9900))
+        XCTAssertEqual(world.standIn.log, [])
+        world.clock.advance(by: .milliseconds(100))
+        XCTAssertEqual(world.standIn.log, ["begin"], "从这通电话开始让着算起满 10 秒")
+
+        world.playback.inCall(false)
+        world.keepAlive.disturbed(.routeChanged(.backToMediaBluetooth))
+        XCTAssertEqual(world.standIn.log, ["begin", "end"])
+    }
+
+    /// 替身顶着的时候静音自己又在播了（没经过规则去播）：下一眼看到在播，替身就走。
+    func testTheStandInLeavesOnceSilenceIsFoundPlayingAgain() {
+        let world = Rig()
+        world.wantsStandIn.turn(true)
+        world.keepAlive.start()
+        world.playback.inCall(true)
+        world.playback.silence()
+        world.clock.advance(by: .seconds(12))
+        XCTAssertEqual(world.standIn.log, ["begin"])
+
+        world.playback.inCall(false)
+        world.playback.resumeOnItsOwn()
+        world.clock.advance(by: .seconds(2))
+
+        XCTAssertEqual(world.standIn.log, ["begin", "end"])
+        XCTAssertEqual(world.playback.log, ["play"], "规则没有去播")
+        XCTAssertEqual(world.recorded.last, "status=standin_ended ms=2000")
+    }
+
+    /// 等替身的闹钟到点的那一刻静音正好在播（下一眼还没来得及看到）：不叫。
+    func testTheStandInIsNotCalledIfSilenceIsPlayingWhenTheWaitIsOver() {
+        let world = Rig()
+        world.wantsStandIn.turn(true)
+        world.keepAlive.start()
+        world.playback.inCall(true)
+        world.playback.silence()
+        world.clock.advance(by: .seconds(2))
+        XCTAssertEqual(world.recorded.last, "status=held reason=call")
+
+        // 让着的第 9.5 秒静音自己又在播了；闹钟在第 10 秒（钟上第 12 秒）到点，比下一眼（第 12 秒那一眼排在它后面）早。
+        world.clock.advance(by: .milliseconds(9500))
+        world.playback.inCall(false)
+        world.playback.resumeOnItsOwn()
+        world.clock.advance(by: .seconds(10))
+
+        XCTAssertEqual(world.standIn.log, [])
     }
 
     // MARK: - 投屏开始时没播起来也算开着；回到前台叫一声
