@@ -238,8 +238,9 @@ public final class CarPlayLoopbackSource: InitialScreenAdjustable, @unchecked Se
 
     /// 把此刻在的控制连接都挂断：还没验证的，和当前通话的那一条。
     ///
-    /// 调试用——在真机上摆出「投着的时候手机走了」（同机那条路出过画面之后控制口一条不剩，会再请手机来
-    /// 一次；平时要有人去动手机的网络才摆得出来）。先记一笔 `carplay.receiver.control event=hungUp`
+    /// 两处用：调试时在真机上摆出「投着的时候手机走了」（同机那条路出过画面之后控制口一条不剩，会再请手机来
+    /// 一次；平时要有人去动手机的网络才摆得出来）；同机源认出进程被冻过之后，拿它让手机把这一通重新建一遍
+    /// （`CarPlaySameDeviceConfig.recallsPhoneAfterFreeze`）。先记一笔 `carplay.receiver.control event=hungUp`
     /// （读记录的人分得出是我们挂的，不是手机自己走的），再关连接；之后每条连接照平时收场：各记各的
     /// `event=ended`，「这一通结束了」「连接走了」那两声照常叫。帧流留着，手机可以再来。
     /// 没在听的时候什么都不做。

@@ -1945,7 +1945,7 @@ const COPY_V2 = {
     experiments: {
       section: '实验功能', turnedOn: (n) => `已开启 ${n} 项`, footer: '以下功能仍在测试，可能不稳定，也可能在后续版本中移除。更改过默认设置的项目会记入诊断信息。',
       effects: { nextCast: '下次投屏时生效。', nextLaunch: '重新打开 CastLink 后生效。' },
-      titles: { videoBackpressure: '画面积压时暂缓取帧', quietWhenSilent: '无声时不发送声音数据', cornerMasks: '屏幕圆角遮罩', audioFeedbackV2: '新的声音进度回报方式', ignoreActivation: '车机未激活时继续投屏', siriCarMic: 'Siri 使用车机麦克风', wifiChannel: '车机热点信道' },
+      titles: { videoBackpressure: '画面积压时暂缓取帧', quietWhenSilent: '无声时不发送声音数据', cornerMasks: '屏幕圆角遮罩', audioFeedbackV2: '新的声音进度回报方式', ignoreActivation: '车机未激活时继续投屏', siriCarMic: 'Siri 使用车机麦克风', wifiChannel: '车机热点信道', callFreeze: '通话期间的处理' },
       notes: {
         videoBackpressure: '发往车机的画面积压时，暂缓向手机请求新帧，以减少卡顿和发热。',
         quietWhenSilent: '手机无声时不再向车机发送静音数据，以减少发热。重新出声时，开头可能缺失少许。',
@@ -1954,11 +1954,14 @@ const COPY_V2 = {
         ignoreActivation: '车机上的投屏应用尚未激活时，查询授权后会断开连接；开启后不因此断开。不联网，也不代为激活。',
         siriCarMic: '将车机麦克风声音传给手机，并经车机播放 Siri 回复。车机未声明支持时仍会尝试，无声音输入时将自动停止。',
         wifiChannel: '请手机连接车机热点时告知的信道。用于验证与车机热点实际所用信道一致时，能否缩短连接用时。',
+        callFreeze: '通话较长时，系统可能暂停 CastLink，恢复后声音会断续一段时间。可选择恢复后重新连接车载界面（画面将中断数秒），或在通话期间使用定位保持运行（需「始终」允许定位，耗电略增）。',
       },
       // = CastCopy.experimentDisabledNote：这一项因为别的设置关着暂时用不了时，说明整句换成这一句（开关灰着、拨不动）
       disabled: { siriCarMic: (L) => `需先开启「${L.sendsAudio}」。` },
-      // = CastCopy.experimentOption：「车机热点信道」各档叫「信道 N」，头一档（现在的做法）带「（默认）」
-      options: { wifiChannel: { ch36: '信道 36（默认）', ch149: '信道 149', ch153: '信道 153', ch157: '信道 157', ch161: '信道 161' } },
+      // = CastCopy.experimentOption：「车机热点信道」各档叫「信道 N」，头一档（现在的做法）带「（默认）」；
+      // 「通话期间的处理」头一档「关闭（默认）」，另两档各说做什么
+      options: { wifiChannel: { ch36: '信道 36（默认）', ch149: '信道 149', ch153: '信道 153', ch157: '信道 157', ch161: '信道 161' },
+        callFreeze: { off: '关闭（默认）', rebuild: '恢复后重新连接', location: '通话时使用定位' } },
     },
     // = 设置页「快捷指令」那一行（CastCopy.shortcutsTitle / shortcutsFooter）和点进去那一页（CastPresentation.shortcutGuide）。
     // 操作在系统的「快捷指令」里，一直可用，这里没有开关。自动化要用户在「快捷指令」里自己建，App 代建不了，所以写成步骤：
@@ -2339,7 +2342,7 @@ const COPY_V2 = {
     experiments: {
       section: 'Experimental Features', turnedOn: (n) => `${n} On`, footer: 'These features are still being tested. They may be unstable and may be removed in a later version. Items changed from their defaults are noted in the diagnostics.',
       effects: { nextCast: 'Takes effect at the next cast.', nextLaunch: 'Takes effect after CastLink is reopened.' },
-      titles: { videoBackpressure: 'Pause Frame Requests When Backlogged', quietWhenSilent: 'Send No Audio Data While Silent', cornerMasks: 'Corner Masks', audioFeedbackV2: 'New Audio Progress Reporting', ignoreActivation: 'Keep Casting to an Unactivated Car', siriCarMic: 'Use Car Microphone for Siri', wifiChannel: 'Car Hotspot Channel' },
+      titles: { videoBackpressure: 'Pause Frame Requests When Backlogged', quietWhenSilent: 'Send No Audio Data While Silent', cornerMasks: 'Corner Masks', audioFeedbackV2: 'New Audio Progress Reporting', ignoreActivation: 'Keep Casting to an Unactivated Car', siriCarMic: 'Use Car Microphone for Siri', wifiChannel: 'Car Hotspot Channel', callFreeze: 'Call Handling' },
       notes: {
         videoBackpressure: 'When video for the car backs up, new frames aren’t requested from the phone for a moment, to reduce stutter and heat.',
         quietWhenSilent: 'While the phone is silent, no silent audio is sent to the car, to reduce heat. When sound resumes, its very beginning may be cut off.',
@@ -2348,9 +2351,11 @@ const COPY_V2 = {
         ignoreActivation: 'A projection app on the car that isn’t activated drops the connection after checking its license. With this on, the connection is kept. Nothing goes online, and the car isn’t activated.',
         siriCarMic: 'Send the car’s microphone to the phone and play Siri responses through the car. Attempts recording even when the car does not advertise a microphone, and stops automatically if no audio arrives.',
         wifiChannel: 'The channel given to the phone when it is asked to join the car’s hotspot. Used to verify whether the phone joins sooner when it matches the channel the hotspot actually uses.',
+        callFreeze: 'During a long call the system may pause CastLink, and sound stutters for a while after it resumes. Choose to reconnect the in-car interface once CastLink resumes (the picture stops for a few seconds), or to keep running during calls by using location (needs Always location access and uses slightly more battery).',
       },
       disabled: { siriCarMic: (L) => `Turn on ${L.sendsAudio} first.` },
-      options: { wifiChannel: { ch36: 'Channel 36 (Default)', ch149: 'Channel 149', ch153: 'Channel 153', ch157: 'Channel 157', ch161: 'Channel 161' } },
+      options: { wifiChannel: { ch36: 'Channel 36 (Default)', ch149: 'Channel 149', ch153: 'Channel 153', ch157: 'Channel 157', ch161: 'Channel 161' },
+        callFreeze: { off: 'Off (Default)', rebuild: 'Reconnect After Resuming', location: 'Use Location During Calls' } },
     },
     shortcuts: {
       title: 'Shortcuts', entryFooter: 'Run Start Casting or Start Casting in Background from Shortcuts, or create an automation that starts casting when getting in the car.',
@@ -2983,6 +2988,7 @@ const EXPERIMENTS = [
   { id: 'audioFeedbackV2', effect: 'nextCast' }, { id: 'ignoreActivation', effect: 'nextCast', defaultOn: true },
   { id: 'siriCarMic', effect: 'nextCast' },
   { id: 'wifiChannel', effect: 'nextCast', choices: ['ch36', 'ch149', 'ch153', 'ch157', 'ch161'] },
+  { id: 'callFreeze', effect: 'nextCast', choices: ['off', 'rebuild', 'location'] },
 ];
 /// 这一个开关现在开着吗（= ExperimentChoices.isOn）：存着 on / off 的照存着的；没存的按默认
 const experimentOn = (x, chosen) => (chosen[x.id] === 'on' ? true : chosen[x.id] === 'off' ? false : !!x.defaultOn);

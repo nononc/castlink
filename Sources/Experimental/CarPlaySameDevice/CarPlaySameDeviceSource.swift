@@ -741,6 +741,7 @@ public final class CarPlaySameDeviceSource: InitialScreenAdjustable, Sendable {
         env.notes?.record(DiagnosticNote(topic: "carplay.same_device.started", fields: startedFields))
 
         let dropDelay = dropPhoneAfter
+        let recallAfterFreeze = config.recallsPhoneAfterFreeze
         let clock = env.clock
         let mediaTask = Task { [weak self] in
             var loggedFirstVideo = false
@@ -760,10 +761,21 @@ public final class CarPlaySameDeviceSource: InitialScreenAdjustable, Sendable {
                         ])
                     if let dropDelay, dropDelay.nanos > 0, let self {
                         let token = clock.schedule(after: dropDelay) { [weak self] in
-                            guard let self else { return }
-                            Task { await self.dropPhoneIfCurrent(generation: generation) }
+                            self?.hangUpOnPhoneSoon(generation: generation)
                         }
                         await self.state.attachDropPhoneTimer(generation: generation, token: token)
+                    }
+                    // 「恢复后重新连接」：出过画面了才看——之前手机还没来，冻不冻都没有哪一通可重建。挂在第一帧
+                    // 交出去之前，这一通之后手机走了再来也不重挂（看的是我们的进程，不是哪一条连接）。
+                    if let recallAfterFreeze, recallAfterFreeze.nanos > 0, let self {
+                        let lookout = FreezeLookout(clock: clock, threshold: recallAfterFreeze) {
+                            [weak self] frozen in
+                            notes?.note(
+                                "carplay.same_device.recall",
+                                ["reason": "frozen", "frozenMs": "\(frozen.nanos / 1_000_000)"])
+                            self?.hangUpOnPhoneSoon(generation: generation)
+                        }
+                        await self.state.attachFreezeLookout(generation: generation, lookout)
                     }
                 }
                 continuation.yield(frame)
@@ -972,6 +984,12 @@ public final class CarPlaySameDeviceSource: InitialScreenAdjustable, Sendable {
         await loopback.hangUpOnPhone()
     }
 
+    /// 闹钟的回调里（不能等）叫：另起一个任务把手机这一通挂断。拿代次守着——到它跑的时候这一遍已经收场、
+    /// 或者已经是下一遍了，就什么都不做；挂断之后照平时「手机走了」那条路请它重新来。
+    private func hangUpOnPhoneSoon(generation: UInt64) {
+        Task { await self.dropPhoneIfCurrent(generation: generation) }
+    }
+
     private func teardown(expectedGeneration: UInt64?, reason: String) async {
         while true {
             switch await state.beginTeardown(expectedGeneration: expectedGeneration) {
@@ -988,6 +1006,7 @@ public final class CarPlaySameDeviceSource: InitialScreenAdjustable, Sendable {
                 defer { completion.finish() }
                 resources.routeProbeCancel?()
                 resources.dropPhoneTimer?.cancel()
+                resources.freezeLookout?.stop()
                 resources.mediaTask?.cancel()
                 resources.activatorTask?.cancel()
                 resources.controlServiceBrowseTask?.cancel()
@@ -1150,6 +1169,7 @@ extension CarPlaySameDeviceSource {
         var activatorTask: Task<Void, Never>?
         var controlServiceBrowseTask: Task<Void, Never>?
         var dropPhoneTimer: (any CancelToken)?
+        var freezeLookout: FreezeLookout?
         var routeProbeCancel: (@Sendable () -> Void)?
     }
 
@@ -1273,6 +1293,14 @@ extension CarPlaySameDeviceSource {
             }
             active?.dropPhoneTimer?.cancel()
             active?.dropPhoneTimer = token
+        }
+
+        /// 这一遍还开着就让它开始看；已经收场的不开（它没开过，不用停）。
+        func attachFreezeLookout(generation: UInt64, _ lookout: FreezeLookout) {
+            guard self.generation == generation, active != nil else { return }
+            active?.freezeLookout?.stop()
+            active?.freezeLookout = lookout
+            lookout.start()
         }
 
         func attachRouteProbeCancel(generation: UInt64, cancel: @escaping @Sendable () -> Void) {

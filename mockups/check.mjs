@@ -3526,12 +3526,12 @@ try {
     for (let waited = 0; ; waited += 50) { const seen = await readExperiments(); if (seen || waited >= 2000) return seen; await sleep(50); }
   };
   let exper = await experiments();
-  check(!!exper && exper.title === '实验功能' && exper.back === '设置' && exper.route === 'experiments' && exper.rows.length === 7
+  check(!!exper && exper.title === '实验功能' && exper.back === '设置' && exper.route === 'experiments' && exper.rows.length === 8
     && exper.footer === '以下功能仍在测试，可能不稳定，也可能在后续版本中移除。更改过默认设置的项目会记入诊断信息。',
-    '点进去是「实验功能」那一页：七项，页脚说还在测试、更改过默认设置的会记入诊断；返回是设置', JSON.stringify(exper).slice(0, 300));
-  check(!!exper && eq(exper.rows.map((r) => r.title), ['画面积压时暂缓取帧', '无声时不发送声音数据', '屏幕圆角遮罩', '新的声音进度回报方式', '车机未激活时继续投屏', 'Siri 使用车机麦克风', '车机热点信道'])
-    && eq(exper.rows.map((r) => r.on), [false, false, false, false, true, false, null]) && eq(exper.rows.map((r) => r.value), [null, null, null, null, null, null, '信道 36（默认）']),
-    '实验功能：次序照表；没拨过——前六项是开关，只有「车机未激活时继续投屏」默认开着，开关里最后一项是「Siri 使用车机麦克风」；最后是几选一的「车机热点信道」，右边是默认那一档（「Siri 使用手机麦克风」撤下了；「声音经车机蓝牙播放」并进了「投屏时传输声音」的「关」；「未发现车机时逐个地址查找」改成了首页的「扫描整个网段」）', JSON.stringify(exper?.rows.map((r) => [r.title, r.on, r.value])));
+    '点进去是「实验功能」那一页：八项，页脚说还在测试、更改过默认设置的会记入诊断；返回是设置', JSON.stringify(exper).slice(0, 300));
+  check(!!exper && eq(exper.rows.map((r) => r.title), ['画面积压时暂缓取帧', '无声时不发送声音数据', '屏幕圆角遮罩', '新的声音进度回报方式', '车机未激活时继续投屏', 'Siri 使用车机麦克风', '车机热点信道', '通话期间的处理'])
+    && eq(exper.rows.map((r) => r.on), [false, false, false, false, true, false, null, null]) && eq(exper.rows.map((r) => r.value), [null, null, null, null, null, null, '信道 36（默认）', '关闭（默认）']),
+    '实验功能：次序照表；没拨过——前六项是开关，只有「车机未激活时继续投屏」默认开着，开关里最后一项是「Siri 使用车机麦克风」；最后是几选一的「车机热点信道」「通话期间的处理」，右边各是默认那一档（「Siri 使用手机麦克风」撤下了；「声音经车机蓝牙播放」并进了「投屏时传输声音」的「关」；「未发现车机时逐个地址查找」改成了首页的「扫描整个网段」）', JSON.stringify(exper?.rows.map((r) => [r.title, r.on, r.value])));
   check(!!exper && exper.rows.every((r) => r.note != null && /下次投屏时生效。$/.test(r.note))
     && exper.rows[0]?.note === '发往车机的画面积压时，暂缓向手机请求新帧，以减少卡顿和发热。下次投屏时生效。'
     && exper.rows.every((r) => r.disabled === false && r.off === false),
@@ -3546,10 +3546,10 @@ try {
   // 再点进去一层，各档一行、当前那一档打勾，页脚是说明和几时算数；选了当场跟着变，留在这一页
   await page.eval(`(() => { EXPERIMENTS.push({ id: 'sampleChoice', effect: 'nextCast', choices: ['first', 'second', 'third'] }); live.emit(); return 1; })()`);
   // 重画排在下一帧：等那一行真画出来再量
-  await soft(page.waitFor(`document.querySelectorAll('#ios .experiments-group .experiment-row').length === 8`, { what: '自己摆的那一项画出来了', timeout: 10000 }));
+  await soft(page.waitFor(`document.querySelectorAll('#ios .experiments-group .experiment-row').length === 9`, { what: '自己摆的那一项画出来了', timeout: 10000 }));
   exper = await experiments();
-  check(exper?.rows.length === 8 && exper.rows[7]?.title === 'sampleChoice' && exper.rows[7]?.on === null && exper.rows[7]?.value === 'first' && exper.rows[7]?.note === '下次投屏时生效。',
-    '几选一的那一行：标题、右边当前那一档（没拨过是头一档），下面和开关那几行一样带说明', JSON.stringify(exper?.rows[7]));
+  check(exper?.rows.length === 9 && exper.rows[8]?.title === 'sampleChoice' && exper.rows[8]?.on === null && exper.rows[8]?.value === 'first' && exper.rows[8]?.note === '下次投屏时生效。',
+    '几选一的那一行：标题、右边当前那一档（没拨过是头一档），下面和开关那几行一样带说明', JSON.stringify(exper?.rows[8]));
   await click(`#ios .experiment-row[data-id="experiment:sampleChoice"]`, '几选一的那一行');
   const choicePage = () => page.eval(`(() => ({ title: document.querySelector('#ios .nav-title')?.innerText.trim(), back: document.querySelector('#ios [data-act="back"]')?.innerText.trim() ?? null,
     options: [...document.querySelectorAll('#ios [data-act="choose-experiment"]')].map((r) => r.querySelector('.t').innerText.trim() + (r.querySelector('.trail') ? ' ✓' : '')),
@@ -3571,7 +3571,7 @@ try {
   choice = await choicePage();
   check(eq(choice.options, ['first', 'second ✓', 'third']) && eq(choice.stored, { videoBackpressure: 'on', sampleChoice: 'second' }) && choice.stack === 'experiments>experiment:sampleChoice', '选了当场跟着变、记下，留在这一页', JSON.stringify(choice));
   await click(`#ios [data-act="back"]`, '返回「实验功能」');
-  check((await experiments())?.rows[7]?.value === 'second', '回到「实验功能」：那一行右边是选的那一档', JSON.stringify((await experiments())?.rows[7]));
+  check((await experiments())?.rows[8]?.value === 'second', '回到「实验功能」：那一行右边是选的那一档', JSON.stringify((await experiments())?.rows[8]));
   await click(`#ios [data-act="back"]`, '返回设置');
   entry = await experimentsEntry();
   check(entry.value === '已开启 3 项', '回到设置：那一行行尾写「已开启 3 项」（拨开的开关、默认开着的那一项、选了别的档的几选一各算一项）', JSON.stringify(entry));
@@ -3583,12 +3583,12 @@ try {
   await click(`#ios [data-act="back"]`, '返回「实验功能」');
   await click(`#ios [data-act="back"]`, '返回设置');
   check((await experimentsEntry()).value === '已开启 1 项', '都拨回默认：设置页那一行行尾回到「已开启 1 项」（默认开着的那一项）', JSON.stringify(await experimentsEntry()));
-  // 自己摆的那一项拿掉：表回到正在试的那七项（先拿掉、再进那一页——那一页是进去的时候照表画的）
+  // 自己摆的那一项拿掉：表回到正在试的那八项（先拿掉、再进那一页——那一页是进去的时候照表画的）
   await page.eval(`(() => { EXPERIMENTS.pop(); live.emit(); return 1; })()`);
   await click(`#ios .experiments-entry .row`, '再进「实验功能」');
-  await soft(page.waitFor(`document.querySelectorAll('#ios .experiments-group .experiment-row').length === 7`, { what: '自己摆的那一项拿掉之后那一页照表重画了', timeout: 10000 }));
+  await soft(page.waitFor(`document.querySelectorAll('#ios .experiments-group .experiment-row').length === 8`, { what: '自己摆的那一项拿掉之后那一页照表重画了', timeout: 10000 }));
   exper = await experiments();
-  check(exper?.rows.length === 7 && eq(exper.rows.map((r) => r.on), [false, false, false, false, true, false, null]) && eq(exper.rows.map((r) => r.value), [null, null, null, null, null, null, '信道 36（默认）']), '自己摆的那一项拿掉之后：还是那六个开关和「车机热点信道」', JSON.stringify(exper?.rows.map((r) => [r.title, r.on, r.value])));
+  check(exper?.rows.length === 8 && eq(exper.rows.map((r) => r.on), [false, false, false, false, true, false, null, null]) && eq(exper.rows.map((r) => r.value), [null, null, null, null, null, null, '信道 36（默认）', '关闭（默认）']), '自己摆的那一项拿掉之后：还是那六个开关和「车机热点信道」「通话期间的处理」', JSON.stringify(exper?.rows.map((r) => [r.title, r.on, r.value])));
   // 「车机热点信道」（= Experiments.wifiChannel，几选一）：那一行标题下面是说明、右边是当前那一档；点进去五档各一行、头一档
   // 「信道 36（默认）」打勾，页脚是说明和几时算数；选了别的档当场记下（存的是档的词），设置页那一行多算一项；选回默认存档里不留
   const channelRow = exper?.rows[6];
@@ -3618,6 +3618,34 @@ try {
   check(channelEn?.title === 'Car Hotspot Channel' && eq(channelEn.options.map((o) => o.label), ['Channel 36 (Default)', 'Channel 149', 'Channel 153', 'Channel 157', 'Channel 161'])
     && channelEn.note.startsWith('The channel given to the phone when it is asked to join the car’s hotspot. Used to verify whether the phone joins sooner when it matches the channel the hotspot actually uses.'),
     '英文：Car Hotspot Channel，各档 Channel N、头一档带 (Default)', JSON.stringify(channelEn));
+  // 「通话期间的处理」（= Experiments.callFreeze，三选一）：那一行标题下面是说明、右边是当前那一档；点进去三档各一行、头一档
+  // 「关闭（默认）」打勾；另两档互斥——选了一档存的就是那一档的词，再选另一档换掉它；选回默认存档里不留
+  const callRow = (await experiments())?.rows[7];
+  const callNote = '通话较长时，系统可能暂停 CastLink，恢复后声音会断续一段时间。可选择恢复后重新连接车载界面（画面将中断数秒），或在通话期间使用定位保持运行（需「始终」允许定位，耗电略增）。下次投屏时生效。';
+  check(eq(callRow, { title: '通话期间的处理', note: callNote, on: null, value: '关闭（默认）', disabled: false, off: false, titleDimmed: false }),
+    '「通话期间的处理」那一行：标题、说明后面接「下次投屏时生效。」，右边是「关闭（默认）」', JSON.stringify(callRow));
+  await click(`#ios .experiment-row[data-id="experiment:callFreeze"]`, '「通话期间的处理」那一行');
+  let calls = await choicePage();
+  check(calls.title === '通话期间的处理' && calls.back === '实验功能' && calls.stack === 'experiments>experiment:callFreeze' && calls.large === false
+    && eq(calls.options, ['关闭（默认） ✓', '恢复后重新连接', '通话时使用定位']) && calls.footer === callNote,
+    '「通话期间的处理」点进去：三档各一行、「关闭（默认）」打勾，页脚是说明和几时算数；小标题，返回是「实验功能」', JSON.stringify(calls));
+  await click(`#ios [data-act="choose-experiment"][data-option="location"]`, '选「通话时使用定位」');
+  const callLocation = await choicePage();
+  await click(`#ios [data-act="choose-experiment"][data-option="rebuild"]`, '选「恢复后重新连接」');
+  calls = await choicePage();
+  check(eq(callLocation.options, ['关闭（默认）', '恢复后重新连接', '通话时使用定位 ✓']) && eq(callLocation.stored, { callFreeze: 'location' })
+    && eq(calls.options, ['关闭（默认）', '恢复后重新连接 ✓', '通话时使用定位']) && eq(calls.stored, { callFreeze: 'rebuild' }),
+    '「通话期间的处理」的两档互斥：选一档当场打勾、存那一档的词，再选另一档换掉它', JSON.stringify([callLocation, calls]));
+  await click(`#ios [data-act="back"]`, '返回「实验功能」');
+  const callPicked = (await experiments())?.rows[7]?.value;
+  await click(`#ios .experiment-row[data-id="experiment:callFreeze"]`, '「通话期间的处理」那一行');
+  await click(`#ios [data-act="choose-experiment"][data-option="off"]`, '选回「关闭（默认）」');
+  check(callPicked === '恢复后重新连接' && eq((await choicePage()).stored, {}), '选了别的档：那一行右边是那一档；选回默认那一档存档里不留', JSON.stringify([callPicked, (await choicePage()).stored]));
+  await click(`#ios [data-act="back"]`, '返回「实验功能」');
+  const callEn = JSON.parse(await page.eval(`JSON.stringify(experimentRowsB(live, copyOf('en')).find((x) => x.id === 'callFreeze'))`));
+  check(callEn?.title === 'Call Handling' && eq(callEn.options.map((o) => o.label), ['Off (Default)', 'Reconnect After Resuming', 'Use Location During Calls'])
+    && callEn.note.startsWith('During a long call the system may pause CastLink, and sound stutters for a while after it resumes. Choose to reconnect the in-car interface once CastLink resumes (the picture stops for a few seconds), or to keep running during calls by using location (needs Always location access and uses slightly more battery).'),
+    '英文：Call Handling，三档 Off (Default)、Reconnect After Resuming、Use Location During Calls', JSON.stringify(callEn));
   // 设置页「快捷指令」那一行（= SettingsView.shortcutsSection + ShortcutsPage）：在「声音」那一组下面，一行、下面一句说明、没有开关；
   // 点进去最上面一句说明，前台投屏、后台投屏各一组（组头是名字和一句它是什么，下面编了号的六步，只差第五步选哪个操作），
   // 最后一句补充和系统给的「在快捷指令中打开」；小标题，返回是「设置」。「实验功能」页里没有它
@@ -3650,7 +3678,7 @@ try {
     '「快捷指令」那一页：一句说明，前台投屏、后台投屏各一组（名字、一句它是什么、编了号的六步），一句补充，最下面是「在快捷指令中打开」；小标题，返回是「设置」', JSON.stringify(guidePage));
   await click(`#ios [data-act="back"]`, '返回设置');
   await click(`#ios .experiments-entry .row`, '再进「实验功能」');
-  await soft(page.waitFor(`document.querySelectorAll('#ios .experiments-group .experiment-row').length === 7`, { what: '回到「实验功能」那一页', timeout: 10000 }));
+  await soft(page.waitFor(`document.querySelectorAll('#ios .experiments-group .experiment-row').length === 8`, { what: '回到「实验功能」那一页', timeout: 10000 }));
   // 「Siri 使用车机麦克风」靠投屏的声音（= CastPresentation.experimentRows 里置灰的那一种）：「投屏时传输声音」关着时这一行置灰——
   // 标题、说明、开关都灰着，开关照存着的值画、拨不动，说明整句换成为什么用不了；别的项照常。声音开回来就恢复
   const siriRow = async () => (await experiments())?.rows.find((r) => r.title === 'Siri 使用车机麦克风' || r.title === 'Use Car Microphone for Siri') ?? null;

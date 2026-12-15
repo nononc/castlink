@@ -1376,6 +1376,7 @@ public struct CastCopy: Sendable, Equatable {
         case Experiments.quietWhenSilent: return pick("无声时不发送声音数据", "Send No Audio Data While Silent")
         case Experiments.siriCarMic: return pick("Siri 使用车机麦克风", "Use Car Microphone for Siri")
         case Experiments.wifiChannel: return pick("车机热点信道", "Car Hotspot Channel")
+        case Experiments.callFreeze: return pick("通话期间的处理", "Call Handling")
         default: return nil
         }
     }
@@ -1420,6 +1421,14 @@ public struct CastCopy: Sendable, Equatable {
                 "请手机连接车机热点时告知的信道。用于验证与车机热点实际所用信道一致时，能否缩短连接用时。",
                 "The channel given to the phone when it is asked to join the car’s hotspot. Used to verify whether "
                     + "the phone joins sooner when it matches the channel the hotspot actually uses.")
+        case Experiments.callFreeze:
+            return pick(
+                "通话较长时，系统可能暂停 CastLink，恢复后声音会断续一段时间。可选择恢复后重新连接车载界面（画面将中断数秒），"
+                    + "或在通话期间使用定位保持运行（需「始终」允许定位，耗电略增）。",
+                "During a long call the system may pause CastLink, and sound stutters for a while after it resumes. "
+                    + "Choose to reconnect the in-car interface once CastLink resumes (the picture stops for a "
+                    + "few seconds), or to keep running during calls by using location (needs Always location "
+                    + "access and uses slightly more battery).")
         default: return nil
         }
     }
@@ -1436,15 +1445,25 @@ public struct CastCopy: Sendable, Equatable {
     /// 「几选一」的那一种，各档在界面上的叫法。这一项没有这一档的是 nil。
     ///
     /// 「车机热点信道」：各档叫「信道 N」，头一档（现在的做法）后面带「（默认）」。
+    /// 「通话期间的处理」：头一档「关闭（默认）」，另两档各说做什么。
     public func experimentOption(_ id: String, _ option: String) -> String? {
-        guard id == Experiments.wifiChannel, case .choice(let options)? = Experiments.find(id)?.kind,
-            options.contains(option)
+        guard case .choice(let options)? = Experiments.find(id)?.kind, options.contains(option)
         else { return nil }
-        let number = Experiments.wifiChannelNumber(option)
-        if option == options.first {
-            return pick("信道 \(number)（默认）", "Channel \(number) (Default)")
+        switch id {
+        case Experiments.wifiChannel:
+            let number = Experiments.wifiChannelNumber(option)
+            if option == options.first {
+                return pick("信道 \(number)（默认）", "Channel \(number) (Default)")
+            }
+            return pick("信道 \(number)", "Channel \(number)")
+        case Experiments.callFreeze:
+            switch Experiments.callFreezeRemedy(option) {
+            case .off: return pick("关闭（默认）", "Off (Default)")
+            case .rebuild: return pick("恢复后重新连接", "Reconnect After Resuming")
+            case .location: return pick("通话时使用定位", "Use Location During Calls")
+            }
+        default: return nil
         }
-        return pick("信道 \(number)", "Channel \(number)")
     }
 
     public var about: String { pick("关于", "About") }

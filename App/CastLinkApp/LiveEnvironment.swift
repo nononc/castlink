@@ -149,7 +149,10 @@ enum LiveEnvironment {
         var keepAlive: (any CastKeepAlive)?
         // [裁:CarPlay同机 开始]
         // 车载界面跑在 App 自己的进程里：投屏期间循环播静音，不让系统在锁屏、离开 App 之后把 App 挂起。
-        keepAlive = LiveKeepAlive(clock: clock, notes: notes) { musicProbe?.fields(at: $0) ?? [] }
+        // 实验功能的盒子也交过去：「通话期间的处理」选了「通话时使用定位」时，静音让着通话的那一段拿定位顶着。
+        keepAlive = LiveKeepAlive(clock: clock, notes: notes, experiments: experiments) {
+            musicProbe?.fields(at: $0) ?? []
+        }
         // [裁:CarPlay同机 结束]
         var environment = CastEnvironment(
             runtime: runtime, sinks: sinks, sources: sources, store: store, localAddresses: addresses,

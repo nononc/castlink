@@ -107,6 +107,14 @@ public struct CarPlaySameDeviceConfig: Sendable, Equatable {
     /// 开投这一刻已知的昼夜状态（深色 / 夜间为 true）：在事件通道开监听前即写入 `EventBox`，
     /// 避免已配对手机抢在 `start()` 返回前连入时首包先发白天再切夜间。
     public var initialNightMode: Bool
+    /// 出过画面之后我们的进程被冻住这么久以上（通话把保活的静音打断、系统把 App 挂起），醒来就把手机这一通
+    /// 挂断、请它重新连一次（默认 nil：不管；供实验功能 `Experiments.callFreeze` 的「恢复后重新连接」，用的数是
+    /// `freezeWorthRecalling`）。
+    ///
+    /// 为什么：冻住的这一段车载连接多半还在，可手机那一头的声音从此对不上拍，醒来之后断断续续一分多钟（真机
+    /// 上冻 28.8 秒那一次手机 70 秒里丢了 14.8 秒声音；冻得久到连接自己重建的那一次声音是好的）。代价是画面
+    /// 断几秒。怎么认「被冻过」见 `FreezeLookout`。
+    public var recallsPhoneAfterFreeze: TimeSpan?
     /// Phase 1 `SETUP` 答应的功能列表覆盖（`nil` 沿用默认 `["viewAreas"]`，H.265 时带 `"hevc"`）。
     public var enabledCarPlayFeatures: [String]?
     /// 设备 MAC 标识（6 字节本地管理单播 MAC，格式 `XX:XX:XX:XX:XX:XX`）。
@@ -145,6 +153,7 @@ public struct CarPlaySameDeviceConfig: Sendable, Equatable {
         enablesVideoBackpressure: Bool = false,
         yieldsMainAudio: Bool = true,
         initialNightMode: Bool = false,
+        recallsPhoneAfterFreeze: TimeSpan? = nil,
         enabledCarPlayFeatures: [String]? = nil,
         deviceID: String = CarPlaySameDeviceConfig.defaultDeviceID,
         pairingID: String = CarPlaySameDeviceConfig.defaultPairingID,
@@ -177,6 +186,7 @@ public struct CarPlaySameDeviceConfig: Sendable, Equatable {
         self.enablesVideoBackpressure = enablesVideoBackpressure
         self.yieldsMainAudio = yieldsMainAudio
         self.initialNightMode = initialNightMode
+        self.recallsPhoneAfterFreeze = recallsPhoneAfterFreeze
         self.enabledCarPlayFeatures = enabledCarPlayFeatures
         self.deviceID = deviceID
         self.pairingID = pairingID
@@ -191,6 +201,11 @@ public struct CarPlaySameDeviceConfig: Sendable, Equatable {
         self.knownControllers = knownControllers
         self.setupPIN = setupPIN
     }
+
+    /// `recallsPhoneAfterFreeze` 打开时用的数：冻了 5 秒以上才值得重建。系统给后台的那一段用完才会冻，冻一次
+    /// 少说几秒；重建一次画面断几秒，声音对不上拍是一分多钟，所以门槛往低里放。再短的（一两秒）照 `Overslept`
+    /// 的门槛本来就认不准。真机上多短的冻结会让声音对不上拍还没量过。
+    public static let freezeWorthRecalling = TimeSpan.seconds(5)
 
     /// 配对协议层（pair-setup M6 / pair-verify M2）使用的配件标识符字节，恒等于 `pairingID` 的 UTF-8。
     public var accessoryID: Data { Data(pairingID.utf8) }

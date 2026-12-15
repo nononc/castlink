@@ -21,19 +21,41 @@ import UIKit
 /// 要让着（通话结束后还有 5 秒冷却），这一段没有静音在播；进后台时要的那一段早就到点了，系统可以在规则
 /// 醒过来重新播之前把 App 挂起。所以每收到一次系统通知（被打断、打断结束、媒体服务重置、声音去向变了），
 /// 只要还在投、App 在后台，就再向系统要一段兜住。
+///
+/// 第三道（实验功能「通话期间的处理」选了「通话时使用定位」才有）：通话一长，上面那一段也用完了，App 照样被
+/// 冻住。规则让着满 10 秒就叫定位顶上（`LocationStandIn`），静音播起来再叫它走；选没选是规则每次现问的，
+/// 定位要的权限在开投那一刻备。
 final class LiveKeepAlive: CastKeepAlive {
     private let rules: BackgroundKeepAlive
     private let watcher: SilenceDisturbanceWatcher
     private let audioWatch: CastAudioWatch?
+    private let experiments: CurrentExperiments
     #if canImport(UIKit)
     private let backgroundTask: CastBackgroundTask
+    private let standIn: LocationStandIn
     #endif
 
+    /// 「通话期间的处理」这会儿选的是不是「通话时使用定位」。
+    private static func usesLocation(_ experiments: CurrentExperiments) -> Bool {
+        Experiments.callFreezeRemedy(experiments.option(Experiments.callFreeze)) == .location
+    }
+
+    /// - Parameter experiments: 设置里「实验功能」那一组此刻拨成了什么；和内容源、接收端读的是同一个盒子。
     init(
-        clock: any TimeSource, notes: (any DiagnosticNotes)?,
+        clock: any TimeSource, notes: (any DiagnosticNotes)?, experiments: CurrentExperiments,
         music: @escaping @Sendable (Instant) -> [DiagnosticNote.Field]
     ) {
-        let rules = BackgroundKeepAlive(playback: SilenceLoopPlayer(notes: notes), clock: clock, notes: notes)
+        self.experiments = experiments
+        #if canImport(UIKit)
+        let standIn = LocationStandIn(notes: notes)
+        self.standIn = standIn
+        #else
+        let standIn: (any KeepAliveStandIn)? = nil
+        #endif
+        let rules = BackgroundKeepAlive(
+            playback: SilenceLoopPlayer(notes: notes), clock: clock, notes: notes,
+            standIn: standIn,
+            wantsStandIn: { LiveKeepAlive.usesLocation(experiments) })
         self.rules = rules
         let audioWatch = notes.map { CastAudioWatch(clock: clock, notes: $0, music: music) }
         self.audioWatch = audioWatch
@@ -73,6 +95,8 @@ final class LiveKeepAlive: CastKeepAlive {
     func castWillStart() async {
         #if canImport(UIKit)
         await backgroundTask.castBegan()
+        // 定位的权限趁这时候备：电话来的时候 App 多半在后台，系统在后台不弹窗。
+        if LiveKeepAlive.usesLocation(experiments) { await standIn.prepare() }
         #endif
         await rules.castWillStart()
     }

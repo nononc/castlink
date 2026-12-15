@@ -158,6 +158,12 @@ enum ExperimentalCarPlayRegistration {
                     debugConfig.enablesSiriMicrophoneUplink = true
                     debugConfig.forwardsSiriAudio = true
                 }
+                // 「通话期间的处理」选了「恢复后重新连接」：进程被冻过，醒来就请手机重新连一次。另一档
+                // （「通话时使用定位」）不归内容源管，在保活那一头（`LiveKeepAlive`）。
+                let remedy = Experiments.callFreezeRemedy(experiments.option(Experiments.callFreeze))
+                if remedy == .rebuild {
+                    debugConfig.recallsPhoneAfterFreeze = CarPlaySameDeviceConfig.freezeWorthRecalling
+                }
             }
             // 这一遍的声音经不经投屏走（`request.carriesAudio`——设置里「投屏时传输声音」在开投那一刻的值，
             // 控制器带过来的；关着的不向手机报投屏音频）。配成了什么记在 `carplay.same_device.started` 里。

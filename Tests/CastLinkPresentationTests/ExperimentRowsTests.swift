@@ -164,29 +164,35 @@ final class ExperimentRowsTests: XCTestCase {
     func testTheCountOnTheSettingsRowMatchesTheSwitchesDrawnOn() {
         let chinese = CastPresentation(copy: .chineseSimplified)
         let toggles = Experiments.all.filter { $0.kind == .toggle }.map(\.id)
-        // 几选一的只有「车机热点信道」一项：选了别的档也算一项（那一页上它行尾写的不是默认那一档）。
+        // 几选一的有「车机热点信道」「通话期间的处理」两项：各自选了别的档也各算一项（那一页上它行尾写的不是
+        // 默认那一档）。
         XCTAssertEqual(
-            Experiments.all.filter { $0.kind != .toggle }.map(\.id), [Experiments.wifiChannel],
-            "前提：现在在试的除了开关只有这一项几选一")
+            Experiments.all.filter { $0.kind != .toggle }.map(\.id),
+            [Experiments.wifiChannel, Experiments.callFreeze],
+            "前提：现在在试的除了开关只有这两项几选一")
         for mask in 0..<(1 << toggles.count) {
             for channel in ["ch36", "ch161"] {
-                var choices = ExperimentChoices()
-                for (index, id) in toggles.enumerated() {
-                    choices.set(id, on: mask & (1 << index) != 0)
-                }
-                choices.choose(Experiments.wifiChannel, channel)
-                for sendsAudio in [true, false] {
-                    let rows = chinese.experimentRows(
-                        CastSettings(sendsAudio: sendsAudio, experiments: choices))
-                    let picked = rows.filter {
-                        guard case .choice(let options, let selected) = $0.control else { return false }
-                        return selected != options.first?.id
-                    }.count
-                    let drawnOn = rows.filter { $0.control == .toggle(isOn: true) }.count + picked
-                    XCTAssertEqual(picked, channel == "ch36" ? 0 : 1)
-                    XCTAssertEqual(
-                        chinese.experimentsEntry(choices)?.value, drawnOn == 0 ? nil : "已开启 \(drawnOn) 项",
-                        "拨法 \(mask)，信道 \(channel)，传输声音 \(sendsAudio)")
+                for remedy in ["off", "rebuild", "location"] {
+                    var choices = ExperimentChoices()
+                    for (index, id) in toggles.enumerated() {
+                        choices.set(id, on: mask & (1 << index) != 0)
+                    }
+                    choices.choose(Experiments.wifiChannel, channel)
+                    choices.choose(Experiments.callFreeze, remedy)
+                    for sendsAudio in [true, false] {
+                        let rows = chinese.experimentRows(
+                            CastSettings(sendsAudio: sendsAudio, experiments: choices))
+                        let picked = rows.filter {
+                            guard case .choice(let options, let selected) = $0.control else { return false }
+                            return selected != options.first?.id
+                        }.count
+                        let drawnOn = rows.filter { $0.control == .toggle(isOn: true) }.count + picked
+                        XCTAssertEqual(picked, (channel == "ch36" ? 0 : 1) + (remedy == "off" ? 0 : 1))
+                        XCTAssertEqual(
+                            chinese.experimentsEntry(choices)?.value,
+                            drawnOn == 0 ? nil : "已开启 \(drawnOn) 项",
+                            "拨法 \(mask)，信道 \(channel)，通话 \(remedy)，传输声音 \(sendsAudio)")
+                    }
                 }
             }
         }
@@ -331,7 +337,9 @@ final class ExperimentRowsTests: XCTestCase {
                     .init(id: "ch153", label: "信道 153"), .init(id: "ch157", label: "信道 157"),
                     .init(id: "ch161", label: "信道 161"),
                 ], selected: "ch36"))
-        XCTAssertEqual(Experiments.all.last?.id, Experiments.wifiChannel, "排在那一页的最后")
+        XCTAssertEqual(
+            Experiments.all.map(\.id).suffix(2), [Experiments.wifiChannel, Experiments.callFreeze],
+            "排在「通话期间的处理」前面")
 
         choices.choose(Experiments.wifiChannel, "ch161")
         let english = try XCTUnwrap(en.experimentRows(choices).first { $0.id == Experiments.wifiChannel })
@@ -371,6 +379,97 @@ final class ExperimentRowsTests: XCTestCase {
                 "ssid: $0.networkName, password: $0.password, channel: channel,"))
         XCTAssertFalse(registration.contains("channel: debugChannel"), "不再直接拿调试参数那一个数")
         XCTAssertTrue(registration.contains("let debugChannel: UInt8? = nil"), "正式构建里没有调试参数")
+    }
+
+    /// 「通话期间的处理」那一行：三选一，头一档「关闭（默认）」；说明说清为什么会有这一项、两档各做什么、各自的
+    /// 代价（画面断几秒；要「始终」定位权限、多耗一点电），后面接生效那一句。
+    func testTheCallHandlingRowOffersRebuildingOrLocationWithOffAsTheDefault() throws {
+        let zh = CastPresentation(copy: .chineseSimplified)
+        let en = CastPresentation(copy: .english)
+        var choices = ExperimentChoices()
+        let row = try XCTUnwrap(zh.experimentRows(choices).first { $0.id == Experiments.callFreeze })
+        XCTAssertEqual(row.title, "通话期间的处理")
+        XCTAssertEqual(
+            row.note,
+            "通话较长时，系统可能暂停 CastLink，恢复后声音会断续一段时间。可选择恢复后重新连接车载界面（画面将中断数秒），"
+                + "或在通话期间使用定位保持运行（需「始终」允许定位，耗电略增）。下次投屏时生效。")
+        XCTAssertTrue(row.isEnabled)
+        XCTAssertEqual(
+            row.control,
+            .choice(
+                options: [
+                    .init(id: "off", label: "关闭（默认）"), .init(id: "rebuild", label: "恢复后重新连接"),
+                    .init(id: "location", label: "通话时使用定位"),
+                ], selected: "off"))
+        XCTAssertTrue(
+            zh.experimentRows(CastSettings(sendsAudio: false)).first { $0.id == Experiments.callFreeze }?
+                .isEnabled ?? false, "不随「投屏时传输声音」置灰：不传声音的投屏照样会被冻住")
+
+        choices.choose(Experiments.callFreeze, "location")
+        let english = try XCTUnwrap(en.experimentRows(choices).first { $0.id == Experiments.callFreeze })
+        XCTAssertEqual(english.title, "Call Handling")
+        XCTAssertEqual(
+            english.note,
+            "During a long call the system may pause CastLink, and sound stutters for a while after it resumes. "
+                + "Choose to reconnect the in-car interface once CastLink resumes (the picture stops for a few "
+                + "seconds), or to keep running during calls by using location (needs Always location access and "
+                + "uses slightly more battery). Takes effect at the next cast.")
+        guard case .choice(let options, let selected) = english.control else { return XCTFail("不是几选一") }
+        XCTAssertEqual(selected, "location")
+        XCTAssertEqual(
+            options.map(\.label), ["Off (Default)", "Reconnect After Resuming", "Use Location During Calls"])
+        XCTAssertNil(CastCopy.chineseSimplified.experimentOption(Experiments.callFreeze, "ch36"))
+        XCTAssertNil(CastCopy.chineseSimplified.experimentOption(Experiments.wifiChannel, "rebuild"))
+    }
+
+    /// 苹果端入口接线（Linux 不编 `App/`，拿源码文字钉死）：「通话期间的处理」的两档各接到它管的那一头——
+    /// 「恢复后重新连接」配进同机源（冻过多久才重建用源自己定的那个数），「通话时使用定位」交给保活（规则每次
+    /// 现问这一档选没选；定位那一头在开投时备好权限）。两处读的都是同一个盒子，所以互斥。
+    func testAppCompositionRootWiresTheCallHandlingChoiceIntoTheSourceAndTheKeepAlive() throws {
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        func read(_ path: String) throws -> String {
+            try String(contentsOf: root.appendingPathComponent(path), encoding: .utf8)
+        }
+        let registration = try read("App/CastLinkApp/ExperimentalCarPlayRegistration.swift")
+        XCTAssertTrue(
+            registration.contains(
+                """
+                                let remedy = Experiments.callFreezeRemedy(experiments.option(Experiments.callFreeze))
+                                if remedy == .rebuild {
+                                    debugConfig.recallsPhoneAfterFreeze = CarPlaySameDeviceConfig.freezeWorthRecalling
+                                }
+                """),
+            "同机源注册须按 callFreeze 的「rebuild」档打开醒来重建")
+        let environment = try read("App/CastLinkApp/LiveEnvironment.swift")
+        XCTAssertTrue(
+            environment.contains(
+                "keepAlive = LiveKeepAlive(clock: clock, notes: notes, experiments: experiments) {"),
+            "保活须拿到实验功能的盒子")
+        let keepAlive = try read("App/CastLinkApp/LiveKeepAlive.swift")
+        for wired in [
+            "Experiments.callFreezeRemedy(experiments.option(Experiments.callFreeze)) == .location",
+            "standIn: standIn,",
+            "wantsStandIn: { LiveKeepAlive.usesLocation(experiments) })",
+            "if LiveKeepAlive.usesLocation(experiments) { await standIn.prepare() }",
+        ] {
+            XCTAssertTrue(keepAlive.contains(wired), "LiveKeepAlive.swift 里没有 \(wired)")
+        }
+        // 定位顶着要系统认：后台模式里有「定位」（没有的话打开后台定位那一句会让 App 当场崩），两句权限说明两种
+        // 语言都有。
+        let plist = try read("App/CastLinkApp/Info.plist")
+        XCTAssertTrue(plist.contains("<string>location</string>"))
+        for key in ["NSLocationWhenInUseUsageDescription", "NSLocationAlwaysAndWhenInUseUsageDescription"] {
+            XCTAssertTrue(plist.contains("<key>\(key)</key>"), "Info.plist 里没有 \(key)")
+            for language in ["zh-Hans", "en"] {
+                let strings = try read("App/CastLinkApp/\(language).lproj/InfoPlist.strings")
+                XCTAssertTrue(strings.contains("\"\(key)\" = \""), "\(language) 的权限说明里没有 \(key)")
+            }
+        }
+        let standIn = try read("App/CastLinkApp/LocationStandIn.swift")
+        XCTAssertTrue(
+            standIn.contains("backgroundModes.contains(\"location\")"), "打开后台定位之前先看后台模式里有没有「定位」")
+        XCTAssertFalse(standIn.contains(".coordinate"), "位置本身一个字都不读")
     }
 
     /// 上一条说的那一行是展示层给的；设置页（只在 Apple 平台上编）得真照它画：拿整份设置去要各行（不是只拿实验功能的

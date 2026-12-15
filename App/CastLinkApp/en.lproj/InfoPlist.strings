@@ -1,2 +1,4 @@
 "NSLocalNetworkUsageDescription" = "CastLink uses the local network to find your car and send your screen to it.";
 "NSBluetoothAlwaysUsageDescription" = "CastLink uses Bluetooth to find your car and see what is needed to connect to it.";
+"NSLocationWhenInUseUsageDescription" = "CastLink uses location only to keep casting running during phone calls. It does not read or store your location."; /* [裁:CarPlay同机] */
+"NSLocationAlwaysAndWhenInUseUsageDescription" = "CastLink uses location only to keep casting running during phone calls. It does not read or store your location."; /* [裁:CarPlay同机] */

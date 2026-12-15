@@ -80,6 +80,8 @@ public enum Experiments {
     public static let siriCarMic = "siriCarMic"
     /// 「车机热点信道」：请手机来连车机热点的那一包（`0x4301`）里带哪个信道（`wifiChannelNumber`）。
     public static let wifiChannel = "wifiChannel"
+    /// 「通话期间的处理」：通话把保活的静音打断、App 被系统冻住这件事怎么治（`CallFreezeRemedy`）。
+    public static let callFreeze = "callFreeze"
 
     /// 先后就是设置页上的先后。
     public static let all: [Experiment] = [
@@ -90,7 +92,29 @@ public enum Experiments {
         Experiment(ignoreActivation, defaultOn: true, effect: .nextCast),
         Experiment(siriCarMic, effect: .nextCast),
         Experiment(wifiChannel, choices: ["ch36", "ch149", "ch153", "ch157", "ch161"], effect: .nextCast),
+        Experiment(callFreeze, choices: ["off", "rebuild", "location"], effect: .nextCast),
     ]
+
+    /// 「通话期间的处理」的三档；档的名字就是存档里的词（和 `all` 里那一行写的三档是同一组，用例对着）。
+    ///
+    /// 治的是这件事：通话会打断保活用的那段静音，通话一长（系统给后台的那几十秒用完）App 被系统冻住。车载
+    /// 连接多半还在，可手机那一头的声音从此对不上拍——真机上两次都是醒来之后音乐断断续续一分多钟；冻得久到
+    /// 连接整个重建的那一次声音是好的。两种治法各占一档、互斥，拿真机对比。
+    public enum CallFreezeRemedy: String, Sendable, CaseIterable {
+        /// 现在的做法：不管。
+        case off
+        /// 醒来就重建车载连接：内容源认出进程被冻过，把手机这一通挂断、请它重新连一次（画面断几秒）。
+        case rebuild
+        /// 通话时拿定位顶着：静音让着通话的那一段开定位，系统不冻 App（要「始终」定位权限）。
+        case location
+    }
+
+    /// 「通话期间的处理」选的那一档。没选过（nil）、不是表里那一项的档的，一律是现在的做法（不管）。
+    public static func callFreezeRemedy(_ option: String?) -> CallFreezeRemedy {
+        guard let option, case .choice(let options)? = find(callFreeze)?.kind, options.contains(option)
+        else { return .off }
+        return CallFreezeRemedy(rawValue: option) ?? .off
+    }
 
     /// 「车机热点信道」选的那一档是几号信道：档的名字是 `ch` 接信道号。没选过（nil）、不是表里那一项的档的，
     /// 一律是现在的做法 36。

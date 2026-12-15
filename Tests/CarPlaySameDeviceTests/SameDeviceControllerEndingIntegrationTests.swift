@@ -804,6 +804,170 @@ final class SameDeviceControllerEndingIntegrationTests: XCTestCase {
             }, "到点前已停投，不应再触发 hangUpOnPhone()")
     }
 
+    /// 「恢复后重新连接」（`recallsPhoneAfterFreeze`）：出过画面之后进程被冻住（通话把保活打断、系统把 App 挂起），
+    /// 醒来认出冻了多久——不到门槛的放过；过了门槛就由我们这头把手机这一通挂断，照平时「手机走了」那条路请它
+    /// 重新连一次，手机回来接着出画面。之后照常走不再挂。
+    func testWakingFromALongFreezeHangsUpAndRecallsThePhoneWhileAShortOneIsLetPass() async throws {
+        let rig = try await startFreezeRig(recallsPhoneAfterFreeze: .seconds(5))
+        let hangUps: @Sendable () -> [DiagnosticNote] = {
+            rig.notes.snapshot().filter { $0.topic == "carplay.receiver.control" && $0["event"] == "hungUp" }
+        }
+
+        // 1. 冻了 3 秒（闹钟晚 2 秒）：不到 5 秒的门槛，不动手机。
+        let beforeShortFreeze = rig.clock.scheduledCount
+        rig.clock.suspendAndWake(for: .seconds(3))
+        let lookingAgain = await rig.clock.newTimer(since: beforeShortFreeze, lasting: .seconds(1))
+        XCTAssertTrue(lookingAgain, "醒来之后照常接着看")
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertEqual(hangUps().count, 0, "冻得短的放过")
+        XCTAssertFalse(rig.notes.snapshot().contains { $0.topic == "carplay.same_device.recall" })
+
+        // 2. 冻了 30 秒：醒来记一笔冻了多久，挂断手机的控制连接 → 满 1 秒去抖后补发 0x4301。
+        let beforeDebounce = rig.clock.scheduledCount
+        rig.clock.suspendAndWake(for: .seconds(30))
+        let sawHungUp = await waitUntil { hangUps().contains { $0["connections"] == "1" } }
+        XCTAssertTrue(sawHungUp, "醒来应调用 hangUpOnPhone() 并记 event=hungUp connections=1")
+        let recalls = rig.notes.snapshot().filter { $0.topic == "carplay.same_device.recall" }
+        XCTAssertEqual(recalls.count, 1)
+        XCTAssertEqual(recalls.first?["reason"], "frozen")
+        XCTAssertEqual(recalls.first?["frozenMs"], "29000", "那只每秒的闹钟晚了多久：比真冻的少不到一秒")
+        let debounceArmed = await waitForNewTimer(.seconds(1), on: rig.clock, after: beforeDebounce)
+        XCTAssertTrue(debounceArmed, "挂断后应进入 1 秒去抖窗口")
+        rig.clock.advance(by: .seconds(1))
+        let sawRecall = await waitUntil {
+            let count = await rig.host.startSessionCount()
+            let recalling = await rig.controller.snapshot.session?.sourceActivity.isRecallingPhone
+            return count == 2 && recalling == true
+        }
+        XCTAssertTrue(sawRecall, "满 1 秒去抖后应补发 0x4301 并置 isRecallingPhone=true")
+
+        // 3. 手机重新接入并继续送帧 → 接着出画面；之后照常走，不再挂断。
+        let framesBeforeReturn = rig.sink.videoFrameCount()
+        let phone2 = try await rig.connectPhone(2)
+        let resumed = await waitUntil {
+            let recalling = await rig.controller.snapshot.session?.sourceActivity.isRecallingPhone
+            return rig.sink.videoFrameCount() > framesBeforeReturn && recalling == false
+        }
+        XCTAssertTrue(resumed, "手机回来后应恢复出帧并复位 isRecallingPhone=false")
+        for _ in 0..<10 { rig.clock.advance(by: .seconds(1)) }
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertEqual(hangUps().count, 1, "没再冻过：不得再次挂断")
+        let stillActive = await rig.controller.snapshot.session != nil
+        XCTAssertTrue(stillActive)
+
+        await phone2.close()
+        await rig.phone.close()
+        await rig.controller.stopCasting()
+        // 停了之后闹钟撤了：再「冻」多久也不动。
+        rig.clock.suspendAndWake(for: .seconds(60))
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertEqual(hangUps().count, 1, "停投之后不应再触发 hangUpOnPhone()")
+    }
+
+    /// 没开这一项（默认）：冻多久醒来都不由我们这头挂断手机——现在的做法不变。
+    func testWithoutTheOptionWakingFromAFreezeLeavesThePhoneAlone() async throws {
+        let rig = try await startFreezeRig(recallsPhoneAfterFreeze: nil)
+
+        rig.clock.suspendAndWake(for: .seconds(30))
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        XCTAssertFalse(
+            rig.notes.snapshot().contains {
+                ($0.topic == "carplay.receiver.control" && $0["event"] == "hungUp")
+                    || $0.topic == "carplay.same_device.recall"
+            }, "默认不管：不挂断、不记")
+        await rig.phone.close()
+        await rig.controller.stopCasting()
+    }
+
+    private struct FreezeRig {
+        let clock: VirtualClock
+        let notes: IntegrationNoteRecorder
+        let runtime: RuntimeEnv
+        let sink: IntegrationStubSink
+        let host: IntegrationIAP2Host
+        let controller: CastController
+        let phone: StreamingCarPlayPhone
+        let connectPhone: @Sendable (_ streamConnectionID: UInt64) async throws -> StreamingCarPlayPhone
+    }
+
+    /// 起一遍同机投屏、接进一部假手机、出了第一帧（控制器记了 `cast.picture.first`）的台子。
+    private func startFreezeRig(recallsPhoneAfterFreeze: TimeSpan?) async throws -> FreezeRig {
+        let clock = VirtualClock()
+        let fabric = InMemoryFabric()
+        let notes = IntegrationNoteRecorder()
+        let accessory = CarPlayCrypto.generateEd25519()
+        let controllerKey = CarPlayCrypto.generateEd25519()
+        let controllerID = Data("iphone-freeze-recall-controller".utf8)
+        let config = CarPlaySameDeviceConfig(
+            deviceName: "CastLink-FreezeRecall",
+            recallsPhoneAfterFreeze: recallsPhoneAfterFreeze,
+            accessoryLTSK: accessory.privateKey,
+            accessoryLTPK: accessory.publicKey,
+            knownControllers: [controllerID: controllerKey.publicKey])
+        let runtime = RuntimeEnv(
+            clock: clock, random: DeterministicRandom(), fabric: fabric, notes: notes)
+        let sink = IntegrationStubSink()
+        let host = IntegrationIAP2Host(mode: .normal)
+        let sourceOption = SourceOption(id: SourceID("carplay.same-device")) {
+            CarPlaySameDeviceSource.liveIAP2(
+                identityStore: IntegrationIdentityStore(),
+                transport: host,
+                signer: IntegrationAuthSigner(),
+                localAddress: "127.0.0.1",
+                clock: clock,
+                timings: IAP2SameDeviceActivator.Timings(
+                    synDelay: .milliseconds(100),
+                    controlLostDebounce: .seconds(1),
+                    controlReconnectTimeout: .seconds(30)),
+                config: config,
+                notes: notes)
+        }
+        let env = CastEnvironment(
+            runtime: runtime,
+            sinks: [sink],
+            sources: [sourceOption],
+            store: InMemoryKeyValueStore(),
+            localAddresses: IntegrationLocalAddresses())
+        let controller = CastController(env)
+        await controller.startDiscovery()
+        let foundRow = await waitUntil { await !controller.snapshot.receivers.rows.isEmpty }
+        XCTAssertTrue(foundRow)
+        let rowOpt = await controller.snapshot.receivers.rows.first
+        let row = try XCTUnwrap(rowOpt)
+        await controller.cast(to: row)
+
+        let started = await waitUntil { await Self.rigStarted(controller: controller, notes: notes) }
+        XCTAssertTrue(started)
+        clock.advance(by: .milliseconds(100))
+        let requested = await waitUntil { await host.startSessionCount() == 1 }
+        XCTAssertTrue(requested)
+
+        let accessoryKey = accessory.publicKey
+        let controllerSecret = controllerKey.privateKey
+        let connectPhone: @Sendable (UInt64) async throws -> StreamingCarPlayPhone = { connection in
+            let phone = StreamingCarPlayPhone(
+                controllerID: controllerID, controllerLTSK: controllerSecret,
+                accessoryLTPK: accessoryKey, streamConnectionID: connection)
+            try await phone.connect(
+                env: runtime, host: "carplay-receiver",
+                sps: SyntheticH264.sps(displayWidth: 1920, displayHeight: 1080),
+                pps: SyntheticH264.pps
+            ) { _ in }
+            try await phone.send(Data([0, 0, 0, 1, 0x65, 0x88, 0x01]))
+            return phone
+        }
+        let phone = try await connectPhone(1)
+        // 闹钟是在第一帧交给控制器之前挂上的：控制器记了「首图」，它就已经在看了。
+        let sawFirstPicture = await waitUntil {
+            notes.snapshot().contains { $0.topic == "cast.picture.first" }
+        }
+        XCTAssertTrue(sawFirstPicture)
+        return FreezeRig(
+            clock: clock, notes: notes, runtime: runtime, sink: sink, host: host, controller: controller,
+            phone: phone, connectPhone: connectPhone)
+    }
+
     func testDisplayDeclarationFlowsFromSameDeviceConfigToReceiverAndSupports4KCapabilities()
         async throws
     {
