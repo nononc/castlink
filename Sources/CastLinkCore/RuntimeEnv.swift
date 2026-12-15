@@ -26,6 +26,9 @@ public struct RuntimeEnv: Sendable {
     /// 可选的「记一笔」端口（真机 = 现场诊断记录器，仿真 = `RecordingNotes`）。
     /// 插件把查问题用得上、而快照里没有的事记在这里；没给就什么都不记。规矩见 `DiagnosticNotes`。
     public let notes: (any DiagnosticNotes)?
+    /// 只给这一次投屏的源，不把某种接收端的解码限制套在别的接收端上。
+    package private(set) var avcRecoveryCheck: AVCRecoveryCheck?
+
     public init(
         clock: any TimeSource, random: any RandomSource, fabric: any TransportFabric,
         connectivity: (any ConnectivityMonitor)? = nil,
@@ -46,6 +49,12 @@ public struct RuntimeEnv: Sendable {
         self.datagrams = datagrams
         self.localAddresses = localAddresses
         self.notes = notes
+    }
+
+    package func forSource(sendingTo sink: any ProjectionSink) -> Self {
+        var copy = self
+        copy.avcRecoveryCheck = (sink as? any AVCRecoveryCheckingSink)?.avcRecoveryCheck
+        return copy
     }
 
     /// 记一笔（没接记录器时什么都不做）。`env.note("link.lost")`

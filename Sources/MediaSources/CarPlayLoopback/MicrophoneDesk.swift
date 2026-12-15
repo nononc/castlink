@@ -330,8 +330,10 @@ actor MicrophoneDesk {
         if invocation?.line != active?.id { invocation = nil }
         let format = active?.line.format
         if request?.sampleRate != format?.sampleRate {
+            let demand = request?.demand
             request?.withdrawn?.fire()
             request = format.map { MicrophoneRequest(sampleRate: $0.sampleRate) }
+            request?.demand = demand ?? MicrophoneRequest.Demand()
             request?.withdrawn = OneShotSignal()
         }
         if let renewedAt, let active {

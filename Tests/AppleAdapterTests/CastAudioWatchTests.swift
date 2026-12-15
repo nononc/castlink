@@ -132,6 +132,34 @@ final class CastAudioWatchTests: XCTestCase {
         XCTAssertNil(trace.window)
     }
 
+    func testANewCallFirstSeenByTheFollowUpGetsItsOwnHangupWindow() throws {
+        for busy in [CallAudioTrace.Phone.pending, .connected, .held] {
+            var trace = CallAudioTrace()
+            let start = Instant(nanos: 0)
+            _ = trace.record(.start, onPhone, at: start)
+            _ = trace.record(.call, idle, at: start.adding(.milliseconds(100)), callEnded: true)
+            let first = try XCTUnwrap(trace.window)
+            // 第二通还没有发来接通通知，第一通的复查已经看到了忙线。
+            let active = Path(call: busy, outputs: [.hfp])
+            let sample = trace.record(.followUp, active, at: start.adding(.milliseconds(1100)), window: first)
+            XCTAssertNil(sample?["window"], "不能把新通话归到旧窗口")
+            XCTAssertNil(trace.window)
+            let later = start.adding(.milliseconds(1600))
+            let end = trace.record(.call, idle, at: later, callEnded: true)
+            let second = try XCTUnwrap(trace.window)
+            XCTAssertNotEqual(first, second)
+            XCTAssertEqual(second.since, later)
+            XCTAssertEqual(end?["afterMs"], "0")
+            XCTAssertNil(trace.record(.followUp, active, at: later, window: first))
+            XCTAssertEqual(trace.window, second, "旧回调不能取消新窗口")
+            for seconds: Int64 in [1, 5] {
+                let check = trace.record(.followUp, idle, at: later.adding(.seconds(seconds)), window: second)
+                XCTAssertEqual(check?["afterMs"], "\(seconds * 1000)")
+            }
+            XCTAssertNil(trace.window)
+        }
+    }
+
     /// 两次独立的免提使用都没有通话通知。第二次退出离第一次的 5 秒检查只剩 700 毫秒。
     func testSecondHandsFreeExitWithinFiveSecondsGetsItsOwnChecks() throws {
         var trace = CallAudioTrace()

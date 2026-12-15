@@ -766,6 +766,8 @@ public actor SessionCoordinator {
         self.onPresence = onPresence
         endedSessionStats = nil
         let microphoneBoard = MicrophoneUplinkBoard(clock: env.clock)
+        // 录音任务随接收端连接收尾，但空录音的重试条件跟着这一次投屏的连续需求走。
+        let microphoneRelay = MicrophoneRelayInHand()
         self.microphoneBoard = relaysMicrophone ? microphoneBoard : nil
         defer {
             self.microphoneBoard = nil
@@ -900,7 +902,7 @@ public actor SessionCoordinator {
         let frames: AsyncStream<MediaFrame>
         do {
             let format = session.negotiated
-            frames = try await source.start(prefer: format, env: env)
+            frames = try await source.start(prefer: format, env: env.forSource(sendingTo: sink))
             sourceFormat = format
         } catch {
             // 源起不来：刚建好的会话要拆掉，不能留着占端口。
@@ -947,6 +949,7 @@ public actor SessionCoordinator {
                     await self.musicRestarted(after: quiet, run: thisRun, notes: env.notes)
                 },
                 microphoneFor: relaysMicrophone ? source : nil, microphoneBoard: microphoneBoard,
+                microphoneRelay: microphoneRelay,
                 formatChanged: { format in
                     await self.formatChanged(format, source: source, notes: env.notes)
                 },
@@ -1143,6 +1146,7 @@ public actor SessionCoordinator {
         videoWaitsOn waitClock: (any TimeSource)?,
         audioRestart: AudioRestartWatch, musicRestarted: @escaping @Sendable (TimeSpan) async -> Void,
         microphoneFor microphoneSource: (any ProjectionSource)?, microphoneBoard: MicrophoneUplinkBoard,
+        microphoneRelay: MicrophoneRelayInHand,
         formatChanged: @escaping @Sendable (NegotiatedFormat) async -> Bool,
         presenceChanged: @escaping @Sendable (SinkPresence) async -> Void,
         fellBehind: (@Sendable (SinkPace) -> Void)?,
@@ -1233,9 +1237,12 @@ public actor SessionCoordinator {
             }
         }
         // 麦克风是反着走的一路：内容源说要，就在这条会话上开录、把声音转给它。跟着这条会话走——会话没了
-        // 这个任务跟着取消；下一条会话建好，新的这个任务看到内容源还要，自己重新去开。
+        // 这个任务跟着取消；下一条会话可以续上健康的录音，但不是无样本结束后的新授权。
         let microphoneWatcher = microphoneSource.map { source in
-            Task { await relayMicrophone(from: session, to: source, notes: notes, board: microphoneBoard) }
+            Task {
+                await relayMicrophone(
+                    from: session, to: source, notes: notes, board: microphoneBoard, inHand: microphoneRelay)
+            }
         }
         // 喊停（本任务被取消）照样传给发帧任务。
         let interruption = await withTaskCancellationHandler {
@@ -1284,12 +1291,12 @@ public actor SessionCoordinator {
     /// 采样率和交出去的块数，声音本身不记。
     private static func relayMicrophone(
         from session: any SinkSession, to source: any ProjectionSource, notes: (any DiagnosticNotes)?,
-        board: MicrophoneUplinkBoard
+        board: MicrophoneUplinkBoard, inHand: MicrophoneRelayInHand
     ) async {
         // 会话一没（所在任务被取消），转声音的那个任务要当场跟着停、并且当场知道「是会话没了」：等这个任务
         // 自己醒过来再去叫它就晚了——这中间会话收尾把录音流结束掉，它会把这当成「接收端自己不录了」记一笔
         // （机器忙的时候十遍里有一遍）。
-        let inHand = MicrophoneRelayInHand()
+        inHand.sessionBegan()
         await withTaskCancellationHandler {
             await watchMicrophone(from: session, to: source, notes: notes, inHand: inHand, board: board)
         } onCancel: {
@@ -1313,20 +1320,15 @@ public actor SessionCoordinator {
                 "session.microphone",
                 ["state": "stopped", "rate": "\(rate)", "chunks": "\(chunks)", "why": why])
         }
-        var recording: (rate: Int, renewal: Int, relay: Task<Int, Never>)?
+        var recording: (rate: Int, relay: Task<Int, Never>)?
         for await request in source.microphoneRequests() {
             if Task.isCancelled { break }
+            guard let reason = inHand.change(from: recording?.rate, to: request) else {
+                // 上条连接已无样本结束。新连接不虚构一条录音，也不为它发停录。
+                if recording == nil { board.set(.noData) }
+                continue
+            }
             if let current = recording {
-                // 操作只消费一次，即使当时录音还健康也不留到后面。没有 nil 就仍是同一段连续要求。
-                var invokedAt: Instant?
-                if let renewal = request?.renewal, renewal.id > current.renewal {
-                    recording?.renewal = renewal.id
-                    invokedAt = renewal.invokedAt
-                }
-                guard
-                    let reason = inHand.stopIfNeeded(
-                        currentRate: current.rate, nextRate: request?.sampleRate, invokedAt: invokedAt)
-                else { continue }
                 let chunks = await current.relay.value
                 recording = nil
                 // 等它收手的这一会儿里这条会话没了：停录的话不归这里说（会话收尾时自己定），照「会话没了」记。
@@ -1336,6 +1338,8 @@ public actor SessionCoordinator {
                 }
                 await session.stopMicrophone()
                 noteStopped(current.rate, chunks: chunks, why: reason.rawValue)
+            } else if request == nil {
+                board.set(idle)
             }
             if Task.isCancelled { break }
             guard let request, request.withdrawn?.isFired != true else { continue }
@@ -1382,7 +1386,7 @@ public actor SessionCoordinator {
                 return chunks
             }
             inHand.hold(relay)
-            recording = (rate, request.renewal?.id ?? 0, relay)
+            recording = (rate, relay)
         }
         // 走到这里：这条会话没了（被取消），或者内容源不再报变化了（它最后说的那一句一直作数，录着的接着
         // 录到这条会话结束——会话一没，转声音的任务当场被叫停，见 `relayMicrophone`）。
@@ -1649,9 +1653,9 @@ final class InputInjector: Sendable {
     }
 }
 
-/// 一条会话上正在转麦克风声音的那个任务，连同「有没有人叫它停」，放在一处。
+/// 同一次投屏上正在转麦克风声音的任务和重试条件。旧连接的看守、转发都已退出才会接新连接。
 ///
-/// 叫它停的有两种：内容源说不要了（看守任务来叫，`stop()`）；这条会话没了（`sessionEnded()`——在看守任务被
+/// 叫它停的有两种：内容源说不要了（看守任务来叫，`change`）；这条会话没了（`sessionEnded()`——在看守任务被
 /// 取消的那一下、由取消它的人当场叫，比会话收尾早）。转声音的任务据此分得清：录音流完了，是被叫停的、
 /// 是会话收尾把它结束的，还是接收端自己不录了。
 private final class MicrophoneRelayInHand: @unchecked Sendable {
@@ -1660,6 +1664,16 @@ private final class MicrophoneRelayInHand: @unchecked Sendable {
     private var toldToStop = false
     private var sessionGone = false
     private var emptyEnd: Instant?
+    private var demand: MicrophoneRequest.Demand?
+    private var consumedRenewal = 0
+
+    func sessionBegan() {
+        lock.withLock {
+            relay = nil
+            toldToStop = false
+            sessionGone = false
+        }
+    }
 
     /// 流自己结束才记。给过采样但还凑不够 20 ms 的，也不算无数据。
     func finished(emptyAt: Instant?) -> Bool {
@@ -1692,15 +1706,26 @@ private final class MicrophoneRelayInHand: @unchecked Sendable {
 
     /// 判断与标记停止在同一把锁里完成。仍在录时沿用同速率、换速率就重建；
     /// 上一次无样本结束后，单纯换格式也不是新的要求。明确撤回（nil）始终放行。
-    func stopIfNeeded(currentRate: Int, nextRate: Int?, invokedAt: Instant?) -> StopReason? {
+    func change(from currentRate: Int?, to request: MicrophoneRequest?) -> StopReason? {
         let action = lock.withLock { () -> (Task<Int, Never>?, StopReason)? in
             guard !sessionGone else { return nil }
+            if request == nil || demand !== request?.demand {
+                demand = request?.demand
+                emptyEnd = nil
+                consumedRenewal = 0
+            }
             var reason = StopReason.released
-            if let nextRate {
+            if let request {
+                // 即使当时还在健康录音也只消费一次。重订阅的同一条要求不能重用这个动作。
+                var invokedAt: Instant?
+                if let renewal = request.renewal, renewal.id > consumedRenewal {
+                    consumedRenewal = renewal.id
+                    invokedAt = renewal.invokedAt
+                }
                 if let emptyEnd {
                     guard let invokedAt, invokedAt >= emptyEnd else { return nil }
                     reason = .renewed
-                } else if nextRate == currentRate {
+                } else if request.sampleRate == currentRate {
                     return nil
                 }
             }

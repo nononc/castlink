@@ -152,6 +152,25 @@ final class KeyframeChaserTests: XCTestCase {
         }
     }
 
+    /// 每次要都收到一幅坏 IDR：不提前停，也不把它当成新一轮请求、从头算次数。
+    func testUnusableIDRsNeitherStopTheChaseNorResetItsBudget() async throws {
+        let stage = await Stage()
+        await stage.chaser.videoStarted(1)
+        await stage.chaser.pictureArrived(1, keyframe: false)
+        await stage.chaser.request()
+        for n in 1...KeyframeChaser.maxRequests {
+            try await stage.assertAsked(n, "第 \(n) 次请求")
+            await stage.chaser.pictureArrived(1, keyframe: true, usable: false)
+            try await stage.pass(KeyframeChaser.retryInterval, "坏 IDR 后保持原间隔")
+        }
+        try await waitUntil("最后一次仍未得到可用的答复") {
+            stage.notes.notes(about: "carplay.receiver.keyframe").last?["outcome"] == "unanswered"
+        }
+        try await stage.assertIdle("不再挂续追定时器")
+        try await stage.assertQuiet(KeyframeChaser.maxRequests, "八次到顶")
+        await stage.chaser.stop()
+    }
+
     /// 画面连接换了一条（同一通里重新起）：旧连接晚到的「我走了」不撤新连接的定时器——新连接一直没画面的话，
     /// 第 2 秒照样要。
     func testAnOldConnectionLeavingLateDoesNotStopTheWatchOnTheNewOne() async throws {

@@ -14,7 +14,7 @@ final class MeteredSource: ProjectionSource, @unchecked Sendable {
     private let audioLanes: AudioLaneMeter?
 
     /// - Parameters:
-    ///   - firsts: 给了它，内容源交出的第一帧画面、第一包声音各记一笔。
+    ///   - firsts: 记内容源起步和第一包声音。画面由 TailoredSink 在接纳后记，避免把拒收算作成功。
     ///   - dayNight: 给了它，昼夜经它送进内容源（接收端报的和手机自己的深浅色，听谁的由它定）；
     ///     不给，接收端报的昼夜原样转给内容源。
     ///   - preview: 给了它，每一帧画面经过时也让它看一眼（手机上的预览，见 `PreviewTap`）；它不等人、不改帧。
@@ -45,7 +45,6 @@ final class MeteredSource: ProjectionSource, @unchecked Sendable {
             switch frame {
             case .video(let video):
                 probe.record(bytes: video.annexB.count, keyframe: video.keyframe)
-                firsts?.video(video)
                 preview?.offer(video)
             case .audio(let audio):
                 firsts?.sound(audio)
@@ -196,8 +195,8 @@ final class EarlyEnding: @unchecked Sendable {
     }
 }
 
-/// 一次投屏里内容源交出的第一帧画面（第一个带画面的视频单元）、第一包声音，各记一笔
-/// （`cast.picture.first` / `cast.sound.first`）。
+/// 一次投屏里接收端接纳的第一帧画面、内容源交出的第一包声音，各记一笔
+/// （`cast.picture.first` / `cast.sound.first`）。画面只确认到本地，不是车机显示回执。
 ///
 /// 编排器的「出画面」是内容源起来那一刻报的；画面到没到、起来之后多久到的，只有这里看得到——界面上的
 /// 「正在投屏」就等这里的第一帧（`onFirstPicture`）。
@@ -214,7 +213,7 @@ final class FirstMediaNotes: @unchecked Sendable {
 
     /// - Parameters:
     ///   - number: 控制器给这一次投屏的编号（和 `cast.start` / `cast.end` 里的 `n` 是同一个）。
-    ///   - onFirstPicture: 第一帧画面经过时叫一声（在取帧的那个任务里叫，别在里面等）。
+    ///   - onFirstPicture: 第一帧画面被接纳时叫一声（在送帧的那个任务里叫，别在里面等）。
     init(
         number: Int, clock: any TimeSource, notes: (any DiagnosticNotes)?,
         onFirstPicture: (@Sendable () -> Void)? = nil
@@ -231,7 +230,7 @@ final class FirstMediaNotes: @unchecked Sendable {
         lock.withLock { if startedAt == nil { startedAt = now } }
     }
 
-    /// 内容源交出过画面没有。
+    /// 有没有一幅画面交给了接收端且没被本端拒绝。
     var hasSeenPicture: Bool { lock.withLock { sawPicture } }
 
     /// 一个视频单元经过。第一个带画面的记一笔、叫一声；只带参数集的那种单元不算。
@@ -300,7 +299,8 @@ enum CastPipeline {
     static func limited(
         _ sink: any ProjectionSink, by settings: CastSettings, sourceProvidesAudio: Bool,
         leavesAudioToThePhone: Bool = false,
-        startingAt pixels: (width: Int, height: Int)? = nil, fit: PictureFit? = nil
+        startingAt pixels: (width: Int, height: Int)? = nil, fit: PictureFit? = nil,
+        firsts: FirstMediaNotes? = nil
     ) -> any ProjectionSink {
         var target = sink
         if leavesAudioToThePhone, let aware = sink as? any AudioLeftToPhoneAware {
@@ -310,7 +310,8 @@ enum CastPipeline {
         // 首帧校验就拒收。
         return TailoredSink(
             inner: sized(target, by: settings, startingAt: pixels), maxFrameRate: settings.maxFrameRate,
-            sourceProvidesAudio: sourceProvidesAudio, fit: sink is any PictureSizeAdoptable ? fit : nil)
+            sourceProvidesAudio: sourceProvidesAudio, fit: sink is any PictureSizeAdoptable ? fit : nil,
+            firsts: firsts)
     }
 
     /// 尺寸这一样：先按「分辨率上限」收紧，再从记着的像素起步（认这个的接收端才认）。
@@ -409,16 +410,18 @@ enum CastPipeline {
 ///   不在这里相与的话，没有声音的源会被显示成带声音、排查也跟着说错。
 ///
 /// 别的一律原样转给里层，包括声音的三样（状态、停、恢复）——不转的话用到的是协议的默认实现，等于没有。
-struct TailoredSink: ProjectionSink {
+struct TailoredSink: AVCRecoveryCheckingSink {
     let inner: any ProjectionSink
     let maxFrameRate: Int
     let sourceProvidesAudio: Bool
     /// 接收端中途说「画面该是这么大」时怎么认（见 `PictureFit`）。nil：原样照办。
     var fit: PictureFit?
+    var firsts: FirstMediaNotes?
 
     var id: SinkID { inner.id }
     var capabilities: SinkCapabilities { inner.capabilities }
     var wantsGoodbyeBeforeLinkLoss: Bool { inner.wantsGoodbyeBeforeLinkLoss }
+    var avcRecoveryCheck: AVCRecoveryCheck? { (inner as? any AVCRecoveryCheckingSink)?.avcRecoveryCheck }
 
     func castBegins() { inner.castBegins() }
 
@@ -434,7 +437,7 @@ struct TailoredSink: ProjectionSink {
             session.negotiated, maxFrameRate: maxFrameRate, sourceProvidesAudio: sourceProvidesAudio)
         return Session(
             inner: session, maxFrameRate: maxFrameRate, sourceProvidesAudio: sourceProvidesAudio,
-            fitted: fit.map { FittedFormat(start: start, fit: $0) })
+            fitted: fit.map { FittedFormat(start: start, fit: $0) }, firsts: firsts)
     }
 
     private struct Session: SinkSession {
@@ -443,6 +446,7 @@ struct TailoredSink: ProjectionSink {
         let sourceProvidesAudio: Bool
         /// 要认像素的会话：它此刻认下的格式和认的办法。不认像素为 nil。
         let fitted: FittedFormat?
+        let firsts: FirstMediaNotes?
 
         /// 编排器收到格式变化的通知之后读的是它（不是通知里带的值），所以认像素的会话这里给的是认下的那个，
         /// 不是里层说的那个。
@@ -480,7 +484,17 @@ struct TailoredSink: ProjectionSink {
         }
 
         var inputEvents: AsyncStream<InputEvent> { inner.inputEvents }
-        func send(_ frame: MediaFrame) async throws { try await inner.send(frame) }
+        func send(_ frame: MediaFrame) async throws {
+            guard case .video(let video) = frame, let firsts, !firsts.hasSeenPicture else {
+                return try await inner.send(frame)
+            }
+            if let admitting = inner as? any PictureAdmittingSession {
+                guard try await admitting.sendVideoReportingAdmission(video) else { return }
+            } else {
+                try await inner.send(frame)
+            }
+            firsts.video(video)
+        }
         func closed() async { await inner.closed() }
         var audioOutputChanges: AsyncStream<SinkAudioOutput> { inner.audioOutputChanges }
         var presenceChanges: AsyncStream<SinkPresence> { inner.presenceChanges }

@@ -341,6 +341,14 @@ public actor BrowserReceiverSession {
         switch frame {
         case .video(let video):
             guard canPlay(video) else { return }
+            // 多观众入口已由 BrowserVideoNormalizer 过滤，单独使用会话时也不能让参数包解除等图。
+            // MSE 仍交给封装器出初始化段，只有它实际封出的画面片段才会记入 lastPictureNumber。
+            if decoderKind != Self.mseDecoder, video.keyframe,
+                let ranges = try? AnnexB.nalRanges(in: video.annexB),
+                !ranges.contains(where: { NALInspector.isVCL(video.annexB[$0], codec: video.codec) })
+            {
+                return
+            }
             if awaitingKeyframe {
                 guard video.keyframe else {
                     if catchingUp {

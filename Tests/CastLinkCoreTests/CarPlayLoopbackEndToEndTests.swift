@@ -150,6 +150,77 @@ final class CarPlayLoopbackEndToEndTests: XCTestCase {
         await source.stop()
     }
 
+    /// 开流给 0 号，首图之前单独给 1 号，接着两幅裸 IDR 分别引用它们。还没送过画面，
+    /// 下游不可能帮忙找回 0 号；回环源得自己保留这条连接上的两组。
+    func testSeparateAVCUpdatesBeforeTheFirstPictureKeepBothReferencedSets() async throws {
+        let env = RuntimeEnv(clock: VirtualClock(), random: DeterministicRandom(), fabric: InMemoryFabric())
+        let accessory = CarPlayCrypto.generateEd25519()
+        let controller = CarPlayCrypto.generateEd25519()
+        let id = Data("scripted".utf8)
+        let source = CarPlayLoopbackSource(
+            accessoryID: Data("test".utf8), accessoryLTSK: accessory.privateKey,
+            accessoryLTPK: accessory.publicKey, knownControllers: [id: controller.publicKey])
+        let stream = try await source.start(prefer: .hd1080p30, env: env)
+        let phone = VirtualCarPlayPhone(
+            controllerID: id, controllerLTSK: controller.privateKey, accessoryLTPK: accessory.publicKey)
+        let s0 = SyntheticH264.sps(displayWidth: 1904, displayHeight: 672)
+        let s1 = Data([
+            0x67, 0x42, 0xC0, 0x20, 0x56, 0x80, 0x77, 0x05, 0x5B, 0x01, 0x10, 0, 0,
+            3, 0, 0x10, 0, 0, 3, 3, 0xC0, 0xF1, 0x83, 0x2A,
+        ])
+        let p1 = Data([0x68, 0x48, 0xE0, 0xFC, 0x80])
+        let i0 = startCode + SyntheticH264.idrHeader + Data([1])
+        let i1 = startCode + Data([0x65, 0x88, 0x41, 0x0E, 0x89, 0x8A])
+        try await phone.project(
+            env: env, host: "carplay-receiver", sps: s0, pps: pps,
+            frames: [startCode + s1 + startCode + p1, i0, i1])
+        let pictures = try await videos(2, from: stream, "两个编号都能出图")
+        for (picture, pair) in zip(pictures, [(s0, pps, i0), (s1, p1, i1)]) {
+            XCTAssertNotNil(picture.annexB.range(of: startCode + pair.0))
+            XCTAssertNotNil(picture.annexB.range(of: startCode + pair.1))
+            XCTAssertEqual(picture.annexB.suffix(pair.2.count), pair.2)
+        }
+        await source.stop()
+    }
+
+    /// PPS 可以先来，也可以在画面前单独更新。见到它不等于已经有 SPS；等 SPS 补齐后，
+    /// 这幅和下一幅裸 IDR 都要拿到同号的新定义，不能把开头丢掉的那幅也交出去。
+    func testAPPSBeforeItsSPSIsRetainedButOnlyTheCompletePicturesAreHandedOn() async throws {
+        let env = RuntimeEnv(clock: VirtualClock(), random: DeterministicRandom(), fabric: InMemoryFabric())
+        let accessory = CarPlayCrypto.generateEd25519()
+        let controller = CarPlayCrypto.generateEd25519()
+        let id = Data("split".utf8)
+        let source = CarPlayLoopbackSource(
+            accessoryID: Data("test".utf8), accessoryLTSK: accessory.privateKey,
+            accessoryLTPK: accessory.publicKey, knownControllers: [id: controller.publicKey])
+        let frames = try await source.start(prefer: .hd1080p30, env: env)
+        let phone = VirtualCarPlayPhone(
+            controllerID: id, controllerLTSK: controller.privateKey, accessoryLTPK: accessory.publicKey)
+        let ticket = try await phone.call(env: env, host: "carplay-receiver")
+        let media = try await env.fabric.connect(to: ticket.endpoint)
+        let sequence = startCode + SyntheticH264.sps(displayWidth: 1904, displayHeight: 672)
+        let first = startCode + pps
+        let updated = startCode + Data([0x68, 0xCE, 0x0F, 0xC8])
+        let key = startCode + SyntheticH264.idrHeader
+        let early = key + Data([1])
+        let good = key + Data([2])
+        let next = key + Data([3])
+        let barrier = startCode + Data([0x41, 0x9A, 9])
+        let units = [first, early, sequence, good, updated + next, good, barrier]
+        for (n, unit) in units.enumerated() {
+            try await media.send(VirtualCarPlayPhone.sealedRecord(unit, counter: UInt64(n), key: ticket.key))
+        }
+        let received = try await collect(from: frames, "收到末尾的增量") {
+            Self.pictures(in: $0).last?.annexB == barrier
+        }
+        XCTAssertEqual(
+            received.pictures.map(\.annexB),
+            [sequence + first + good, sequence + updated + next, sequence + updated + good, barrier])
+        await media.close()
+        await phone.hangUp()
+        await source.stop()
+    }
+
     /// 手机中途换了参数集（一个关键帧自带着新的那一份）：之后不带参数集的关键帧，补的是新的那一份——只是参数集，
     /// 不连带那个关键帧的画面；自带参数集的关键帧原样交出去，不重复补。
     func testABareKeyframeAfterOneCarryingItsOwnParameterSetsGetsThoseAndOnlyThose() async throws {

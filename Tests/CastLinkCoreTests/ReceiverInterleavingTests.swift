@@ -80,11 +80,12 @@ final class ReceiverInterleavingTests: XCTestCase {
         let phone = VirtualCarPlayPhone(
             controllerID: controllerID, controllerLTSK: controller.privateKey,
             accessoryLTPK: accessory.publicKey, streamConnectionID: 77)
-        let startCode = Data([0, 0, 0, 1])
+        // 这里要走「刚收到可用 IDR，下一次请求先等一秒」：片头必须真的能引用开流时的 PPS。
+        let startCode = SyntheticH264.startCode
         _ = try await phone.project(
-            env: env, host: "carplay-receiver", sps: Data([0x67, 0x42, 0x00, 0x1F, 0xAB]),
-            pps: Data([0x68, 0xCE, 0x3C, 0x80]),
-            frames: [startCode + Data([0x65, 0x88, 0x01]), startCode + Data([0x41, 0x9A, 0x02])],
+            env: env, host: "carplay-receiver",
+            sps: SyntheticH264.sps(displayWidth: 1920, displayHeight: 1080), pps: SyntheticH264.pps,
+            frames: [startCode + SyntheticH264.idrHeader + Data([1]), startCode + Data([0x41, 0x9A, 0x02])],
             closeMedia: false, audioPackets: [Data(repeating: 0x11, count: 480 * 4)])
         var (pictures, sounds) = (0, 0)
         while pictures < 2 || sounds < 1 {

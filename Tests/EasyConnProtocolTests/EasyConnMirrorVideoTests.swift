@@ -16,7 +16,7 @@ final class EasyConnMirrorVideoTests: XCTestCase {
     private let sps = Data([0x67, 66, 0xC0, 0x1E, 0xAA])
     private let spsHigh = Data([0x67, 100, 0x00, 0x1F, 0xBB])
     private let pps = Data([0x68, 0xCE, 0x3C, 0x80])
-    private let ppsOther = Data([0x68, 0xEE, 0x06])
+    private let ppsOther = Data([0x68, 0xCE, 0x0F, 0xC8])
     private let idr = Data([0x65, 0x88, 0x84])
     private let slice = Data([0x41, 0x9A, 0x01])
     private let delimiter = Data([0x09, 0xF0])
@@ -116,6 +116,57 @@ final class EasyConnMirrorVideoTests: XCTestCase {
             XCTAssertNotNil(prepared([s1, p1, i1, i0]).problem, "后续 IDR 片也要检查")
             XCTAssertNotNil(prepared([s0, p0, Data([0x65])]).problem, "片头截断，读不出引用")
             XCTAssertNotNil(prepared([s0, Data([0x68]), i0]).problem, "PPS 头截断")
+        }
+    }
+
+    /// 完整 x264 帧的 PPS 为 68ce0fc8。只截掉一个字节时仍能读到两个 0 号引用，但解码器已经没有画面。
+    func testPPSWithReadableIDsButTruncatedBodyDoesNotCompleteAnIDR() {
+        let sequence = bytes("6742c020dc077055b0110000030001000003003c0f183380")
+        let picture = bytes("68ce0fc8")
+        let image = bytes("6588843a0c6001e2")
+        let complete = Video.prepare(
+            annexB: unit([sequence, picture, image]), keyframe: true, remembered: nil)
+        XCTAssertNil(complete.problem)
+        for length in 1..<picture.count {
+            let cut = Data(picture.prefix(length))
+            for memory in [nil, complete.parameterSets] {
+                let bad = Video.prepare(
+                    annexB: unit([sequence, cut, image]), keyframe: true, remembered: memory)
+                XCTAssertNotNil(bad.problem, "不能用旧 PPS 遮住新来的截断定义，长度 \(length)")
+            }
+        }
+    }
+
+    func testSeparateNumberedParameterUpdatesKeepOtherActiveIDsAvailable() throws {
+        let a = bytes("6742c020da01dc156c0440000003004000000f03c60ca8")
+        let b = bytes("6742c020568077055b0110000003001000000303c0f1832a")
+        let p = bytes("68ce0fc8")
+        let q = bytes("6848e0fc80")
+        let i = bytes("6588843a26280009")
+        let j = bytes("6588410e898a0002")
+        func prepare(_ nals: [Data], after memory: Sets?) -> Prepared {
+            Video.prepare(annexB: unit(nals), keyframe: true, remembered: memory)
+        }
+        for (first, second, slice) in [([a, p], [b, q], i), ([b, q], [a, p], j)] {
+            let saved = prepare(first, after: nil).parameterSets
+            var memory = saved
+            for _ in 0..<8 {
+                memory = prepare([second[0]], after: memory).parameterSets
+                memory = prepare([second[1]], after: memory).parameterSets
+            }
+            let selected = prepare([slice], after: memory)
+            XCTAssertNil(selected.problem)
+            let output = split(selected.frame)
+            XCTAssertEqual(output.first, first[0])
+            XCTAssertTrue(output.contains(first[1]))
+            XCTAssertEqual(output.last, slice)
+            let cached = try XCTUnwrap(selected.parameterSets)
+            XCTAssertEqual(cached.sequence.count, 2)
+            XCTAssertEqual(cached.picture.count, 2)
+            let other = prepare([slice == i ? j : i], after: cached)
+            XCTAssertNil(other.problem, "选了一组不能丢掉另一组")
+            XCTAssertEqual(split(other.frame).first, second[0])
+            XCTAssertNotNil(prepare([slice], after: prepare(second, after: nil).parameterSets).problem)
         }
     }
 
@@ -387,7 +438,8 @@ final class EasyConnMirrorVideoTests: XCTestCase {
                 }
                 // 随机尾部不充当参数引用。完整的 IDR、PPS、SPS 都用编号 0，缺失任一个由排列决定。
                 if type == 7 { payload.insert(contentsOf: [66, 0xC0, 0x1E, 0x80], at: 0) }
-                if type == 8 { payload.insert(0xCE, at: 0) }
+                // 排列测的是完整定义的有无，随机字节不能替代 PPS 的必需字段和停止位。
+                if type == 8 { payload = Array((payload[0].isMultiple(of: 2) ? pps : ppsOther).dropFirst()) }
                 if type == 5 { payload.insert(contentsOf: [0x88, 0x84], at: 0) }
                 units.append(Data([0x60 | type] + payload))
             }

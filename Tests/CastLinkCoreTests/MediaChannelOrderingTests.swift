@@ -98,7 +98,8 @@ final class MediaChannelOrderingTests: XCTestCase {
         XCTAssertEqual(order(transport), [0])
 
         transport.release()
-        await first.value
+        let accepted = await first.value
+        XCTAssertTrue(accepted)
         await more.value
         try await waitUntil("6 帧全部发完") { transport.startedSends.count == 6 && transport.inFlightSends == 0 }
         XCTAssertEqual(order(transport), [0, 1, 2, 3, 4, 5])
@@ -120,7 +121,8 @@ final class MediaChannelOrderingTests: XCTestCase {
         XCTAssertEqual(order(transport), [0], "车机一个 0x72 都还没发：最多只能领先 prefetch（1）帧")
 
         transport.release()
-        await first.value
+        let accepted = await first.value
+        XCTAssertTrue(accepted)
         await more.value
         try await Task.sleep(nanoseconds: 50_000_000)
         XCTAssertEqual(order(transport), [0], "发完也一样：没有新的信用就不再发")

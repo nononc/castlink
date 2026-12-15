@@ -20,21 +20,8 @@ public struct H264SliceQuantizer: Sendable {
         var frameMBsOnly = true
     }
 
-    /// 图像参数集里读切片头用得着的那几项。
-    private struct Picture: Sendable {
-        var sequence = 0
-        var cabac = false
-        var bottomFieldPocPresent = false
-        var defaultRefs0 = 1
-        var defaultRefs1 = 1
-        var weightedPrediction = false
-        var weightedBipredIDC = 0
-        var initQP = 26
-        var redundantCountPresent = false
-    }
-
     private var sequences: [Int: Sequence] = [:]
-    private var pictures: [Int: Picture] = [:]
+    private var pictures: [Int: H264PPS] = [:]
 
     public init() {}
 
@@ -49,15 +36,15 @@ public struct H264SliceQuantizer: Sendable {
         case 7:
             if let (id, sequence) = try? Self.sequence(nal) {
                 sequences[id] = sequence
-            } else if let id = try? Self.sequenceID(nal) {
+            } else if let id = H264IDRReferences.sequenceID(of: nal) {
                 // 这一份读不了：早先同一个号的那一份也不能再用（拿旧的位宽去读新的片，会读出一个像样的错数）。
                 sequences[id] = nil
             }
             return nil
         case 8:
-            if let (id, picture) = try? Self.picture(nal) {
-                pictures[id] = picture
-            } else if let id = try? Self.pictureID(nal) {
+            if let picture = try? H264PPS(nal), !picture.grouped {
+                pictures[picture.id] = picture
+            } else if let id = H264IDRReferences.pictureID(of: nal) {
                 // 这一份读不了（比如带切片组）：早先同一个号的那一份也不能再用。
                 pictures[id] = nil
             }
@@ -70,14 +57,6 @@ public struct H264SliceQuantizer: Sendable {
     }
 
     // MARK: - 参数集
-
-    private static func sequenceID(_ nal: Data) throws -> Int {
-        var reader = RBSPBitReader(nalPayload: nal.dropFirst().prefix(8))
-        _ = try reader.bits(24)  // 档次、约束位、级别
-        let id = try reader.ue()
-        guard id <= 31 else { throw Unreadable() }
-        return id
-    }
 
     private static func sequence(_ nal: Data) throws -> (Int, Sequence) {
         var reader = RBSPBitReader(nalPayload: nal.dropFirst())
@@ -132,36 +111,6 @@ public struct H264SliceQuantizer: Sendable {
             }
             last = next == 0 ? last : next
         }
-    }
-
-    private static func pictureID(_ nal: Data) throws -> Int {
-        var reader = RBSPBitReader(nalPayload: nal.dropFirst().prefix(8))
-        let id = try reader.ue()
-        guard id <= 255 else { throw Unreadable() }
-        return id
-    }
-
-    private static func picture(_ nal: Data) throws -> (Int, Picture) {
-        var reader = RBSPBitReader(nalPayload: nal.dropFirst())
-        let id = try reader.ue()
-        var picture = Picture()
-        picture.sequence = try reader.ue()
-        guard id <= 255, picture.sequence <= 31 else { throw Unreadable() }
-        picture.cabac = try reader.flag()
-        picture.bottomFieldPocPresent = try reader.flag()
-        guard try reader.ue() == 0 else { throw Unreadable() }  // num_slice_groups_minus1：带切片组的不认
-        picture.defaultRefs0 = try reader.ue() + 1
-        picture.defaultRefs1 = try reader.ue() + 1
-        guard picture.defaultRefs0 <= 32, picture.defaultRefs1 <= 32 else { throw Unreadable() }
-        picture.weightedPrediction = try reader.flag()
-        picture.weightedBipredIDC = try reader.bits(2)
-        picture.initQP = 26 + (try reader.se())
-        _ = try reader.se()  // pic_init_qs_minus26
-        _ = try reader.se()  // chroma_qp_index_offset
-        _ = try reader.bit()  // deblocking_filter_control_present_flag
-        _ = try reader.bit()  // constrained_intra_pred_flag
-        picture.redundantCountPresent = try reader.flag()
-        return (id, picture)
     }
 
     // MARK: - 切片头

@@ -7,6 +7,7 @@ import CastLinkCore
 import CastLinkPorts
 import Foundation
 import RTSPMessage
+import VideoFraming
 
 /// CarPlay 回环内容源：本机起一个 AirPlay 接收端，iPhone（或仿真手机）连上来投 CarPlay，
 /// 解出的 Annex-B 视频帧作为统一 `MediaFrame` 进入管线，再由任意 Sink 转发给车机。
@@ -569,7 +570,7 @@ public final class CarPlayLoopbackSource: InitialScreenAdjustable, @unchecked Se
                 handlers.run {
                     await Self.runMedia(
                         transport, arrival: arrival, desk: desk, reporter: reporter, chaser: chaser,
-                        backpressureGate: backpressureGate,
+                        backpressureGate: backpressureGate, avcRecoveryCheck: env.avcRecoveryCheck,
                         continuation: continuation, clock: env.clock, asked: { self.format })
                 }
             }
@@ -1831,6 +1832,7 @@ public final class CarPlayLoopbackSource: InitialScreenAdjustable, @unchecked Se
     private static func runMedia(
         _ transport: any Transport, arrival: CallDesk.Arrival, desk: CallDesk, reporter: Reporter,
         chaser: KeyframeChaser, backpressureGate: VideoBackpressureGate?,
+        avcRecoveryCheck: AVCRecoveryCheck?,
         continuation: AsyncStream<MediaFrame>.Continuation,
         clock: any TimeSource, asked: @escaping @Sendable () -> NegotiatedFormat
     ) async {
@@ -1861,6 +1863,9 @@ public final class CarPlayLoopbackSource: InitialScreenAdjustable, @unchecked Se
         // 把单独来的参数集当一帧「关键帧」交出去，下游等关键帧的地方（重连之后、换尺寸之后、丢过帧之后）就会被它放行，
         // 接着收到的是没处接的增量帧。
         var parameterSets: Data?
+        // 只属于这一条画面连接，换手机或重开画面都不能借上一条的编号。
+        let origin = VideoFrame.Origin()
+        var avc = H264ParameterSets()
         // 中途换了一份参数集、还没跟着哪一帧交出去：下一帧要是关键帧，照常补在前面；不是的话也补上（增量帧
         // 要按新的那一份解），并向手机要一个关键帧。
         var changedSetsOwed = false
@@ -1896,7 +1901,28 @@ public final class CarPlayLoopbackSource: InitialScreenAdjustable, @unchecked Se
                             ("pictures", "\(pictures)"), ("keyframes", "\(keyframes)"), ("bytes", "\(bytes)"),
                         ] + Self.shape(of: tally))
                 }
-                if contents.picture, !contents.parameterSets, parameterSets == nil {
+                // 参数集可以单独来，也可以只把换掉的 PPS 放在片前。先按编号更新，再判断这条流
+                // 是否见过 SPS；PPS 先到要留着，但它不能单独让第一幅画面过关。
+                let sets =
+                    contents.carriesSets
+                    ? (contents.pictureStart.map { Data(unit[..<$0]) } ?? unit) : nil
+                if let sets {
+                    let complete: Data
+                    if stream.codec == .h264 {
+                        complete = avc.updatingPrefix(sets)
+                        if complete != sets, let start = contents.pictureStart {
+                            unit = complete + unit[start...]
+                        }
+                    } else {
+                        avc = H264ParameterSets()
+                        complete = sets
+                    }
+                    if let known = parameterSets, known != complete, !contents.picture {
+                        changedSetsOwed = true
+                    }
+                    parameterSets = stream.codec == .h264 && avc.sequence.isEmpty ? nil : complete
+                }
+                if contents.picture, parameterSets == nil {
                     // 这条连接上还没见过参数集就来了画面（手机该先发参数集记录的）：下游解不了，而且它要是拿自己
                     // 记着的、上一通的参数集去补，出来的画面是花的。不交出去；参数集到了再向手机要关键帧。
                     dropped += 1
@@ -1921,11 +1947,8 @@ public final class CarPlayLoopbackSource: InitialScreenAdjustable, @unchecked Se
                             "codec": "\(stream.codec)",
                         ])
                 }
-                if contents.parameterSets {
-                    // 记下这一份（单独来的整个记下；跟着画面一起来的，记画面之前的那一段）。
-                    let sets = contents.pictureStart.map { Data(unit[unit.startIndex..<$0]) } ?? unit
-                    if let known = parameterSets, known != sets, !contents.picture { changedSetsOwed = true }
-                    parameterSets = sets
+                if let sets {
+                    guard parameterSets != nil else { continue }
                     // 这一份参数集里写的档次 / 级别 / 尺寸，和我们在 `/info` 里要的尺寸放在一起记（换了才再记）。
                     if let described = tally.parameterSetsArrived(sets, codec: stream.codec) {
                         let format = asked()
@@ -1960,8 +1983,9 @@ public final class CarPlayLoopbackSource: InitialScreenAdjustable, @unchecked Se
                 }
                 // 「关键帧」只标在真有关键帧画面的单元上（见上面记参数集的那一段）。
                 let stamp = max(lastStamp &+ 1, clock.now().nanos)
-                let frame = VideoFrame(
+                var frame = VideoFrame(
                     codec: stream.codec, annexB: unit, ptsNanos: stamp, keyframe: contents.keyPicture)
+                frame.origin = origin
                 ReceiverInterleaving.at(.unitDecoded)
                 // 先告诉盯关键帧的那一位「来画面了」（只说第一帧和每个关键帧，不是每一帧都说），再交给下游。
                 // 次序不能反：下游拿到这个关键帧的时候，那一位必须已经知道它到了。不然——这之后才连上、手里没有
@@ -1969,7 +1993,12 @@ public final class CarPlayLoopbackSource: InitialScreenAdjustable, @unchecked Se
                 // 这一个、已经到了，这一次要就没了下文，要的人一直黑着（撑开空当跑的时候撞到过）。
                 if contents.keyPicture || (contents.picture && !sawPicture) {
                     sawPicture = true
-                    await chaser.pictureArrived(seat.ticket, keyframe: contents.keyPicture, bytes: unit.count)
+                    // NAL 5 只说明来了 IDR。引用不通、参数残缺或宿不认这份 SPS，都不能当成追帧的答复。
+                    let usable =
+                        !contents.keyPicture || stream.codec != .h264
+                        || avc.canResolveIDR(unit, checking: avcRecoveryCheck)
+                    await chaser.pictureArrived(
+                        seat.ticket, keyframe: contents.keyPicture, bytes: unit.count, usable: usable)
                 }
                 // 已经被后来的连接顶掉、或者这一通已经换了：它解出来的画面不要了。「还坐着」和「交出去」
                 // 在接听台的同一把锁里做，旧连接的帧落不到新连接的画面中间。
@@ -2085,10 +2114,8 @@ public final class CarPlayLoopbackSource: InitialScreenAdjustable, @unchecked Se
     }
 
     /// 一个单元里是什么，给诊断用的一个词。
-    private static func kindName(
-        _ contents: (picture: Bool, keyPicture: Bool, parameterSets: Bool, pictureStart: Data.Index?)
-    ) -> String {
-        switch (contents.parameterSets, contents.keyPicture, contents.picture) {
+    private static func kindName(_ contents: UnitContents) -> String {
+        switch (contents.carriesSets, contents.keyPicture, contents.picture) {
         case (true, true, _): return "parameterSets+keyframe"
         case (true, false, true): return "parameterSets+picture"
         case (true, false, false): return "parameterSets"
@@ -2104,16 +2131,19 @@ public final class CarPlayLoopbackSource: InitialScreenAdjustable, @unchecked Se
         inspect(annexB, codec: codec).keyPicture
     }
 
-    /// 看一个单元里有什么。`picture`：有画面（片），不只是参数集；`keyPicture`：有关键帧片（下游拿它当
-    /// 「可以从这里起解」的记号）；`parameterSets`：带着参数集（H.264 的 SPS；HEVC 的 VPS / SPS / PPS）；
-    /// `pictureStart`：第一个片从哪儿开始（它的起始码的位置）。
-    static func inspect(
-        _ annexB: Data, codec: VideoCodec
-    ) -> (picture: Bool, keyPicture: Bool, parameterSets: Bool, pictureStart: Data.Index?) {
+    struct UnitContents {
+        /// H.264 看 SPS；HEVC 看 VPS / SPS / PPS。只更新 PPS 时仍需要本连接见过的 SPS。
         var parameterSets = false
-        var picture = false
+        var hasPPS = false
+        var carriesSets: Bool { parameterSets || hasPPS }
         var keyPicture = false
+        /// 第一个片的起始码位置。只有参数集的单元没有片。
         var pictureStart: Data.Index?
+        var picture: Bool { pictureStart != nil }
+    }
+
+    static func inspect(_ annexB: Data, codec: VideoCodec) -> UnitContents {
+        var result = UnitContents()
         var i = annexB.startIndex
         let end = annexB.endIndex
         while i + 4 <= end {
@@ -2125,27 +2155,51 @@ public final class CarPlayLoopbackSource: InitialScreenAdjustable, @unchecked Se
                     contentIndex = i + 4
                 }
                 if let c = contentIndex, c < end {
+                    let picture: Bool
                     if codec == .h264 {
                         let type = annexB[c] & 0x1F
-                        if type == 7 { parameterSets = true }
-                        if (1...5).contains(type) { picture = true }
-                        if type == 5 { keyPicture = true }
+                        if type == 7 { result.parameterSets = true }
+                        if type == 8 { result.hasPPS = true }
+                        picture = (1...5).contains(type)
+                        result.keyPicture = type == 5
                     } else {
                         let type = (annexB[c] >> 1) & 0x3F
-                        if (32...34).contains(type) { parameterSets = true }
-                        if type < 32 { picture = true }
-                        if (16...21).contains(type) { keyPicture = true }
+                        if (32...34).contains(type) { result.parameterSets = true }
+                        picture = type < 32
+                        result.keyPicture = (16...21).contains(type)
                     }
                     // 片在一个单元的最后：看到片就不用再往后找了（片的数据里不用逐字节扫）。
                     if picture {
-                        pictureStart = i
+                        result.pictureStart = i
                         break
                     }
                 }
             }
             i += 1
         }
-        return (picture, keyPicture, parameterSets, pictureStart)
+        return result
+    }
+}
+
+private extension H264ParameterSets {
+    /// 常见的整组重发仍用原字节。分批给出的其他编号要留住，包括第一幅图之前单独来的 PPS。
+    mutating func updatingPrefix(_ prefix: Data) -> Data {
+        guard let parts = try? NALInspector.summarize(prefix, codec: .h264) else {
+            self = H264ParameterSets()
+            return prefix
+        }
+        let sps = parts.parameterSets.filter { NALInspector.parameterSetRank($0, codec: .h264) == 0 }
+        let pps = parts.parameterSets.filter { NALInspector.parameterSetRank($0, codec: .h264) == 1 }
+        update(sequence: sps, picture: pps)
+        guard sequence.count != sps.count || picture.count != pps.count else { return prefix }
+        return NALInspector.annexB(sequence + picture + parts.others)
+    }
+
+    func canResolveIDR(_ unit: Data, checking check: AVCRecoveryCheck?) -> Bool {
+        guard let ranges = try? AnnexB.nalRanges(in: unit),
+            let index = activeSequence(for: ranges.lazy.map { unit[$0] })
+        else { return false }
+        return check?(sequence[index]) ?? true
     }
 }
 

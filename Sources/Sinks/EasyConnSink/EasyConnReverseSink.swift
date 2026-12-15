@@ -8,9 +8,21 @@ import Foundation
 ///
 /// 把握说明：本文件里讲的「车机」行为（时序、超时、怎么应答），依据是测试台上的一版接收端和一台实车——
 /// 有的是量到、见到的，有的是推出来的；别的车机、别的版本可能不一样。已知没在实车上验过的地方单独写明。
-public struct EasyConnReverseSink: ProjectionSink, AudioLeftToPhoneAware, InitialStreamSizing, Sendable {
+public struct EasyConnReverseSink: ProjectionSink, AudioLeftToPhoneAware, InitialStreamSizing,
+    AVCRecoveryCheckingSink, Sendable
+{
     public let id = SinkID("easyconn.reverse")
     public let capabilities: SinkCapabilities
+
+    /// 只看实际引用的 SPS。这里的宽高读法与发给车机之前相同，不能改用读裁剪尺寸的通用解析器。
+    package var avcRecoveryCheck: AVCRecoveryCheck? {
+        { sps in
+            guard sps.count > 1, EasyConnMirrorVideo.acceptedProfiles.contains(Int(sps[sps.startIndex + 1]))
+            else { return false }
+            let first = Data([0, 0, 0, 1]) + sps
+            return EasyConnFirstFrameCheck.codedSizeReadFromStream(firstFrame: first) != nil
+        }
+    }
 
     /// 能力里的 2016×756 不是车机指定的尺寸。历史只认该车真正出过的宏块对齐像素；
     /// 没有历史时按协商用的同一个规则规整估值，最终仍以这一次的 0x10 为准。
@@ -1407,13 +1419,17 @@ actor MediaChannel {
     /// 不去。积压由队列自己管（队深、滞留多久，见 `MediaRecoveryQueue`）。
     ///
     /// - Parameter formatEpoch: 这一帧是按第几个画面尺寸放行的（见 `discardQueued`）。
-    func enqueue(_ data: Data, keyframe: Bool, formatEpoch epoch: Int = 0, arrivedAt: Int64? = nil) async {
+    /// - Returns: 这次有没有入队（不表示已经写到车机）。
+    @discardableResult
+    func enqueue(_ data: Data, keyframe: Bool, formatEpoch epoch: Int = 0, arrivedAt: Int64? = nil) async
+        -> Bool
+    {
         // 放行之后、入队之前接收端换了尺寸：这一帧是旧尺寸的，和清掉的那些一样不要。
-        guard epoch >= formatEpoch else { return }
+        guard !closed, epoch >= formatEpoch else { return false }
         if epoch > formatEpoch { discardQueued(startingFormatEpoch: epoch) }
         // 这条连接上一次发送失败过（它不可用了，还没被放下）：帧来了也不排——排了也没人发，只会排满、清队、
         // 白向源要关键帧。等它被放下、车机连一条新的来，从关键帧接上。
-        guard !writerGaveUp else { return }
+        guard !writerGaveUp else { return false }
         let at = now()
         if let last = lastPictureFromSourceAt { counters?.sourceGap(at - last) }
         lastPictureFromSourceAt = at
@@ -1426,6 +1442,7 @@ actor MediaChannel {
         reportLossesIfChanged()
         reportQueueHeadIfChanged()
         kick()
+        return !core.isWaitingForKeyframe
     }
 
     /// 重连补帧：把上一个关键帧立刻推给车机（车机先解出上一帧画面，不黑屏干等新 IDR），
@@ -1862,21 +1879,37 @@ final class KeyframeCache: @unchecked Sendable {
     private var storedAt: Int64 = 0
     /// 这一幅是发给哪一台车机的：那条会话握手里它报的编号（没报为 nil）。
     private var shownTo: String?
+    private var origin: VideoFrame.Origin?
     private var sets: EasyConnMirrorVideo.ParameterSets?
 
-    /// 源交来的画面里见过的参数集（最近的）。有的源只在开头单独交一次参数集，之后的关键帧不带：
-    /// 车机每次重建解码器都要一个参数集打头的关键帧，得拿这里记着的补上。跨会话留着——重连之后源
-    /// 不一定再交一次。新的一次投屏源是重新起的，会再交，所以和画面一起忘。
-    var parameterSets: EasyConnMirrorVideo.ParameterSets? {
-        get { lock.withLock { sets } }
-        set { lock.withLock { sets = newValue } }
+    /// 车机重连时仍是同一条源流，得留着参数集补裸 IDR。反过来，手机重开画面时即使车机
+    /// 会话没换、宽高也没变，参数编号和参考画面都不能借用。
+    func parameterSets(for origin: VideoFrame.Origin?) -> (
+        sets: EasyConnMirrorVideo.ParameterSets?, changed: Bool
+    ) {
+        lock.withLock {
+            guard self.origin !== origin else { return (sets, false) }
+            reset(to: origin)
+            return (nil, true)
+        }
+    }
+
+    func remember(_ sets: EasyConnMirrorVideo.ParameterSets, for origin: VideoFrame.Origin?) {
+        lock.withLock {
+            guard self.origin === origin else { return }
+            self.sets = sets
+        }
     }
 
     /// - Parameter now: 记下的时刻（会话的钟）。垫帧时拿它算这一幅是多久以前的。
     /// - Parameter receiver: 这一幅发给的那台车机在握手里报的编号（`EasyConnReverseSession.receiverIdentity`）；
     ///   没报为 nil。
-    func store(_ frame: Data, width: Int, height: Int, at now: Int64 = 0, shownTo receiver: String? = nil) {
+    func store(
+        _ frame: Data, width: Int, height: Int, at now: Int64 = 0, shownTo receiver: String? = nil,
+        origin: VideoFrame.Origin? = nil
+    ) {
         lock.withLock {
+            guard self.origin === origin else { return }
             self.frame = frame
             self.width = width
             self.height = height
@@ -1902,12 +1935,15 @@ final class KeyframeCache: @unchecked Sendable {
 
     /// 一次投屏开始了：上一次投屏留下的画面和参数集都不要了。
     func forget() {
-        lock.withLock {
-            frame = nil
-            (width, height, storedAt) = (0, 0, 0)
-            shownTo = nil
-            sets = nil
-        }
+        lock.withLock { reset(to: nil) }
+    }
+
+    private func reset(to origin: VideoFrame.Origin?) {
+        self.origin = origin
+        frame = nil
+        (width, height, storedAt) = (0, 0, 0)
+        shownTo = nil
+        sets = nil
     }
 }
 
@@ -2216,7 +2252,7 @@ private final class InviteRouting: @unchecked Sendable {
 }
 
 /// 一次反向连接会话：三通道各自跑循环；视频拉帧式供给，触控回传成 InputEvent。
-public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
+public final class EasyConnReverseSession: SinkSession, PictureAdmittingSession, @unchecked Sendable {
     /// 车机触控坐标所在的空间：镜像视图的像素尺寸（`EasyConnCapture.viewSize`），和视图在屏区里的
     /// 留边偏移——车机发来的触控坐标少了这么多（`EasyConnCapture.viewOffset`）。
     private struct TouchSpace: Equatable {
@@ -4662,82 +4698,100 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
         return false
     }
 
-    public func send(_ frame: MediaFrame) async throws {
+    private func checkConnection() throws {
         // 车机已掉线：抛错让 SessionCoordinator 走重连，而不是把帧默默丢进死队列。
         if lifecycle.withLock({ failed }) { throw TransportError.closed }
+    }
+
+    package func sendVideoReportingAdmission(_ video: VideoFrame) async throws -> Bool {
+        try checkConnection()
+        let memory = parameterSetMemory.parameterSets(for: video.origin)
+        if memory.changed {
+            negotiationLock.withLock {
+                negotiation?.awaitingKeyframe = true
+                unusableKeyframeNoted = nil
+            }
+        }
+        // Wi-Fi AppMirror(10710) 线上格式走 [4 字节小端长度][裸 Annex-B AU]，**不是** Fubs264
+        // （Fubs264 仅用于有线 QuickTime 路径）。规整成去 AUD/SEI 的 AU，关键帧另外保证参数集打头
+        // （见 `EasyConnMirrorVideo.prepare`）；长度前缀由 MediaChannel 的 pullFrame 加。参数集先记下——车机不在投屏页面时来的也记。
+        let prepared = EasyConnMirrorVideo.prepare(
+            annexB: video.annexB, keyframe: video.keyframe, remembered: memory.sets)
+        let idr = video.keyframe && prepared.firstPictureIsIDR == true
+        let coded = idr ? Self.codedSize(ofWireFrame: prepared.frame) : nil
+        let problem = prepared.problem ?? (idr && coded == nil ? .unreadableSPS : nil)
+        if problem == nil, let sets = prepared.parameterSets {
+            parameterSetMemory.remember(sets, for: video.origin)
+        }
+        noteStream(prepared)
+        // 只有参数集、没有画面的单元不发：参数集已经记下，之后每个关键帧前面都会补上。源把它标成了
+        // 关键帧，照着办的话——它会放开「等关键帧」的几道闸（后面的增量帧跟着过去，车机解不了）、顶掉
+        // 留着重连时补发的那个真关键帧、清队时被当成可以接上的起点。真手机上这种单元流中途也有（个数是
+        // 记录里读到的：74 条流里 72 条不带画面的单元数为 `2 × 关键帧数 − 1`，开流一份、之后每多一个关键帧
+        // 多两份）。单独发给车机也没有用处：车机的解码器只在关键帧那里用得上参数集。
+        guard !prepared.parameterSetsOnly else { return false }
+        // 车机不在投屏页面（或者正在等它说在不在）：画面不发，也不排队——它回来时从新的关键帧开始。
+        guard
+            let (format, epoch) = lifecycle.withLock({
+                mirrorPhase == .showing ? negotiatedWithEpoch : nil
+            })
+        else { return false }
+        Interleaving.at(.videoAllowed)
+        let frame = prepared.frame
+        guard !frame.isEmpty else { return false }
+        // 单帧上限：不超过协商宽高对应的未压缩单帧上限（3 × 宽 × 高 / 2），超限帧接收端会出错，
+        // 因此直接丢弃不发，且后续增量帧也不发（少了这一帧，后面的解不出来），
+        // 直到下一个关键帧；同时向源要一个。正常的压缩帧远小于这个数，撞上的只会是异常数据。
+        let limit = Self.frameByteLimit(width: format.width, height: format.height)
+        guard frame.count <= limit else {
+            negotiationLock.withLock { negotiation?.awaitingKeyframe = true }
+            notes?.note("easyconn.video.oversized", ["bytes": "\(frame.count)", "limit": "\(limit)"])
+            inputContinuation.yield(.keyframeRequest)
+            return false
+        }
+        // 在尺寸判断之前拦下：否则即使没有可用的 PPS，也会因 SPS 宽高匹配而切换触控、覆盖垫帧。
+        if idr, let problem {
+            keyframeUnusable(problem, epoch: epoch)
+            return false
+        }
+        // 尺寸对不上的画面一帧都不发（见 `admitVideo`）。
+        // 只在规整时认不出画面单元、也没有参数集的占位流上沿用源标记。明确的非 IDR
+        // 片即使被源标成关键帧，也不能用于开闸、垫帧或清队恢复。
+        let keyframe = video.keyframe && (prepared.firstPictureIsIDR ?? (prepared.parameterSets == nil))
+        guard
+            let admitted = admitVideo(
+                coded: idr ? coded : Self.codedSize(ofWireFrame: frame), keyframe: keyframe, epoch: epoch)
+        else { return false }
+        Interleaving.at(.videoAdmitted)
+        // R-C：缓存关键帧（连同它被放行时的协商尺寸）供重连立即重发。
+        if keyframe {
+            let receiver = receiverIdentity
+            let now = clock?.now().nanos ?? 0
+            negotiationLock.withLock {
+                // 清队也让过闸的旧 IDR 作废，不能绕过入队检查从下一条连接的垫帧里冒出来。
+                guard (negotiation?.epoch ?? 0) == admitted.epoch else { return }
+                keyframeCache?.store(
+                    frame, width: admitted.width, height: admitted.height, at: now, shownTo: receiver,
+                    origin: video.origin)
+                if prepared.problem == nil { unusableKeyframeNoted = nil }
+            }
+        }
+        // 入队即交给 MediaChannel 按信用主动推（可领先车机一帧），清队时它回调要关键帧。
+        return await media.enqueue(
+            frame, keyframe: keyframe, formatEpoch: admitted.epoch, arrivedAt: video.ptsNanos)
+    }
+
+    public func send(_ frame: MediaFrame) async throws {
         switch frame {
         case .video(let video):
-            // Wi-Fi AppMirror(10710) 线上格式走 [4 字节小端长度][裸 Annex-B AU]，**不是** Fubs264
-            // （Fubs264 仅用于有线 QuickTime 路径）。规整成去 AUD/SEI 的 AU，关键帧另外保证参数集打头
-            // （见 `EasyConnMirrorVideo.prepare`）；长度前缀由 MediaChannel 的 pullFrame 加。参数集先记下——车机不在投屏页面时来的也记。
-            let prepared = EasyConnMirrorVideo.prepare(
-                annexB: video.annexB, keyframe: video.keyframe, remembered: parameterSetMemory.parameterSets)
-            let idr = video.keyframe && prepared.firstPictureIsIDR == true
-            let coded = idr ? Self.codedSize(ofWireFrame: prepared.frame) : nil
-            let problem = prepared.problem ?? (idr && coded == nil ? .unreadableSPS : nil)
-            if problem == nil, let sets = prepared.parameterSets {
-                parameterSetMemory.parameterSets = sets
-            }
-            noteStream(prepared)
-            // 只有参数集、没有画面的单元不发：参数集已经记下，之后每个关键帧前面都会补上。源把它标成了
-            // 关键帧，照着办的话——它会放开「等关键帧」的几道闸（后面的增量帧跟着过去，车机解不了）、顶掉
-            // 留着重连时补发的那个真关键帧、清队时被当成可以接上的起点。真手机上这种单元流中途也有（个数是
-            // 记录里读到的：74 条流里 72 条不带画面的单元数为 `2 × 关键帧数 − 1`，开流一份、之后每多一个关键帧
-            // 多两份）。单独发给车机也没有用处：车机的解码器只在关键帧那里用得上参数集。
-            guard !prepared.parameterSetsOnly else { return }
-            // 车机不在投屏页面（或者正在等它说在不在）：画面不发，也不排队——它回来时从新的关键帧开始。
-            guard
-                let (format, epoch) = lifecycle.withLock({
-                    mirrorPhase == .showing ? negotiatedWithEpoch : nil
-                })
-            else { return }
-            Interleaving.at(.videoAllowed)
-            let frame = prepared.frame
-            guard !frame.isEmpty else { return }
-            // 单帧上限：不超过协商宽高对应的未压缩单帧上限（3 × 宽 × 高 / 2），超限帧接收端会出错，
-            // 因此直接丢弃不发，且后续增量帧也不发（少了这一帧，后面的解不出来），
-            // 直到下一个关键帧；同时向源要一个。正常的压缩帧远小于这个数，撞上的只会是异常数据。
-            let limit = Self.frameByteLimit(width: format.width, height: format.height)
-            guard frame.count <= limit else {
-                negotiationLock.withLock { negotiation?.awaitingKeyframe = true }
-                notes?.note("easyconn.video.oversized", ["bytes": "\(frame.count)", "limit": "\(limit)"])
-                inputContinuation.yield(.keyframeRequest)
-                return
-            }
-            // 在尺寸判断之前拦下：否则即使没有可用的 PPS，也会因 SPS 宽高匹配而切换触控、覆盖垫帧。
-            if idr, let problem {
-                keyframeUnusable(problem, epoch: epoch)
-                return
-            }
-            // 尺寸对不上的画面一帧都不发（见 `admitVideo`）。
-            // 只在规整时认不出画面单元、也没有参数集的占位流上沿用源标记。明确的非 IDR
-            // 片即使被源标成关键帧，也不能用于开闸、垫帧或清队恢复。
-            let keyframe = video.keyframe && (prepared.firstPictureIsIDR ?? (prepared.parameterSets == nil))
-            guard
-                let admitted = admitVideo(
-                    coded: idr ? coded : Self.codedSize(ofWireFrame: frame), keyframe: keyframe, epoch: epoch)
-            else { return }
-            Interleaving.at(.videoAdmitted)
-            // R-C：缓存关键帧（连同它被放行时的协商尺寸）供重连立即重发。
-            if keyframe {
-                let receiver = receiverIdentity
-                let now = clock?.now().nanos ?? 0
-                negotiationLock.withLock {
-                    // 清队也让过闸的旧 IDR 作废，不能绕过入队检查从下一条连接的垫帧里冒出来。
-                    guard (negotiation?.epoch ?? 0) == admitted.epoch else { return }
-                    keyframeCache?.store(
-                        frame, width: admitted.width, height: admitted.height, at: now, shownTo: receiver)
-                    if prepared.problem == nil { unusableKeyframeNoted = nil }
-                }
-            }
-            // 入队即交给 MediaChannel 按信用主动推（可领先车机一帧），清队时它回调要关键帧。
-            await media.enqueue(
-                frame, keyframe: keyframe, formatEpoch: admitted.epoch, arrivedAt: video.ptsNanos)
+            _ = try await sendVideoReportingAdmission(video)
         case .audio(let audio):
+            try checkConnection()
             // 音频走业务通道，但交给独立的保序/实时发送器入队即返回：不让音频的网络写
             // 阻塞发帧循环里的视频（见 AudioSender）。首帧前它会发 AudioStart。
             await audioSender.enqueue(audio)
         case .meta(let meta):
+            try checkConnection()
             guard let biz = bizTransport else { return }
             switch meta.kind {
             case .nowPlaying(let info):

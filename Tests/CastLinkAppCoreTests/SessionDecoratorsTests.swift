@@ -992,6 +992,21 @@ final class SessionDecoratorsTests: XCTestCase {
         XCTAssertEqual(session.receiverHasMicrophone, false)
     }
 
+    func testTheEarlySourceGetsOnlyThisSinksAVCRecoveryCheck() throws {
+        let limited = TailoredSink(
+            inner: EasyConnReverseSink(), maxFrameRate: 30, sourceProvidesAudio: false)
+        let forCar = env.forSource(sendingTo: limited)
+        let check = try XCTUnwrap(forCar.avcRecoveryCheck)
+        let sequence = SyntheticH264.sps(displayWidth: 1904, displayHeight: 672)
+        XCTAssertTrue(check(sequence))
+        XCTAssertFalse(check(Data(sequence.prefix(5))))
+        var unsupported = sequence
+        unsupported[1] = 88
+        XCTAssertFalse(check(unsupported))
+        XCTAssertNil(env.avcRecoveryCheck)
+        XCTAssertNil(forCar.forSource(sendingTo: FixedFormatSink(format: format)).avcRecoveryCheck)
+    }
+
     func testTailoredSinkIsOtherwiseTransparent() async throws {
         let fast = FixedFormatSink(format: format)
         let limited = TailoredSink(inner: fast, maxFrameRate: 30, sourceProvidesAudio: false)

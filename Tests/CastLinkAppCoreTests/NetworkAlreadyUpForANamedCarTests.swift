@@ -281,6 +281,43 @@ final class NetworkAlreadyUpForANamedCarTests: XCTestCase {
         await rig.controller.stopCasting()
     }
 
+    /// 联网交接只在现在这张网上选。搜满 8 秒只能决定还等不等，不能使旧网 PTR 重新有效。
+    func testAlreadyUpStillExcludesTheOldLANAfterTheSearchWindowHasElapsed() async throws {
+        for age: Int64 in [7, 8, 20] {
+            for hasCurrent in [false, true] {
+                let rig = try Rig(onLAN: true)
+                await rig.controller.startDiscovery()
+                rig.list("旧车", at: "192.168.60.1", huid: "HU-3")
+                try await rig.listed(1)
+                rig.addresses?.set([
+                    LocalAddress(interfaceName: "en0", address: "192.168.77.3", prefixLength: 24)
+                ])
+                await rig.controller.refreshLocalAddresses()
+                if hasCurrent {
+                    rig.list("新网的车", at: "192.168.77.1", huid: "HU-4")
+                    try await rig.listed(2)
+                }
+                rig.world.clock.advance(by: .seconds(age))
+                if age >= 8 {
+                    try await waitUntil("新网已经搜满一轮") {
+                        await rig.controller.snapshot.carSearch.network.hasCompletedAWindow
+                    }
+                }
+                let task = try await rig.handingOff()
+                defer { task.cancel() }
+                let waited = rig.world.notes.notes(about: "ble.cast.stage").contains {
+                    $0["stage"] == "waiting_for_listing"
+                }
+                XCTAssertEqual(waited, age < 8 && !hasCurrent, "稳定目标不加等，搜满也不另开窗口")
+                if waited { rig.world.clock.advance(by: .seconds(3)) }
+                let answer = await task.value
+                XCTAssertEqual(answer, hasCurrent ? .taken : .notTaken, "换网 \(age) 秒，新车=\(hasCurrent)")
+                XCTAssertEqual(rig.startedAt, hasCurrent ? ["192.168.77.1:10930"] : [])
+                await rig.controller.stopCasting()
+            }
+        }
+    }
+
     func testAlreadyUpWaitsForTheNamedCarWhenAnotherAnnouncesFirst() async throws {
         let rig = try Rig(onLAN: true)
         await rig.controller.startDiscovery()

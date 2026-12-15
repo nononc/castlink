@@ -198,8 +198,8 @@ actor KeyframeChaser {
         firstPictureWatch = nil
     }
 
-    /// 那条画面连接上来了一帧画面；`keyframe` 是它能不能从这一帧起解，`bytes` 是这一帧多大。
-    func pictureArrived(_ ticket: Int, keyframe: Bool, bytes: Int = 0) {
+    /// `keyframe` 记录实际收到的关键片；只有参数引用也能解析的才算这轮请求的答复。
+    func pictureArrived(_ ticket: Int, keyframe: Bool, bytes: Int = 0, usable: Bool = true) {
         guard video == ticket else { return }
         sawPicture = true
         firstPictureWatch?.cancel()
@@ -211,11 +211,15 @@ actor KeyframeChaser {
                 var note = DiagnosticNote(
                     "carplay.receiver.keyframe.arrived", ["n": "\(tally.keyframes)", "bytes": "\(bytes)"])
                 // 是要来的那一个的话：离要的那一刻多久。画面还没起来过时要的不算——这是开流自己的第一帧。
-                if !answered, !askedBeforeAnyPicture, let asked = lastSent {
+                if !usable {
+                    note.fields.append(.init("usable", "0"))
+                } else if !answered, !askedBeforeAnyPicture, let asked = lastSent {
                     note.fields.append(.init("afterMs", "\((now.nanos - asked.nanos) / 1_000_000)"))
                 }
                 notes?.record(note)
             }
+            // 保留已预约的补发或正在运行的追帧任务，不重置它的次数、间隔或上限。
+            guard usable else { return }
             answered = true
             lastKeyframe = now
             dropChase()

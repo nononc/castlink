@@ -147,7 +147,8 @@ final class MediaChannelSwapTests: XCTestCase {
             XCTAssertEqual(order(new), [9, 10], what)
             XCTAssertEqual(order(old), [0], "\(what)：旧连接上不再写")
             XCTAssertEqual(new.peakConcurrentSends, 1, what)
-            await first.value
+            let accepted = await first.value
+            XCTAssertTrue(accepted, "旧连接的迟到写结果不改变之前的入队结果")
         }
     }
 

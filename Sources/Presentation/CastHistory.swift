@@ -533,6 +533,8 @@ enum CastHistoryParser {
         var launch = 0
         var current: HistoryCast?
         var audioCast: String?
+        // 新一遍已开始，上一遍带编号的收尾可能还在路上。编号只在本次启动内有意义。
+        var awaitingEnd: [String: Int] = [:]
 
         // 下一次启动记的 `app.previous_exit` 说的是刚被截断的那一次：编号对得上才算
         func noteUnfinished(_ note: DiagnosticsRecord.Note) {
@@ -549,7 +551,20 @@ enum CastHistoryParser {
             if let note = record.note {
                 switch note.topic {
                 case "cast.start": audioCast = note.fields.first { $0.name == "n" }?.value
-                case "cast.end": audioCast = nil
+                case "cast.end":
+                    if let number = note.fields.first(where: { $0.name == "n" })?.value,
+                        number != audioCast
+                    {
+                        // 不把别次的结束放进当前段，否则不仅丢通话采样，导出截止点也会跟着提前。
+                        if let index = awaitingEnd.removeValue(forKey: number) {
+                            let start = casts[index].started
+                            casts[index].records.append(record)
+                            casts[index].notes.append(
+                                HistoryNote(time: record.time, note: note, since: start))
+                        }
+                        return
+                    }
+                    audioCast = nil
                 case "app.audio.path":
                     guard let audioCast else { return }
                     if let n = note.fields.first(where: { $0.name == "n" }), n.value != audioCast { return }
@@ -571,6 +586,11 @@ enum CastHistoryParser {
             if current?.peer == nil, let session = record.session { current?.peer = session.peer }
         }
         func close(byRestart: Bool) {
+            if byRestart {
+                awaitingEnd.removeAll()
+            } else if let audioCast, let current {
+                awaitingEnd[audioCast] = current.index
+            }
             audioCast = nil
             guard var cast = current else { return }
             cast.endedByRestart = byRestart && cast.note("cast.end") == nil

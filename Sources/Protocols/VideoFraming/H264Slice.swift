@@ -27,7 +27,42 @@ public enum H264SliceKind: Equatable, Sendable {
     }
 }
 
-/// H.264 §7.3.2.1、§7.3.2.2、§7.3.3。只读带编号的头几个字段，不复制或解码整片。
+/// 同一条 H.264 码流的参数集（不含起始码）。不同编号允许分次到达，同号更新则以后来的为准。
+public struct H264ParameterSets: Equatable, Sendable {
+    public var sequence: [Data]
+    public var picture: [Data]
+
+    public init(sequence: [Data] = [], picture: [Data] = []) {
+        self.sequence = sequence
+        self.picture = picture
+    }
+
+    package mutating func update(sequence incomingSPS: [Data], picture incomingPPS: [Data]) {
+        sequence = Self.updating(sequence, with: incomingSPS, id: H264IDRReferences.sequenceID)
+        picture = Self.updating(picture, with: incomingPPS, id: H264IDRReferences.pictureID)
+    }
+
+    private static func updating(_ previous: [Data], with batch: [Data], id: (Data) -> Int?) -> [Data] {
+        guard !batch.isEmpty else { return previous }
+        guard !previous.isEmpty, previous != batch else { return batch }
+        var seen = Set(batch.compactMap(id))
+        // 整批都读不出编号时不能回头借旧定义。读出编号却残缺的更新也会覆盖该编号，不回退。
+        guard !seen.isEmpty else { return batch }
+        // 本批保持原顺序；旧批只留每个编号最后一份，避免反复公告无限累积。
+        let kept = previous.reversed().filter { unit in
+            guard let number = id(unit) else { return false }
+            return seen.insert(number).inserted
+        }
+        return batch + kept.reversed()
+    }
+
+    package func activeSequence(for units: some Sequence<Data>) -> Int? {
+        guard let id = H264IDRReferences.requiredSequenceID(for: units, pictures: picture) else { return nil }
+        return sequence.lastIndex { H264IDRReferences.sequenceID(of: $0) == id }
+    }
+}
+
+/// H.264 §7.3.2.1、§7.3.2.2、§7.3.3。只读片头、参数集，不复制或解码整片。
 /// 同一幅 IDR 的每一片都应引用同一份 PPS，再由 PPS 找到实际使用的 SPS。
 package enum H264IDRReferences {
     package static func requiredSequenceID(for units: some Sequence<Data>, pictures: [Data]) -> Int? {
@@ -43,13 +78,14 @@ package enum H264IDRReferences {
         }
         guard let required else { return nil }
         // 同号参数集以最后交给解码器的为准。遇到读不出的引用，不能回头借一份更早的。
-        for pps in pictures.reversed() {
-            var reader = RBSPBitReader(nalPayload: pps.dropFirst().prefix(8))
-            guard let picture = try? reader.ue(), picture == required else { continue }
-            guard let sequence = try? reader.ue(), sequence <= 31 else { return nil }
-            return sequence
-        }
-        return nil
+        guard let active = pictures.last(where: { pictureID(of: $0) == required }) else { return nil }
+        return try? H264PPS(active).sequence
+    }
+
+    static func pictureID(of pps: Data) -> Int? {
+        var bits = RBSPBitReader(nalPayload: pps.dropFirst().prefix(8))
+        guard let id = try? bits.ue(), id <= 255 else { return nil }
+        return id
     }
 
     package static func sequenceID(of sps: Data) -> Int? {

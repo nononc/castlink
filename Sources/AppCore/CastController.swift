@@ -3428,10 +3428,12 @@ public actor CastController {
         let remaining =
             candidateChangedAt.map { $0.adding(Self.alreadyUpListingLimit).nanos - now.nanos } ?? 0
         let gathering = namedHotspotTarget(asked, via: sink) == nil && remaining > 0
-        let canWait =
+        // 搜满一轮只结束等待。交接仍是针对当前局域网的，旧网的公告即使没撤也不能参与选择。
+        let onCurrentLAN =
             (usersAsk != nil || asked != nil || automaticAsk != nil)
-            && (!networkSearchSettled || gathering) && networkSearchPath().state == .searching
-        var candidates = hotspotCandidates(via: sink, named: asked, onCurrentLAN: canWait)
+            && networkSearchPath().state == .searching
+        let canWait = onCurrentLAN && (!networkSearchSettled || gathering)
+        var candidates = hotspotCandidates(via: sink, named: asked, onCurrentLAN: onCurrentLAN)
         if canWait, candidates.isEmpty || (gathering && candidates.count == 1) {
             let ticket = intent
             let waiting = OneShotSignal()
@@ -4411,7 +4413,7 @@ public actor CastController {
             ? CastPipeline.phoneDrawnFit(for: choice, number: number, notes: environment.runtime.notes) : nil
         let limited = CastPipeline.limited(
             sink, by: settings, sourceProvidesAudio: content.capabilities.providesAudio,
-            leavesAudioToThePhone: !carriesAudio, startingAt: lastPixels, fit: fit)
+            leavesAudioToThePhone: !carriesAudio, startingAt: lastPixels, fit: fit, firsts: firsts)
         let (runtime, policy) = (environment.runtime, environment.reconnect)
         let relaysMicrophone =
             (environment.relaysMicrophone || publishedExperiments.isOn(Experiments.siriCarMic))
@@ -4511,7 +4513,7 @@ public actor CastController {
                         }
                     }
                 }
-                early.begin(env: runtime)
+                early.begin(env: runtime.forSource(sendingTo: limited))
             }
             var failure: (any Error)?
             do {

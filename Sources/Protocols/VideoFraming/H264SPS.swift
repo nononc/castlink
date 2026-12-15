@@ -45,6 +45,14 @@ struct RBSPBitReader {
         return value
     }
 
+    /// 只跳过，不按码流给出的长度分配或循环（PPS 的显式切片组映射）。
+    mutating func skip(_ count: Int) throws {
+        guard count >= 0, count <= bytes.count * 8 - bitOffset else {
+            throw ProtocolError.malformed("RBSP 读越界")
+        }
+        bitOffset += count
+    }
+
     /// 无符号 Exp-Golomb `ue(v)`。
     mutating func ue() throws -> Int {
         var zeros = 0

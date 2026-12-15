@@ -110,7 +110,7 @@ final class BreakableSink: ProjectionSink, AudioLeftToPhoneAware, @unchecked Sen
         Session(inner: try await connecting.connect(to: peer, env: env), owner: self)
     }
 
-    private struct Session: SinkSession {
+    private struct Session: SinkSession, PictureAdmittingSession {
         let inner: any SinkSession
         let owner: BreakableSink
         var negotiated: NegotiatedFormat { inner.negotiated }
@@ -119,6 +119,15 @@ final class BreakableSink: ProjectionSink, AudioLeftToPhoneAware, @unchecked Sen
         func send(_ frame: MediaFrame) async throws {
             if case .video = frame, owner.takeBreak() { throw TransportError.closed }
             try await inner.send(frame)
+        }
+
+        func sendVideoReportingAdmission(_ video: VideoFrame) async throws -> Bool {
+            if owner.takeBreak() { throw TransportError.closed }
+            if let admitting = inner as? any PictureAdmittingSession {
+                return try await admitting.sendVideoReportingAdmission(video)
+            }
+            try await inner.send(.video(video))
+            return true
         }
 
         func closed() async { await inner.closed() }
@@ -541,6 +550,58 @@ final class CastControllerTests: XCTestCase {
         XCTAssertGreaterThan(throughput.bitsPerSecond, 0)
         let failure = await controller.snapshot.lastFailure
         XCTAssertNil(failure)
+    }
+
+    /// 源看到了 IDR 不表示宿接纳了它。这里用真实亿连宿，让「错号」和「尺寸不符」两道拒收都经过。
+    func testARejectedFirstIDRDoesNotMarkTheCastStreamingOrRememberTheCar() async throws {
+        final class LatePicture: ProjectionSource, Sendable {
+            let id = SourceID("later")
+            let capabilities = SourceCapabilities(
+                codecs: [.h264], maxWidth: 1920, maxHeight: 1080, maxFPS: 60, providesAudio: false
+            ).whoseFirstPictureComesLater()
+            let (stream, output) = AsyncStream<MediaFrame>.makeStream()
+            func start(prefer: NegotiatedFormat, env: RuntimeEnv) async throws -> AsyncStream<MediaFrame> {
+                stream
+            }
+            func stop() async { output.finish() }
+            func inject(_ event: InputEvent) async {}
+            func push(_ bytes: Data) {
+                output.yield(.video(VideoFrame(codec: .h264, annexB: bytes, ptsNanos: 0, keyframe: true)))
+            }
+        }
+        let world = World()
+        let car = world.startCar()
+        let source = LatePicture()
+        let controller = CastController(
+            CastEnvironment(
+                runtime: world.runtime, sinks: [world.sink.inner],
+                sources: [SourceOption(id: source.id) { source }],
+                store: world.store))
+        await controller.cast(to: try await discoverCar(world, controller))
+        let start = SyntheticH264.startCode
+        let sps = SyntheticH264.sps(displayWidth: 1904, displayHeight: 672)
+        let wrongID = Data([0x65, 0x88, 0x41, 0x0E, 0x89, 0x8A])
+        source.push(start + sps + start + SyntheticH264.pps + start + wrongID)
+        source.push(SyntheticH264.keyframe(displayWidth: 1280, displayHeight: 720))
+        try await waitUntil("宿已处理两幅不能发的画面") {
+            !world.notes.notes(about: "easyconn.video.keyframe.unusable").isEmpty
+                && !world.notes.notes(about: "easyconn.video.size.mismatch").isEmpty
+        }
+        let waiting = await controller.snapshot
+        XCTAssertFalse(isStreaming(waiting))
+        XCTAssertNil(waiting.lastReceiver)
+        XCTAssertTrue(world.notes.notes(about: "cast.picture.first").isEmpty)
+        let before = await car.recorder.videoCount()
+        XCTAssertEqual(before, 0)
+        let good = SyntheticH264.keyframe(displayWidth: 1904, displayHeight: 672)
+        source.push(good)
+        try await waitUntil("合法首图已到车机，控制器才记下这台车") {
+            let snapshot = await controller.snapshot
+            guard isStreaming(snapshot), snapshot.lastReceiver != nil else { return false }
+            return await car.recorder.videoCount() == 1
+        }
+        XCTAssertEqual(world.notes.notes(about: "cast.picture.first").map { $0["bytes"] }, ["\(good.count)"])
+        await controller.stopCasting()
     }
 
     /// 源带声音、接收端也收：协商结果带声音，声音经控制器搭的整条管线到车机。
@@ -1694,13 +1755,14 @@ final class CastControllerTests: XCTestCase {
     /// 出过画面之后连接断了、重连用尽：这一次记在当时那台车机名下，但不是失败——没有「失败的那一台」。
     func testAnEndingAfterStreamingBecauseTheCarIsGoneNamesTheCarButIsNotAFailure() async throws {
         let world = World()
-        world.startCar()
+        let car = world.startCar()
         let controller = world.controller(reconnect: ReconnectPolicy(maxReconnects: 0))
         await controller.cast(to: try await discoverCar(world, controller))
         try await waitUntil("开始出画面") { isStreaming(await controller.snapshot) }
-
-        world.sink.breakNextSend()
         try await world.emitFrame(0)
+        try await waitUntil("断线之前首图确实到了车机") { await car.recorder.videoCount() == 1 }
+        world.sink.breakNextSend()
+        try await world.emitFrame(1)
         try await waitUntil("这次投屏结束了") { await controller.snapshot.lastEnding != nil }
         let snapshot = await controller.snapshot
         XCTAssertEqual(snapshot.lastEnding?.cause, .receiverDidNotReturn)

@@ -301,6 +301,30 @@ final class CastHistoryCutAndExportTests: XCTestCase {
         }
     }
 
+    func testALateEndForThePreviousCastCannotCloseThisCastsAudioOrShortenItsExport() throws {
+        var rows = launch(at: 0) + castStart(at: 10, n: 1) + castStart(at: 20, n: 2)
+        rows += [
+            note("app.audio.path", at: 21, [("n", "2"), ("phone", "connected")]),
+            note("cast.end", at: 22, [("n", "1"), ("cause", "stoppedInApp")]),
+            note("app.audio.path", at: 23, [("n", "1"), ("phone", "stale")]),
+            note("app.audio.path", at: 24, [("n", "2"), ("phone", "held")]),
+            note("cast.end", at: 25, [("n", "99"), ("cause", "failed")]),
+            note("app.audio.path", at: 180, [("n", "2"), ("phone", "idle")]),
+        ]
+        rows += castEnd(at: 190, n: 2) + [note("app.audio.path", at: 192, [("n", "2"), ("phone", "after")])]
+        func values(_ topic: String, _ field: String, at atStart: Double) -> [String] {
+            chinese.castExport(rows, startedAt: start + atStart)
+                .filter { $0.note?.topic == topic }
+                .compactMap { $0.note?.fields.first { $0.name == field }?.value }
+        }
+        XCTAssertEqual(values("cast.end", "n", at: 10), ["1"])
+        XCTAssertEqual(values("cast.end", "n", at: 20), ["2"])
+        XCTAssertEqual(values("app.audio.path", "phone", at: 20), ["connected", "held", "idle"])
+        let detail = try XCTUnwrap(history(rows).first { $0.detail.started == start + 20 }?.detail)
+        XCTAssertEqual(detail.logLines.filter { $0.text.hasPrefix("app.audio.path ") }.count, 3)
+        XCTAssertFalse(detail.rawText.contains("phone=stale"))
+    }
+
     func testSingleCastFooterDisclosesCallAndOutputState() {
         XCTAssertTrue(CastCopy.chineseSimplified.rawRecordsFooter.contains("通话状态"))
         XCTAssertTrue(CastCopy.chineseSimplified.rawRecordsFooter.contains("音频"))

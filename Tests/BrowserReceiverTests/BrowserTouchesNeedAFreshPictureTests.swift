@@ -198,6 +198,24 @@ final class BrowserTouchesNeedAFreshPictureTests: XCTestCase {
         await rig.finish()
     }
 
+    func testWebCodecsDoesNotAcceptTouchesOnParameterSetsEvenAfterTheyAreWritten() async throws {
+        let rig = Rig()
+        try await rig.ready(decoder: "webcodecs")
+        let parameters = F.video(F.annexB([F.sps64x48, F.pps64x48]), keyframe: true)
+        try await rig.send(parameters)
+        try await rig.touch([0.25])
+        try await rig.touch([])
+        try await rig.touch([0.5])
+        try await rig.keyframe()
+        try await rig.touch([0.625])
+        try await rig.touch([])
+        try await rig.touch([0.75])
+        try await rig.touch([])
+        try await Self.waitUntil("正常画面上的点击已经送达") { rig.inputs.touches.last == "ended:0@0.75" }
+        await rig.finish()
+        XCTAssertEqual(rig.inputs.touches, ["began:0@0.75", "ended:0@0.75"], "只有出图后新按下的才转发")
+    }
+
     /// 手指按着的当口页面换了解码器（重连、换了尺寸重来，又说了一次「准备好了」）：按着的那几根当场取消——不是
     /// 抬起。之后在新关键帧来之前的拖动不转；这一下全抬起来、新画面也到了之后的下一下才转。
     func testFingersDownWhenThePictureGoesAwayAreCancelledNotLifted() async throws {

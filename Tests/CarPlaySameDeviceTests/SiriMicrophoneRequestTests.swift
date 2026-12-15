@@ -18,6 +18,11 @@ extension CarPlayUDPAudioAndTimingTests {
         case user, automatic, duplicate, expired, beforeTimeout, noID, noInputFlag, healthy, withdrawn,
             invalidWithdrawal, lastStreamWithdrawn, disabled, released
         case userRate, rateOnly, tap, tapAfterTeardown
+        case reconnect, retunedWhileDisconnected, releasedWhileDisconnected
+
+        var reconnects: Bool {
+            self == .reconnect || self == .retunedWhileDisconnected || self == .releasedWhileDisconnected
+        }
 
         var withdrawsInput: Bool {
             self == .withdrawn || self == .invalidWithdrawal || self == .lastStreamWithdrawn
@@ -37,7 +42,8 @@ extension CarPlayUDPAudioAndTimingTests {
         let env = RuntimeEnv(
             clock: clock, random: DeterministicRandom(), fabric: fabric,
             datagrams: network.host("192.168.43.2"), notes: notes)
-        let car = VirtualEasyConnCar(pullCount: 1, microphonePackets: 0, saysItHasAMicrophone: true)
+        let car = VirtualEasyConnCar(
+            pullCount: 1, reconnectable: next.reconnects, microphonePackets: 0, saysItHasAMicrophone: true)
         car.start(env: env)
         let accessory = CarPlayCrypto.generateEd25519()
         let controller = CarPlayCrypto.generateEd25519()
@@ -50,13 +56,15 @@ extension CarPlayUDPAudioAndTimingTests {
         let source = CarPlaySameDeviceSource(
             identityStore: StaticImportedIdentityStore(),
             activator: NoopSameDeviceActivator(), config: config, localIPv4Fallback: "192.168.43.1")
-        let sink = EasyConnReverseSink(pullHoldNanos: 0, inviteCooldown: nil)
+        let sink = EasyConnReverseSink(
+            pullHoldNanos: 0, inviteCooldown: nil,
+            lateCloseLimit: next.reconnects ? nil : EasyConnReverseSink.defaultLateCloseLimit)
         let peer = DiscoveredPeer(id: "car:10930", name: "虚拟车", sinkID: sink.id)
         let coordinator = SessionCoordinator()
         let casting = Task {
             try await coordinator.run(
                 source: source, sink: sink, peer: peer, env: env,
-                maxReconnects: 0, relaysMicrophone: enabled)
+                maxReconnects: next.reconnects ? 1 : 0, relaysMicrophone: enabled)
         }
         defer { casting.cancel() }
         let ready = await waitUntil { !notes.notes(about: "carplay.same_device.started").isEmpty }
@@ -127,7 +135,38 @@ extension CarPlayUDPAudioAndTimingTests {
             let stopped = await waitUntil { await car.mirror.microphoneStops == 1 }
             XCTAssertTrue(stopped)
         }
-        if next == .tap || next == .tapAfterTeardown {
+        if next.reconnects {
+            // 手机这通车载界面不挂。重连订阅只重播当前值，不保证看见中间的撤回。
+            let mark = clock.scheduledCount
+            await car.dropSession()
+            let backingOff = await clock.newTimer(since: mark, lasting: .milliseconds(200))
+            XCTAssertTrue(backingOff)
+            if next == .releasedWhileDisconnected {
+                try await opened.tearDown(host: "carplay-receiver", types: [100])
+            }
+            if next != .reconnect {
+                try await ask(1002, rate: 16000)
+                let wanted = await waitUntil {
+                    notes.notes(about: "carplay.receiver.microphone").last?["rate"] == "16000"
+                }
+                XCTAssertTrue(wanted)
+            }
+            clock.advance(by: .milliseconds(200))
+            let reconnected = await waitUntil {
+                guard notes.notes(about: "easyconn.car").count == 2 else { return false }
+                if await car.mirror.microphoneRequests.count > 1 { return true }
+                return await coordinator.microphoneUplink == .noData
+            }
+            XCTAssertTrue(reconnected)
+            if next != .releasedWhileDisconnected {
+                let attempts = await car.mirror.microphoneRequests
+                XCTAssertEqual(attempts, [48000], "没撤回、没按语音键，仅重连或换速率不能再开录")
+                await invoke()
+                try await ask(1003, rate: 16000)
+            }
+            let fresh = await waitUntil { await car.mirror.microphoneRequests.last == 16000 }
+            XCTAssertTrue(fresh)
+        } else if next == .tap || next == .tapAfterTeardown {
             for phase: TouchEvent.Phase in [.began, .ended] {
                 await source.inject(.touch(TouchEvent(phase: phase, point: .init(x: 0.5, y: 0.5))))
             }
@@ -160,7 +199,7 @@ extension CarPlayUDPAudioAndTimingTests {
                 let stopped = await waitUntil { await car.mirror.microphoneStops == 1 }
                 XCTAssertTrue(stopped, "明确拒绝输入就应停录，不等 TEARDOWN：\(next)")
             }
-        } else if next != .released {
+        } else if next != .released && !next.reconnects {
             try await ask(
                 next == .duplicate ? 1001 : next == .noID ? 0 : 1002, rate: next.newRate ? 16000 : 24000)
             if next == .duplicate { try await ask(1003) }  // 这次按键不能留给后面的自动换线。
@@ -175,10 +214,14 @@ extension CarPlayUDPAudioAndTimingTests {
         }
         try await opened.tearDown(host: "carplay-receiver", types: [100])
         if enabled {
-            let expected =
-                next.renews
-                ? ["renewed", "released"]
-                : next == .tapAfterTeardown ? ["released", "released"] : ["released"]
+            let expected: [String]
+            if next.reconnects {
+                expected = ["ended", "released"]
+            } else if next.renews {
+                expected = ["renewed", "released"]
+            } else {
+                expected = next == .tapAfterTeardown ? ["released", "released"] : ["released"]
+            }
             let released = await waitUntil {
                 notes.notes(about: "session.microphone").compactMap { $0["why"] }.count >= expected.count
             }
@@ -197,6 +240,7 @@ extension CarPlayUDPAudioAndTimingTests {
         let stops = await car.mirror.microphoneStops
         var expectedStarts = enabled ? [48000] : []
         if next.renews || next == .tapAfterTeardown { expectedStarts.append(next.newRate ? 16000 : 48000) }
+        if next.reconnects { expectedStarts.append(16000) }
         XCTAssertEqual(starts, expectedStarts, "\(next)")
         XCTAssertEqual(stops, starts.count)
         XCTAssertEqual(network.activeSocketCount, 0)
@@ -204,6 +248,15 @@ extension CarPlayUDPAudioAndTimingTests {
 
     func testExplicitNewSiriAfterAnEmptyTimeoutCanUseTheSameRateAgain() async throws {
         try await siri(.user)
+    }
+
+    func testReconnectingAnEmptySiriStreamRequiresANewActionEvenIfItsRateChanged() async throws {
+        try await siri(.reconnect)
+        try await siri(.retunedWhileDisconnected)
+    }
+
+    func testSiriReleasedAndRequestedAgainWhileTheCarWasAwayIsANewDemand() async throws {
+        try await siri(.releasedWhileDisconnected)
     }
 
     func testChangingTheSiriRateAfterAnEmptyEndRequiresAFreshAction() async throws {

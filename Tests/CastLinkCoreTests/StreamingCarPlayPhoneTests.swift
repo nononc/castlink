@@ -2,6 +2,7 @@ import BinaryPlist
 import CarPlayCrypto
 import CastLinkCore
 import CastLinkPorts
+import EasyConnSink
 import Foundation
 import Simulation
 import XCTest
@@ -136,6 +137,55 @@ final class StreamingCarPlayPhoneTests: XCTestCase {
 
         await rig.phone.close()
         await rig.source.stop()
+    }
+
+    /// 同一次投屏、同一个亿连宿，手机重新开了画面连接。新连接只有 1 号，不能把前一通的
+    /// 0 号借给它。最后一幅合法的增量是收到完整新图的屏障。
+    func testANewPhoneVideoConnectionCannotBorrowThePreviousConnectionsPPS() async throws {
+        let rig = Rig()
+        let car = VirtualEasyConnCar(width: 1908, height: 672, pullCount: 20, enforceFirstFrameCheck: true)
+        car.start(env: rig.env)
+        let sink = EasyConnReverseSink(pullHoldNanos: 0)
+        let peer = DiscoveredPeer(id: "car:10930", name: "虚拟车", sinkID: sink.id)
+        let session = try await sink.connect(to: peer, env: rig.env)
+        let feed = TimedStream(try await rig.source.start(prefer: session.negotiated, env: rig.env))
+        func forward(_ bytes: Data) async throws {
+            try await rig.phone.send(bytes)
+            let next = try await feed.next("收下回环源的这一帧")
+            try await session.send(XCTUnwrap(next))
+        }
+        let s0 = SyntheticH264.sps(displayWidth: 1904, displayHeight: 672)
+        let s1 = Data([
+            0x67, 0x42, 0xC0, 0x20, 0x56, 0x80, 0x77, 0x05, 0x5B, 0x01, 0x10, 0, 0,
+            3, 0, 0x10, 0, 0, 3, 3, 0xC0, 0xF1, 0x83, 0x2A,
+        ])
+        let p1 = Data([0x68, 0x48, 0xE0, 0xFC, 0x80])
+        let i0 = startCode + SyntheticH264.idrHeader + Data([1])
+        let i1 = startCode + Data([0x65, 0x88, 0x41, 0x0E, 0x89, 0x8A])
+        let barrier = startCode + Data([0x41, 0x9A, 9])
+        try await rig.connect(sps: s0, pps: pps)
+        try await forward(i0)
+        try await waitUntil("第一通已出图") { await car.recorder.videoCount() == 1 }
+        await rig.phone.close()
+        try await rig.connect(sps: s1, pps: p1)
+        try await forward(startCode + Data([0x41, 0x9A, 3]))  // 新连接不能接着上一通的参考画面解
+        try await forward(i0)
+        try await forward(startCode + Data([0x41, 0x9A, 4]))
+        try await forward(i1)
+        try await forward(barrier)
+        @Sendable func received() async -> [Data] {
+            await car.recorder.frames.compactMap {
+                if case .video(let frame) = $0 { return frame.annexB }
+                return nil
+            }
+        }
+        try await waitUntil("第二通有效帧后的屏障到了") { await received().last == barrier }
+        let frames = await received()
+        XCTAssertEqual(
+            frames, [startCode + s0 + startCode + pps + i0, startCode + s1 + startCode + p1 + i1, barrier])
+        await rig.phone.close()
+        await rig.source.stop()
+        await session.teardown()
     }
 
     /// 手机收到的麦克风声音包，按先后（拆不开的记成 nil）。

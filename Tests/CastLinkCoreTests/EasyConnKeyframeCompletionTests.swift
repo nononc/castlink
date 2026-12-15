@@ -292,6 +292,23 @@ final class EasyConnKeyframeCompletionTests: XCTestCase {
         XCTAssertEqual(requests, 1, "同一缺口不反复索要关键帧")
     }
 
+    func testATruncatedPPSDoesNotAdmitThePictureOrItsDependentDeltas() async throws {
+        let rig = Rig()
+        let session = try await rig.connect()
+        for pps in [Data([0x68, 0xCE]), Data([0x68, 0xCE, 0x0F])] {
+            let broken = Self.unit([Self.sps, pps, Self.idr])
+            try await session.send(video(broken, keyframe: true))
+            try await session.send(video(Self.delta(4), keyframe: false))
+        }
+        try await session.send(video(Self.fullKeyframe, keyframe: true))
+        try await session.send(video(Self.delta(9), keyframe: false))
+        try await waitUntil("完整关键帧后的屏障到了") { await rig.shown().last == Self.delta(9) }
+        let shown = await rig.shown()
+        XCTAssertEqual(shown, [Self.fullKeyframe, Self.delta(9)])
+        XCTAssertEqual(rig.unusable().count, 1)
+        await session.teardown()
+    }
+
     func testAnUnusableIDRDoesNotReplaceTheLastGoodReconnectPrimer() async throws {
         let rig = Rig()
         let first = try await rig.connect()

@@ -67,7 +67,9 @@ struct CallAudioTrace {
     ) -> DiagnosticNote? {
         guard (last == nil) == (event == .start) else { return nil }
         if event == .followUp {
-            guard let expected, window == expected, !path.call.busy else { return nil }
+            // 旧回调不能碰新窗口。当前回调却可能比接通通知先看见下一通忙线：
+            // 让它照常更新 last 并撤掉旧窗口，下一次挂断才能从自己的时刻计时。
+            guard let expected, window == expected else { return nil }
         }
         let wasHFP = previousHFP ?? (last?.usesHFP == true)
         let isHFP = path.usesHFP

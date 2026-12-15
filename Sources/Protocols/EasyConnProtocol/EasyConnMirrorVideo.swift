@@ -30,16 +30,8 @@ public enum EasyConnMirrorVideo {
 
     // MARK: - 关键帧：整理成车机肯当「第一帧」的样子
 
-    /// 一组参数集（序列参数集、图像参数集），每个单元不带起始码。
-    public struct ParameterSets: Equatable, Sendable {
-        public var sequence: [Data]
-        public var picture: [Data]
-
-        public init(sequence: [Data], picture: [Data]) {
-            self.sequence = sequence
-            self.picture = picture
-        }
-    }
+    /// 按编号保留同一条流的参数集，每个单元不带起始码。
+    public typealias ParameterSets = H264ParameterSets
 
     /// 关键帧整理不成可用于恢复的样子。保留规整结果供检查，不能把它作为解码起点。
     public enum KeyframeProblem: Equatable, Sendable {
@@ -65,7 +57,7 @@ public enum EasyConnMirrorVideo {
     public struct Prepared: Equatable, Sendable {
         /// 线上帧体。
         public var frame: Data
-        /// 到这一帧为止见过的参数集（这一帧带了就是它的，没带的那一种沿用以前的），供调用方记住。
+        /// 到这一帧为止见过的参数集（只更新新到的编号），供调用方记住。
         public var parameterSets: ParameterSets?
         public var problem: KeyframeProblem?
         /// 这一帧的第一个画面单元是哪一种片（没有画面单元、或者片头读不出，是 nil）。只给诊断用。
@@ -167,19 +159,19 @@ public enum EasyConnMirrorVideo {
         // 最后一个单元后面还有东西（数据以一个孤零零的起始码结尾）：重排出来的没有那一截，不能原样交。
         if previousEnd != annexB.endIndex { alreadyWire = false }
         // 参数集要留到以后的帧用，各复制一份（只有几十个字节）；别的单元一直只是 `annexB` 的一段。
-        var known = remembered ?? ParameterSets(sequence: [], picture: [])
-        if !sequence.isEmpty { known.sequence = sequence.map { Data(annexB[$0]) } }
-        if !picture.isEmpty { known.picture = picture.map { Data(annexB[$0]) } }
+        var known = remembered ?? ParameterSets()
+        if !sequence.isEmpty || !picture.isEmpty {
+            known.update(
+                sequence: sequence.map { Data(annexB[$0]) }, picture: picture.map { Data(annexB[$0]) })
+        }
         var referenceProblem: KeyframeProblem?
         if keyframe, firstPictureIsIDR == true, !known.sequence.isEmpty {
             if known.picture.isEmpty {
                 referenceProblem = .missingPPS
-            } else if let id = H264IDRReferences.requiredSequenceID(
-                for: rest.lazy.map { annexB[$0] }, pictures: known.picture),
-                let index = known.sequence.lastIndex(where: { H264IDRReferences.sequenceID(of: $0) == id })
-            {
+            } else if let index = known.activeSequence(for: rest.lazy.map { annexB[$0] }) {
                 if index != 0 {
                     let active = known.sequence.remove(at: index)
+                    let id = H264IDRReferences.sequenceID(of: active)
                     // 车机首帧检查取第一份，解码器按同一编号的最后一份起解。只挪新定义到
                     // 最前面会让旧定义反过来覆盖它；删掉冲突的旧值，其他编号仍可供后续帧引用。
                     known.sequence.removeAll { $0 != active && H264IDRReferences.sequenceID(of: $0) == id }
@@ -221,8 +213,7 @@ public enum EasyConnMirrorVideo {
             acceptedProfiles.contains(profile) ? referenceProblem : .unsupportedProfile(profile)
         // 序列参数集、图像参数集、其余单元（先后不变）。本来就是这个次序、两种参数集又都是这一帧自己带的
         // （不用拿以前记下的来补），出来的和进去的一字节不差。
-        let ownsItsSets =
-            (!sequence.isEmpty || known.sequence.isEmpty) && (!picture.isEmpty || known.picture.isEmpty)
+        let ownsItsSets = sequence.count == known.sequence.count && picture.count == known.picture.count
         if alreadyWire, ownsItsSets, kept == sequence + picture + rest {
             return result(annexB, problem: problem)
         }

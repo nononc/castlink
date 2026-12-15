@@ -856,13 +856,14 @@ final class CastHistoryTests: XCTestCase {
                 note("carplay.receiver.video", at: 15.2, [("event", "firstPicture")]),
             ]
 
+        // 三组都复用同一份 cast.start（n=1），各自的首帧与收场也必须属于这一遍。
         // 1. 接收端地址不可达：先起源出了首帧但一帧未到车机，stage=link receiverUnreachable。
         let unreachableAtLink =
             fourGreenWithoutCastFirstPicture + [
                 note(
                     "cast.end", at: 20.7,
                     [
-                        ("n", "2"), ("cause", "failed"), ("stage", "link"),
+                        ("n", "1"), ("cause", "failed"), ("stage", "link"),
                         ("reason", "receiverUnreachable"), ("frames", "0"), ("afterMs", "10748"),
                     ])
             ]
@@ -899,7 +900,7 @@ final class CastHistoryTests: XCTestCase {
         // 3. 浏览器投屏中途手机断开重连超时：stage=media phoneDidNotReturn。
         let phoneDidNotReturn =
             fourGreenWithoutCastFirstPicture + [
-                note("cast.picture.first", at: 15.3, [("n", "5"), ("afterMs", "923")]),
+                note("cast.picture.first", at: 15.3, [("n", "1"), ("afterMs", "923")]),
                 note("carplay.iap2.reconnect_started", at: 3172.4, [("round", "1")]),
                 note(
                     "carplay.iap2.control_reconnect_timeout", at: 3202.7,
@@ -907,7 +908,7 @@ final class CastHistoryTests: XCTestCase {
                 note(
                     "cast.end", at: 3202.8,
                     [
-                        ("n", "5"), ("cause", "failed"), ("stage", "media"),
+                        ("n", "1"), ("cause", "failed"), ("stage", "media"),
                         ("reason", "phoneDidNotReturn"), ("frames", "11093"), ("afterMs", "3192835"),
                     ]),
             ]

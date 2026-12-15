@@ -798,6 +798,47 @@ final class SessionCoordinatorMicrophoneTests: XCTestCase {
         try await waitUntil("收工") { run.isFinished }
     }
 
+    /// 有过样本的按下一条用例自动续传。无样本结束的，重订阅重播的要求和已用过的操作都不算新要求。
+    func testAnEmptyEndSurvivesReconnectUntilAFreshGestureOrWithdrawal() async throws {
+        for withdraw in [false, true] {
+            let rig = Rig()
+            rig.source.want(24000, renewal: (7, rig.clock.now()))
+            let run = rig.run()
+            defer { run.cancel() }
+            try await rig.streamOneFrame(0)
+            let first = rig.sink.sessions[0]
+            try await waitUntil("第一条会话开录") { first.log == ["start 24000"] }
+            first.endRecording()
+            try await waitUntil("首段无样本结束") { await rig.coordinator.microphoneUplink == .noData }
+            let mark = rig.clock.scheduledCount
+            first.reportClosed()
+            let backoff = await rig.clock.advance(past: .milliseconds(200), armedSince: mark)
+            XCTAssertTrue(backoff.armed)
+            try await waitUntil("重连已订阅当前要求") {
+                rig.sink.sessions.count == 2 && rig.source.subscriptionCount == 2
+                    && rig.source.liveSubscriptions == 1
+            }
+            let second = rig.sink.sessions[1]
+            try await waitUntil("新会话判定完重播的要求") {
+                if !second.log.isEmpty { return true }
+                return await rig.coordinator.microphoneUplink == .noData
+            }
+            XCTAssertEqual(second.log, [], "重连不能复用空录音的那次操作")
+            rig.source.want(16000, renewal: (7, rig.clock.now()))
+            if withdraw {
+                rig.source.release()
+                rig.source.want(8000)
+            } else {
+                rig.source.want(8000, renewal: (8, rig.clock.now()))
+            }
+            try await waitUntil("真正的新要求可以开录") { second.log.last == "start 8000" }
+            XCTAssertEqual(second.log, ["start 8000"])
+            rig.source.release()
+            try await waitUntil("仅停掉确实启动的这一次") { second.log.last == "stop" }
+            XCTAssertEqual(second.log, ["start 8000", "stop"])
+        }
+    }
+
     func testANewSessionPicksTheRecordingUpByItselfAndTheOldOneIsNotSentAStop() async throws {
         let rig = Rig()
         // 投屏开始之前内容源就说了要：会话一建好就该开录（订阅先给当前值）。

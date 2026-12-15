@@ -85,7 +85,7 @@ Sources/CastLinkCore/SessionCoordinator.swift: Task {
 Sources/CastLinkCore/SessionCoordinator.swift: Task {
 Sources/CastLinkCore/SessionCoordinator.swift: Task {
 Sources/CastLinkCore/SessionCoordinator.swift: Task {
-Sources/CastLinkCore/SessionCoordinator.swift: Task { await relayMicrophone(from: session, to: source, notes: notes, board: microphoneBoard) }
+Sources/CastLinkCore/SessionCoordinator.swift: Task {
 Sources/CastLinkCore/SessionCoordinator.swift: audioWatcher = Task { [weak self] in
 Sources/CastLinkCore/SessionCoordinator.swift: let closeWatcher = Task {
 Sources/CastLinkCore/SessionCoordinator.swift: let formatWatcher = Task {

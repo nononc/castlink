@@ -3,16 +3,107 @@ import CarPlayCrypto
 import CarPlayLoopback
 import CastLinkCore
 import CastLinkPorts
-import EasyConnSink
 import Foundation
 import XCTest
 
+@testable import EasyConnSink
 @testable import Simulation
 
 /// 整机全链路：虚拟 iPhone 投 CarPlay（AirPlay 配对+加密投屏流）→ CarPlayLoopbackSource →
-/// SessionCoordinator → EasyConnReverseSink（真实 Fubs264 容器）→ 虚拟亿连车机。
+/// SessionCoordinator → EasyConnReverseSink（Wi-Fi AppMirror）→ 虚拟亿连车机。
 /// 这是 CastLink 的核心命题：手机 CarPlay 画面最终出现在亿连车机上。
 final class FullChainCarPlayToEasyConnTests: XCTestCase {
+    /// 手机确实收到了 forceKeyFrame，但第一幅补来的 IDR 仍然引用不存在的 PPS。
+    /// 不能在源端当成答复、在宿端又当成重复错误，结果两头都不再追。
+    func testAnUnusableReplacementIDRDoesNotEndThePhonesKeyframeChase() async throws {
+        try await checkChase(
+            sps: SyntheticH264.sps(displayWidth: 1904, displayHeight: 672),
+            idr: Data([0x65, 0x88, 0x41, 0x0E, 0x89, 0x8A]), reason: "parameterMismatch")
+    }
+
+    /// SPS 的编号还在，尺寸已经被截掉。片头和两级编号都对，但车机仍然不能起解。
+    func testAnUnreadableSPSDoesNotEndThePhonesKeyframeChase() async throws {
+        let sps = SyntheticH264.sps(displayWidth: 1904, displayHeight: 672)
+        try await checkChase(sps: Data(sps.prefix(5)), idr: SyntheticH264.idrHeader, reason: "unreadableSPS")
+    }
+
+    func testAProfileTheReceiverRejectsDoesNotEndThePhonesKeyframeChase() async throws {
+        var sps = SyntheticH264.sps(displayWidth: 1904, displayHeight: 672)
+        sps[1] = 88
+        try await checkChase(sps: sps, idr: SyntheticH264.idrHeader, reason: "profile")
+    }
+
+    private func checkChase(sps: Data, idr: Data, reason: String) async throws {
+        let clock = VirtualClock()
+        let notes = RecordingNotes()
+        let env = RuntimeEnv(
+            clock: clock, random: DeterministicRandom(), fabric: InMemoryFabric(), notes: notes)
+        let car = VirtualEasyConnCar(width: 1908, height: 672, pullCount: 100, enforceFirstFrameCheck: true)
+        car.start(env: env)
+        let sink = EasyConnReverseSink(pullHoldNanos: 0, livenessTimeout: nil)
+        let peer = DiscoveredPeer(id: "car:10930", name: "虚拟车", sinkID: sink.id)
+        let accessory = CarPlayCrypto.generateEd25519()
+        let controller = CarPlayCrypto.generateEd25519()
+        let id = Data("scripted".utf8)
+        let source = CarPlayLoopbackSource(
+            accessoryID: Data("test".utf8), accessoryLTSK: accessory.privateKey,
+            accessoryLTPK: accessory.publicKey, knownControllers: [id: controller.publicKey])
+        let phone = StreamingCarPlayPhone(
+            controllerID: id, controllerLTSK: controller.privateKey, accessoryLTPK: accessory.publicKey)
+        let casting = Task {
+            try await SessionCoordinator().run(
+                source: source, sink: sink, peer: peer, env: env, maxReconnects: 0)
+        }
+        defer { casting.cancel() }
+        let counts = GapCount()
+        defer { counts.remove() }
+        try await waitUntil("回环源开始接听") { !notes.notes(about: "carplay.receiver.listening").isEmpty }
+        try await phone.connect(env: env, host: "carplay-receiver", sps: sps, pps: SyntheticH264.pps) {
+            message in
+            if case .dict(let fields) = message, fields["type"] == .string("forceKeyFrame") {
+                notes.note("test.phone.keyframe")
+            }
+        }
+        let start = SyntheticH264.startCode
+        let bad = start + idr
+        let delta = start + Data([0x41, 0x9A, 0x01])
+        let good = SyntheticH264.keyframe(displayWidth: 1904, displayHeight: 672)
+        var mark = clock.scheduledCount
+        try await phone.send(bad)
+        try await waitUntil("第一幅已被拒绝并索要替换") {
+            !notes.notes(about: "carplay.receiver.keyframe.asked").isEmpty
+                && !notes.notes(about: "easyconn.video.keyframe.unusable").isEmpty
+        }
+        if notes.notes(about: "carplay.receiver.keyframe.asked").last?["how"] == "postponed" {
+            let first = await clock.advance(past: .seconds(1), armedSince: mark)
+            XCTAssertTrue(first.armed)
+            mark = first.mark
+        }
+        try await waitUntil("模拟手机收到第一次请求") { notes.notes(about: "test.phone.keyframe").count == 1 }
+        let armed = await clock.newTimer(since: mark, lasting: .seconds(1))
+        XCTAssertTrue(armed)
+        try await phone.send(bad)
+        try await phone.send(delta)
+        try await waitUntil("宿已处理补来的坏帧和其后的增量") { counts.visits(.videoAllowed) >= 3 }
+        XCTAssertEqual(notes.notes(about: "test.phone.keyframe").count, 1, "不到期不连发")
+        let next = await clock.advance(by: .seconds(1), thenAwaitTimer: .seconds(1), withinSeconds: 2)
+        if next {
+            try await waitUntil("下一次请求写到手机") { notes.notes(about: "test.phone.keyframe").count == 2 }
+        }
+        XCTAssertEqual(notes.notes(about: "test.phone.keyframe").count, 2, "坏答复不能结束追帧")
+        XCTAssertEqual(
+            notes.notes(about: "easyconn.video.keyframe.unusable").compactMap { $0["reason"] },
+            [reason], "同一原因只记一次")
+        try await phone.send(good)
+        try await phone.send(delta)
+        try await waitUntil("车机只收到好帧及其增量") { await car.recorder.videoCount() == 2 }
+        clock.advance(by: .seconds(9))
+        await phone.close()
+        casting.cancel()
+        _ = await casting.result
+        XCTAssertEqual(notes.notes(about: "test.phone.keyframe").count, 2, "有了合法 IDR 立即停追")
+    }
+
     func testCarPlayFramesReachEasyConnCar() async throws {
         let fabric = InMemoryFabric()
         let env = RuntimeEnv(clock: VirtualClock(), random: DeterministicRandom(), fabric: fabric)

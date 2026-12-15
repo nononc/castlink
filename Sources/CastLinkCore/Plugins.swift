@@ -250,6 +250,14 @@ public protocol ProjectionSink: Sendable {
     func castBegins()
 }
 
+/// 追帧时，源还要核对接收端对选中那份 SPS 的要求。只检查单个 NAL（不带起始码），
+/// 不依赖一条已建立的会话，内容源先起时也能用。最终尺寸和入队仍由会话核对。
+package typealias AVCRecoveryCheck = @Sendable (_ sps: Data) -> Bool
+
+package protocol AVCRecoveryCheckingSink: ProjectionSink {
+    var avcRecoveryCheck: AVCRecoveryCheck? { get }
+}
+
 extension ProjectionSink {
     public var wantsGoodbyeBeforeLinkLoss: Bool { false }
 
@@ -400,6 +408,12 @@ public protocol SinkSession: Sendable {
     /// 编排器只在内容源说「不要了」（或者换了采样率）时调它。会话收尾时**不**另调：`teardown` 自己知道
     /// 这一下该不该往接收端发停录（正常收尾发，留着连接晚关的那一种不发）。默认实现什么都不做。
     func stopMicrophone() async
+}
+
+/// 有本地画面准入检查的宿：同一次发送返回是否真正接纳了该帧。没抛错也可能是主动丢弃。
+/// 接纳只到本地队列为止，不等待网络写完，也不是对端显示回执。
+package protocol PictureAdmittingSession: SinkSession {
+    func sendVideoReportingAdmission(_ video: VideoFrame) async throws -> Bool
 }
 
 extension SinkSession {

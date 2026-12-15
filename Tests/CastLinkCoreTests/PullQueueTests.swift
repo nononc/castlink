@@ -359,14 +359,48 @@ final class MediaChannelTests: XCTestCase {
     func testKeyframeCacheForgetsEverythingWhenANewCastBegins() {
         let cache = KeyframeCache()
         cache.store(Data([1, 2, 3]), width: 1904, height: 672, at: 7_000_000_000)
-        cache.parameterSets = EasyConnMirrorVideo.ParameterSets(
+        let sets = EasyConnMirrorVideo.ParameterSets(
             sequence: [Data([0x67, 1])], picture: [Data([0x68, 2])])
+        cache.remember(sets, for: nil)
+        XCTAssertEqual(cache.parameterSets(for: nil).sets, sets)
         cache.forget()
         XCTAssertNil(cache.matching(width: 1904, height: 672))
-        XCTAssertNil(cache.parameterSets)
+        XCTAssertNil(cache.parameterSets(for: nil).sets)
         // 忘掉之后照常再记。
         cache.store(Data([4]), width: 1904, height: 672, at: 9_000_000_000)
         XCTAssertEqual(cache.matching(width: 1904, height: 672)?.frame, Data([4]))
+    }
+
+    func testOnlyAChangeOfVideoOriginInvalidatesTheParameterSetsAndPrimer() {
+        let cache = KeyframeCache()
+        let old = VideoFrame.Origin()
+        let new = VideoFrame.Origin()
+        let sets = EasyConnMirrorVideo.ParameterSets(picture: [SyntheticH264.pps])
+        XCTAssertTrue(cache.parameterSets(for: old).changed)
+        cache.remember(sets, for: old)
+        cache.store(key, width: 1904, height: 672, origin: old)
+        let same = cache.parameterSets(for: old)
+        XCTAssertFalse(same.changed)
+        XCTAssertEqual(same.sets, sets)
+        XCTAssertEqual(cache.matching(width: 1904, height: 672)?.frame, key)
+        XCTAssertTrue(cache.parameterSets(for: new).changed)
+        cache.remember(sets, for: old)
+        cache.store(key, width: 1904, height: 672, origin: old)
+        XCTAssertNil(cache.parameterSets(for: new).sets)
+        XCTAssertNil(cache.matching(width: 1904, height: 672))
+    }
+
+    /// 首图确认只看本次入队结果：不能把没有抛错的拒收算进去，也不用等车机来取。
+    func testVideoAdmissionReportsOnlyPicturesThatEnteredTheQueue() async {
+        let channel = MediaChannel(prefetch: 0, holdNanos: 0)
+        await channel.attach(RecordingTransport(), keyframeSink: {})
+        await channel.discardQueued(startingFormatEpoch: 1)
+        let stale = await channel.enqueue(key, keyframe: true, formatEpoch: 0)
+        let waiting = await channel.enqueue(delta, keyframe: false, formatEpoch: 1)
+        let accepted = await channel.enqueue(key, keyframe: true, formatEpoch: 1)
+        await channel.close()
+        let closed = await channel.enqueue(key, keyframe: true, formatEpoch: 1)
+        XCTAssertEqual([stale, waiting, accepted, closed], [false, false, true, false])
     }
 
     /// 重连补帧：prime 把上一个关键帧立刻推给车机，随后进入等关键帧态——
@@ -550,7 +584,8 @@ final class MediaChannelTests: XCTestCase {
         XCTAssertEqual(transport.peakInFlight, 1, "被取消的保活定时器不得另发一个空帧")
 
         transport.release()
-        await sender.value
+        let accepted = await sender.value
+        XCTAssertTrue(accepted)
         try? await Task.sleep(nanoseconds: 50_000_000)
         XCTAssertEqual(transport.sent, [framedKey], "10 秒保活远未到点：只应有那一帧")
         await channel.close()
@@ -844,7 +879,7 @@ final class MediaChannelTests: XCTestCase {
         for _ in 0..<2 { await channel.enqueue(delta, keyframe: false) }
         clock.set(700_000_000)
         transport.release()
-        await first.value
+        _ = await first.value
         await channel.written()
         XCTAssertEqual(transport.sent.count, 1)
         transport.stall()
@@ -860,7 +895,7 @@ final class MediaChannelTests: XCTestCase {
         await channel.enqueue(delta, keyframe: false)
         clock.set(1_500_000_000)
         transport.release()
-        await second.value
+        _ = await second.value
         await channel.written()
         XCTAssertEqual(transport.sent.count, 2)
         await channel.grantCreditAndWrite()
@@ -895,7 +930,7 @@ final class MediaChannelTests: XCTestCase {
         // 0.2 秒：第一幅总算写出去了，车机取走它、来要下一幅。
         clock.set(200_000_000)
         transport.release()
-        await first.value
+        _ = await first.value
         await channel.written()
         transport.stall()
         await channel.grantCredit()
@@ -908,7 +943,7 @@ final class MediaChannelTests: XCTestCase {
         for _ in 0..<4 { await channel.enqueue(delta, keyframe: false) }
         XCTAssertEqual(asked.count, 2)
         transport.release()
-        await second.value
+        _ = await second.value
         await channel.written()
 
         _ = await keepTaking(64, channel, clock, from: 500_000_000)

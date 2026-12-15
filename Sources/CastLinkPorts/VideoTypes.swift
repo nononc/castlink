@@ -17,10 +17,23 @@ public struct VideoFrame: Sendable, Equatable {
     public let ptsNanos: Int64
     /// 是否关键帧（IDR）。
     public let keyframe: Bool
+
+    /// 同一个内容源重开画面时，参数编号和参考画面从头算。只在进程内区分连续码流，
+    /// 不含手机的连接号，也不参与帧的值比较。只出一条流的源不用填。
+    package final class Origin: Sendable {
+        package init() {}
+    }
+    package var origin: Origin?
+
     public init(codec: VideoCodec, annexB: Data, ptsNanos: Int64, keyframe: Bool) {
         self.codec = codec
         self.annexB = annexB
         self.ptsNanos = ptsNanos
         self.keyframe = keyframe
+    }
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.codec == rhs.codec && lhs.ptsNanos == rhs.ptsNanos && lhs.keyframe == rhs.keyframe
+            && lhs.annexB == rhs.annexB
     }
 }

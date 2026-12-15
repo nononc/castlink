@@ -13,6 +13,12 @@ public struct MicrophoneRequest: Sendable, Equatable {
     package var renewal: (id: Int, invokedAt: Instant)?
     /// 这段连续要求结束时置位，防止排着的要求在撤回之后才开录。不是要求本身的一部分。
     package var withdrawn: OneShotSignal?
+    /// 重连只会重播当前值，可能看不见中途的一次「不要」。用同一对象标识从要到不要的一段；
+    /// 单纯换采样率会撤回旧格式的块，但不是一段新的要求。
+    package final class Demand: Sendable {
+        package init() {}
+    }
+    package var demand: Demand?
 
     public init(sampleRate: Int) {
         self.sampleRate = sampleRate
