@@ -270,6 +270,44 @@ final class CastHistoryCutAndExportTests: XCTestCase {
 
     // MARK: 导出本次记录
 
+    /// 普通蓝牙日志可以跨进开投前后的两分钟，通话状态不行。换车后旧观察器晚到的也不能算给新车。
+    func testCallAudioStaysInsideItsNumberedCastInHistoryAndExport() throws {
+        func path(_ time: Double, _ number: Int?, _ state: String) -> DiagnosticsRecord {
+            var fields = [("phone", state)]
+            if let number { fields.append(("n", "\(number)")) }
+            return note("app.audio.path", at: time, fields)
+        }
+        var rows = launch(at: 0) + [path(2, nil, "startup")]
+        rows += castStart(at: 30, n: 1) + [path(35, 1, "first")] + castEnd(at: 40, n: 1)
+        rows += [
+            note("shortcut.probe", at: 41, [("state", "started")]),
+            path(42, nil, "searching"), path(43, 1, "afterStop"),
+            note("ble.connect", at: 45, [("state", "started")]),
+        ]
+        rows += castStart(at: 60, n: 2) + [path(62, 1, "stale"), path(63, 2, "second")]
+        rows += castEnd(at: 70, n: 2) + [path(71, 2, "afterSecond")]
+
+        for (when, expected) in [(30.0, "first"), (60.0, "second")] {
+            let records = chinese.castExport(rows, startedAt: start + when)
+            let states = records.filter { $0.note?.topic == "app.audio.path" }
+                .compactMap { $0.note?.fields.first { $0.name == "phone" }?.value }
+            XCTAssertEqual(states, [expected], "本次导出不能带另一台车或非投屏期的通话")
+            XCTAssertTrue(topics(records).contains("ble.connect"), "仍应保留普通连接上下文")
+            let entry = try XCTUnwrap(history(rows).first { $0.detail.started == start + when })
+            let lines = entry.detail.logLines.filter { $0.text.hasPrefix("app.audio.path ") }
+            XCTAssertEqual(lines.count, 1)
+            XCTAssertTrue(lines.first?.text.contains("phone=\(expected)") == true)
+            XCTAssertEqual(entry.detail.rawText.components(separatedBy: "app.audio.path ").count, 2)
+        }
+    }
+
+    func testSingleCastFooterDisclosesCallAndOutputState() {
+        XCTAssertTrue(CastCopy.chineseSimplified.rawRecordsFooter.contains("通话状态"))
+        XCTAssertTrue(CastCopy.chineseSimplified.rawRecordsFooter.contains("音频"))
+        XCTAssertTrue(CastCopy.english.rawRecordsFooter.contains("call status"))
+        XCTAssertTrue(CastCopy.english.rawRecordsFooter.contains("audio"))
+    }
+
     func testExportingOneCastKeepsItsLaunchHeaderTheLeadInAndItsOwnRecords() throws {
         var rows = launch(at: 0)
         rows += [note("ble.scan", at: 20, [("state", "started")])]
@@ -363,9 +401,20 @@ final class CastHistoryCutAndExportTests: XCTestCase {
     }
 
     func testTheOneCastFileIsAnOrdinaryBundleNamedAfterWhenTheCastStarted() throws {
-        let rows = launch(at: 0) + castStart(at: 30, n: 1) + ladder(from: 30) + castEnd(at: 40, n: 1)
+        var rows = launch(at: 0) + castStart(at: 30, n: 1) + ladder(from: 30)
+        // 不能把通话状态 phone 当成电话号码遮掉；正文只有固定的状态和匿名累计数。
+        rows.append(
+            note(
+                "app.audio.path", at: 39,
+                [
+                    ("event", "followUp"), ("phone", "idle"), ("previousOutput", "hfp"),
+                    ("output", "a2dp"), ("ecLink", "2"), ("ecFocus", "4144"),
+                    ("musicInSignal", "152"), ("musicOutSignal", "149"),
+                ]))
+        rows += castEnd(at: 40, n: 1)
         let info = try XCTUnwrap(rows.first { $0.kind == .launched }?.info)
         let kept = chinese.castExport(rows, startedAt: start + 30)
+        XCTAssertTrue(topics(kept).contains("app.audio.path"))
         let bundle = DiagnosticsBundle(exportedAt: start + 100, info: info, records: kept)
         let read = try DiagnosticsBundle.decoded(from: bundle.encoded())
         XCTAssertEqual(read.format, "castlink-diagnostics")

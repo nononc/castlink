@@ -1987,7 +1987,7 @@ const COPY_V2 = {
     // 这个包的 MFi 证书是用户导入的那一种（给了导入的口子）才把它列进「不受影响」的几样里；带着证书的包里用不提证书的那一句
     clearDiagnosticsMessage: `将删除全部投屏记录和诊断日志，无法恢复。设置、车机热点、${TERMS.zh.certificateTitle}和车机列表不受影响。`,
     clearDiagnosticsMessagePlain: '将删除全部投屏记录和诊断日志，无法恢复。设置、车机热点和车机列表不受影响。',
-    diagnosticsFooter: '记录最近几次投屏的连接过程与传输数据，包含车机名称与手机网络地址，也可能包含填写的车机热点名称；不包含密码和画面内容。可通过系统分享发送给开发者。',
+    diagnosticsFooter: '记录最近几次投屏的连接与传输情况、通话状态、音频活动和输出类型。包含车机名称、手机网络地址，可能包含车机热点名称。不含密码、电话号码、画面或声音内容。可通过系统分享发送给开发者。',
     // = CastCopy.didNotStartTitle：内容源没能开始时，车机上一直没画面，不说「已中断」
     didNotStartTitle: '投屏未能开始', didNotStartTitlePeer: (n) => `投屏到“${n}”未能开始`,
     // = CastCopy 投屏记录（设置 › 诊断信息）
@@ -2002,7 +2002,7 @@ const COPY_V2 = {
       // 车机详情里二级「连接诊断」（= CastCopy.connectionDiagnostics 等）：入口那一行右边一句概要
       diagnostics: '连接诊断', stagesNormal: (n) => `${n} 步正常`, stagesReached: (d, n) => `完成 ${d}/${n} 步`,
       stagesScopeFooter: '以上四段仅记录手机侧车载界面的启动过程；本次投屏失败发生在与车机连接或后续传输阶段。',
-      copyRaw: '复制本次原始记录', rawFooter: '原始记录包含本次投屏各步骤的技术参数，不包含画面内容、证书和密钥。',
+      copyRaw: '复制本次原始记录', rawFooter: '原始记录包含本次投屏的技术参数、通话状态、音频活动和输出类型，不包含电话号码、画面或声音内容、证书和密钥。',
       // = CastCopy.historyInProgress：记录列表里还在投的那一次。和上面连接过程的「进行中」（inProgress）是两个词，各用各的键
       historyInProgress: '正在投屏', notEnded: '未正常结束', notEndedForeground: '未正常结束（当时在前台）', notEndedBackground: '未正常结束（当时在后台）', firstSound: '第一段声音', ended: '结束', frames: '画面帧数',
       formatChanged: '车机更改了画面布局，已重新开始', hotspot: '个人热点', otherNetwork: '其他网络',
@@ -2369,7 +2369,7 @@ const COPY_V2 = {
     clearDiagnostics: 'Clear Diagnostics', clearDiagnosticsConfirm: 'Clear', clearDiagnosticsWhileCasting: 'Diagnostics can’t be cleared while casting.',
     clearDiagnosticsMessage: `All cast history and diagnostic logs will be deleted. This can’t be undone. Settings, car hotspots, the ${TERMS.en.certificate}, and the car list aren’t affected.`,
     clearDiagnosticsMessagePlain: 'All cast history and diagnostic logs will be deleted. This can’t be undone. Settings, car hotspots, and the car list aren’t affected.',
-    diagnosticsFooter: 'A record of recent connections and transmission data, including car names and phone addresses, and possibly the car hotspot names you entered. Passwords and screen content are never included. Share it with the developers using the share sheet.',
+    diagnosticsFooter: 'Recent casting logs include connection and transfer details, call status, audio activity and output types, car names, phone network addresses, and possibly car hotspot names. They exclude passwords, phone numbers, screen content, and audio recordings. Share them with the developers using the share sheet.',
     didNotStartTitle: 'Casting Couldn’t Start', didNotStartTitlePeer: (n) => `Couldn’t Start Casting to “${n}”`,
     hist: {
       title: 'Cast History', empty: 'No Casts Yet', footer: 'Shows how far each cast got, to help with troubleshooting. Viewed on this phone only; nothing is uploaded.',
@@ -2378,7 +2378,7 @@ const COPY_V2 = {
       stages: 'Connection', stageNames: ['Preparation', 'Phone Connection', 'Pairing and Verification', 'Picture'], inProgress: 'In progress', viewLog: 'View Log', logTitle: 'Log',
       diagnostics: 'Connection Diagnostics', stagesNormal: (n) => (n === 1 ? '1 step OK' : `${n} steps OK`), stagesReached: (d, n) => `${d}/${n} steps done`,
       stagesScopeFooter: 'These four stages record only the startup of the in-car interface on the phone. This cast failed while connecting to the car or later during streaming.',
-      copyRaw: 'Copy Raw Records', rawFooter: 'Raw records contain the technical details of each step of this cast, without picture content, certificates, or keys.',
+      copyRaw: 'Copy Raw Records', rawFooter: 'Raw records include technical details, call status, audio activity and output types during this cast. They exclude phone numbers, screen content, audio recordings, certificates, and keys.',
       historyInProgress: 'In progress', notEnded: 'Didn’t end normally', notEndedForeground: 'Didn’t end normally (app was in the foreground)', notEndedBackground: 'Didn’t end normally (app was in the background)', firstSound: 'First audio', ended: 'Ended', frames: 'Frames',
       formatChanged: 'The car changed its layout; started again', hotspot: 'Personal Hotspot', otherNetwork: 'Other network',
       wifiSent: 'Hotspot sent', openWifiSent: 'Open hotspot sent', wifiNotSent: 'No hotspot sent',

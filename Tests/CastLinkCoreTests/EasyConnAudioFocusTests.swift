@@ -45,10 +45,11 @@ final class EasyConnAudioFocusTests: XCTestCase {
         let car: VirtualEasyConnCar
         let env: RuntimeEnv
         // 起播前垫的那段静音关掉：这里按包数核车机收到的声音。
-        let sink = EasyConnReverseSink(audioCushion: nil)
+        let sink: EasyConnReverseSink
         let peer = DiscoveredPeer(id: "car:10930", name: "亿连车机", sinkID: SinkID("easyconn.reverse"))
 
-        init() {
+        init(musicProbe: EasyConnMusicProbe? = nil) {
+            sink = EasyConnReverseSink(audioCushion: nil, musicProbe: musicProbe)
             // 视频帧从不供给：车机一直在拉帧，会话一直活着。
             car = VirtualEasyConnCar(pullCount: 1, reconnectable: true)
             env = RuntimeEnv(clock: clock, random: DeterministicRandom(), fabric: InMemoryFabric())
@@ -311,6 +312,36 @@ final class EasyConnAudioFocusTests: XCTestCase {
         XCTAssertEqual(starts, 1, "没有重新声明")
         let whole = try await log.whole(afterEnding: session)
         XCTAssertEqual(whole, [.idle, .playing], "短暂失去不算「被占用」，上层看不到变化")
+    }
+
+    /// 真实接线：车机暂时没有焦点而丢掉一包，手机仍能确认写成。诊断不得把这个数当作车机播放数。
+    func testMusicProbeAcrossTransientLossMeasuresWritesNotPlayback() async throws {
+        let probe = EasyConnMusicProbe()
+        let rig = Rig(musicProbe: probe)
+        let session = try await rig.connect()
+        @Sendable func read() -> DiagnosticNote {
+            DiagnosticNote(topic: "sample", fields: probe.fields(at: rig.clock.now()))
+        }
+        try await rig.play(20, on: session)
+        try await rig.played(1, "原来有声")
+        try await rig.focus(.lostTransiently)
+        try await rig.play(21, on: session)
+        try await waitUntil("手机写成，车机失焦期间没播", timeoutSeconds: 10) {
+            await rig.car.mirror.audioPacketsDiscarded == 1 && read()["musicOutSignal"] == "2"
+        }
+        XCTAssertEqual(read()["ecFocus"], "4147")
+        XCTAssertEqual(read()["ecHold"], "none")
+        try await rig.focus(.gained)
+        try await rig.play(22, on: session)
+        try await rig.played(2, "焦点回来后继续出声")
+        try await waitUntil("第三包也写成", timeoutSeconds: 10) { read()["musicOutSignal"] == "3" }
+        XCTAssertEqual(read()["ecFocus"], "4144")
+        XCTAssertEqual(read()["ecFocusN"], "2")
+        XCTAssertEqual(read()["musicStarts"], "1")
+        let indices = await rig.playedIndices()
+        XCTAssertEqual(indices, [20, 22])
+        await session.teardown()
+        XCTAssertEqual(read()["ecLink"], "-")
     }
 
     /// 被压低音量：车机照常播，手机什么都不改。

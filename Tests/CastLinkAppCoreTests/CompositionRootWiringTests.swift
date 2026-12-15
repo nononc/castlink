@@ -92,13 +92,23 @@ final class CompositionRootWiringTests: XCTestCase {
         }
     }
 
+    func testCallAudioIsNotStartedByTheBackgroundKeepAliveProbe() throws {
+        let live = try code("App/CastLinkApp/LiveKeepAlive.swift")
+        let begin = try XCTUnwrap(live.range(of: "func castWillStart() async {"))
+        let end = try XCTUnwrap(live.range(of: "func appDidEnterBackgroundWhileCasting() async"))
+        let probeCallbacks = live[begin.lowerBound..<end.lowerBound]
+        XCTAssertFalse(probeCallbacks.contains("audioWatch?."), "只在找车、尚无投屏时也会调用保活的起止")
+        XCTAssertTrue(live.contains("func observeAudio(forCast number: Int?)"))
+    }
+
     func testTheLinesNothingElseWatchesAreStillThere() throws {
         let environment = try code("App/CastLinkApp/LiveEnvironment.swift")
         for wired in [
             // 设置里「实验功能」那一组拨了要生效，靠这一句把新值送到内容源和接收端读的那一份里。
             "environment.experimentsChanged = { experiments.replace(with: $0) }",
-            // 投着进后台不被挂起。
-            "keepAlive = LiveKeepAlive(clock: clock, notes: notes)",
+            // 通话和路由变化时读的是投屏在用的那条亿连连接的音乐计数。
+            "musicProbe: musicProbe,",
+            "keepAlive = LiveKeepAlive(clock: clock, notes: notes) { musicProbe?.fields(at: $0) ?? [] }",
             // 连成过的车机地址跨启动记着。
             "endpointMemory: EasyConnEndpointMemory(store: store),",
             // 造车载界面那个源时：存储（网段护栏的记忆）、热点库、调试给的热点、实验功能，四样都交过去。
@@ -109,6 +119,13 @@ final class CompositionRootWiringTests: XCTestCase {
             "ExperimentalCarPlayRegistration.forgetRememberedWiFiSubnet(networkName, in: store)",
         ] {
             XCTAssertTrue(environment.contains(wired), "LiveEnvironment.swift 里没有 \(wired)")
+        }
+        let keepAlive = try code("App/CastLinkApp/LiveKeepAlive.swift")
+        for wired in [
+            "audioWatch?.start(forCast: number)", "audioWatch?.stop()", "audioWatch?.disturbed(",
+            "resume: heard.resume", "previousHFP: heard.previousHFP", "currentHFP: heard.currentHFP",
+        ] {
+            XCTAssertTrue(keepAlive.contains(wired), "LiveKeepAlive.swift 里没有 \(wired)")
         }
         let app = try code("App/CastLinkApp/CastLinkApp.swift")
         for wired in [

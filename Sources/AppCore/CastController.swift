@@ -3911,6 +3911,7 @@ public actor CastController {
         // 1200 遍撞到 3 遍）。取消是当场就做完的事，不用等。排在下面每一句前面：
         // 下面有几句要叫到外头去（连通性监听、保活），不把它们的工夫留给这一次投屏。
         session.task.cancel()
+        environment.keepAlive?.observeAudio(forCast: nil)
         castEndedForLiveStats()
         castEndedForReceiverReturn()
         environment.runtime.connectivity?.castUses(nil)
@@ -4218,6 +4219,7 @@ public actor CastController {
                 // 这一遍的声音经不经投屏走（开投那一刻「投屏时传输声音」的值）：读记录的人不用反推。
                 "audio": carriesAudio ? "carried" : "leftToPhone",
             ])
+        environment.keepAlive?.observeAudio(forCast: number)
         Self.noteExperiments(publishedExperiments, at: "cast", number: number, to: environment.runtime)
         // 「帧率上限」只有设置里全局的一条；投着的时候改了，下一次开始才生效。
         let settings = state.settings
@@ -5536,6 +5538,7 @@ public actor CastController {
         session.joinWaitTimer?.cancel()
         if let unfollowed, restart(session, for: unfollowed) { return }
         active = nil
+        environment.keepAlive?.observeAudio(forCast: nil)
         castEndedForPreview()
         castEndedForLiveStats()
         castEndedForReceiverReturn()
@@ -5696,6 +5699,8 @@ public actor CastController {
             let option = environment.sources.first(where: { $0.id == session.sourceID })
         else { return false }
         formatRestarts += 1
+        // 换布局时保活不断，投屏记录会分段。下一段由 run 带着新编号重新观察。
+        environment.keepAlive?.observeAudio(forCast: nil)
         environment.runtime.note(
             "cast.end",
             [

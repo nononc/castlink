@@ -89,7 +89,15 @@ actor AudioSender {
         }
     }
 
-    private var pending: [AudioFrame] = []
+    /// 来的时候只看一次电平。换格式暂扣的几包，写成时也要用各自原来的判定。
+    private struct Packet {
+        let frame: AudioFrame
+        let signal: Bool
+    }
+    private var pending: [Packet] = []
+    private var music: EasyConnMusicProbe.Link?
+    /// 换口不能等旧写任务。先取下只属于旧口的总账，等它报告完手上那一笔再补上收发计数。
+    private var settlingMusic: [Int: (DiagnosticNote, EasyConnMusicProbe.Link)] = [:]
     private var wake: AsyncStream<Void>.Continuation?
     private var writer: Task<Void, Never>?
     /// 现在这个写任务是第几个（每接一条业务通道、每收一次尾加一）：写任务自己退出时凭它认「我还是不是当前
@@ -117,12 +125,12 @@ actor AudioSender {
     /// 一种一种停。
     private var declared: [EasyConnAudio.AudioType: Format] = [:]
     /// 和某种类型当前声明的格式不一样、先扣着没发的帧（见 `deliver`）。
-    private var waitingToSwitch: [EasyConnAudio.AudioType: [AudioFrame]] = [:]
+    private var waitingToSwitch: [EasyConnAudio.AudioType: [Packet]] = [:]
     /// 因为两路抢同一种类型丢过帧的类型：每次接上业务通道，每种类型只记一笔。
     private var skippingNoted: Set<EasyConnAudio.AudioType> = []
     private let notes: (any DiagnosticNotes)?
     /// 先不出声的原因；nil 是照常出声。期间到来的声音帧丢掉，重新出声前要再声明一次（AudioStart）。
-    private enum Hold {
+    private enum Hold: String {
         /// 车机那头永久失去了声音焦点（它切到了收音机之类）。车机的播放器是停的，发过去的数据全被丢掉。
         /// 车机不会主动还回来（实测），要等上层触发恢复重新声明，或车机说焦点回来。
         case displaced
@@ -260,13 +268,15 @@ actor AudioSender {
         quietTimers.values.forEach { $0.cancel() }
     }
 
-    func attach(_ transport: any Transport) {
+    func attach(_ transport: any Transport, musicProbe: EasyConnMusicProbe? = nil) {
         wake?.finish()
         writer?.cancel()
         forgetDeclarations()
         forgetOwedStops()
         skippingNoted = []
         noteTotals()
+        music?.detach()
+        music = musicProbe?.opened()
         hold = nil
         output = .idle
         pending.removeAll()
@@ -293,6 +303,11 @@ actor AudioSender {
     /// 第 `number` 个写任务退出了。它要还是当前的那个（传输坏了，自己退的），这条业务通道上就再没有人写了：
     /// 之后来的帧不收，等着停止发完的 `pause` 放行——不然它们等的是一个再也不会来的人。
     private func writerEnded(_ number: Int) {
+        if let (base, link) = settlingMusic.removeValue(forKey: number) {
+            var totals = base
+            totals.fields += link.fields(at: now())
+            notes?.record(totals)
+        }
         guard number == writerNumber else { return }
         wake?.finish()
         wake = nil
@@ -328,14 +343,19 @@ actor AudioSender {
     }
 
     private func noteFocus(_ change: EasyConnCarStatus.AudioFocusChange) {
+        let held = hold?.rawValue ?? "none"
+        // 即使逐条记录已到上限，通话前后仍能对照最后一次焦点通知和处理它之后的状态。
+        if let music {
+            let at = now()
+            music.update {
+                $0.focus = change.rawValue
+                $0.focusChanges += 1
+                $0.focusAt = at
+                $0.hold = held
+            }
+        }
         guard focusNotes < Self.focusNoteLimit else { return }
         focusNotes += 1
-        let held: String
-        switch hold {
-        case nil: held = "none"
-        case .displaced?: held = "displaced"
-        case .paused?: held = "paused"
-        }
         notes?.note("easyconn.audio.focus", ["code": "\(change.rawValue)", "hold": held])
     }
 
@@ -357,6 +377,7 @@ actor AudioSender {
     private func enterHold(_ target: Hold, reporting newOutput: SinkAudioOutput) async {
         let playing = declaredTypes
         hold = target
+        music?.update { $0.hold = target.rawValue }
         forgetDeclarations()
         pending.removeAll()
         report(newOutput)
@@ -392,6 +413,7 @@ actor AudioSender {
     func resume() {
         guard hold != nil else { return }
         hold = nil
+        music?.update { $0.hold = "none" }
         report(.idle)
     }
 
@@ -416,6 +438,8 @@ actor AudioSender {
         guard frame.encoding == .pcm else { return }
         let (type, at) = (Self.audioType(for: frame.lane), now())
         let loudness = Self.loudness(of: frame.payload)
+        let signal = loudness == .audible
+        if type == .music { music?.update { $0.received.add(signal: signal, at: at) } }
         var tally = arrivals[type] ?? (0, 0, 0)
         tally.packets += 1
         if loudness == .zero { tally.zeros += 1 }
@@ -442,12 +466,12 @@ actor AudioSender {
         }
         lastArrivalAt[type] = at
         guard let wake, !isHeld(type) else { return }
-        pending.append(frame)
+        pending.append(Packet(frame: frame, signal: signal))
         if pending.count > Self.maxBacklog {
             // 队满了（链路卡住，写任务发不出去）：丢最旧的，按类型记下丢了几包——收场的总账里有，接上的那一刻
             // 也记一笔（见 `padding(before:as:)`）。原来丢了哪里都不留痕迹。
             for lost in pending.prefix(pending.count - Self.maxBacklog) {
-                let lostType = Self.audioType(for: lost.lane)
+                let lostType = Self.audioType(for: lost.frame.lane)
                 dropped[lostType, default: 0] += 1
                 droppedSinceSent[lostType, default: 0] += 1
             }
@@ -500,6 +524,14 @@ actor AudioSender {
                 totals.fields.append(.init("quiets", "\(quieted)"))
                 totals.fields.append(.init("unsent", "\(saved)"))
             }
+            if type == .music, let music {
+                // wake 已空：写任务已自己退出，不能再等 writerEnded。
+                if wake != nil {
+                    settlingMusic[writerNumber] = (totals, music)
+                    continue
+                }
+                totals.fields += music.fields(at: now())
+            }
             notes?.record(totals)
         }
         paddings = [:]
@@ -519,6 +551,8 @@ actor AudioSender {
         writer = nil
         writerNumber += 1
         pending.removeAll()
+        music?.detach()
+        music = nil
         transport = nil
         forgetDeclarations()
         forgetOwedStops()
@@ -529,7 +563,7 @@ actor AudioSender {
 
     // MARK: - 私有
 
-    private func dequeue() -> AudioFrame? {
+    private func dequeue() -> Packet? {
         guard wake != nil, !pending.isEmpty else { return nil }
         return pending.removeFirst()
     }
@@ -577,7 +611,7 @@ actor AudioSender {
     private func stopWhatHasEnded(on transport: any Transport) async -> Bool {
         // 全零够久、不再发的那几种（见 `quietAfterSilence`）：排着的发完了就停掉，忘掉声明。
         for type in EasyConnAudio.AudioType.allCases where silent.contains(type) && declared[type] != nil {
-            guard !pending.contains(where: { Self.audioType(for: $0.lane) == type }) else { continue }
+            guard !pending.contains(where: { Self.audioType(for: $0.frame.lane) == type }) else { continue }
             declared[type] = nil
             waitingToSwitch[type] = nil
             playout[type] = nil
@@ -594,7 +628,7 @@ actor AudioSender {
         for type in EasyConnAudio.AudioType.allCases {
             guard let sentWhenQuiet = ended.removeValue(forKey: type) else { continue }
             guard declared[type] != nil, packetsSent[type] == sentWhenQuiet,
-                !pending.contains(where: { Self.audioType(for: $0.lane) == type })
+                !pending.contains(where: { Self.audioType(for: $0.frame.lane) == type })
             else { continue }
             declared[type] = nil
             waitingToSwitch[type] = nil
@@ -632,8 +666,9 @@ actor AudioSender {
     /// 每一处等待（发 AudioStop、发 AudioStart）回来都先看这个写任务是不是已经被换掉了（换了一条业务通道，
     /// 或者收尾了）。被换掉的不再往下做：声明的账这时已经是新通道的，旧任务再记一笔「声明过了」，新通道上
     /// 这种类型就不会再声明，数据到了车机没有播放器接。
-    private func deliver(_ frame: AudioFrame, on transport: any Transport) async -> Bool {
+    private func deliver(_ packet: Packet, on transport: any Transport) async -> Bool {
         guard !Task.isCancelled else { return false }
+        let frame = packet.frame
         // 这一帧出队之后、发出去之前变成了「先不出声」：不发（返回 true，写任务接着等）。
         let type = Self.audioType(for: frame.lane)
         guard !isHeld(type) else { return true }
@@ -642,18 +677,18 @@ actor AudioSender {
             guard await declare(type, as: frame, on: transport) else { return false }
             // 声明的这一会儿里变成了「先不出声」（这种类型已经被叫停）：这一帧不发。
             guard !isHeld(type), declared[type] == format else { return true }
-            return await send(frame, as: type, on: transport)
+            return await send(packet, as: type, on: transport)
         }
         if current == format {
             if let skipped = waitingToSwitch.removeValue(forKey: type), let first = skipped.first {
-                noteSkipping(type, first, playing: current)
+                noteSkipping(type, first.frame, playing: current)
             }
-            return await send(frame, as: type, on: transport)
+            return await send(packet, as: type, on: transport)
         }
         var waiting = waitingToSwitch[type] ?? []
         // 扣着的是第三种格式的：从这一帧重新数。
-        if let first = waiting.first, Format(first) != format { waiting = [] }
-        waiting.append(frame)
+        if let first = waiting.first, Format(first.frame) != format { waiting = [] }
+        waiting.append(packet)
         guard waiting.count >= Self.framesBeforeSwitching else {
             waitingToSwitch[type] = waiting
             return true
@@ -674,6 +709,37 @@ actor AudioSender {
         return true
     }
 
+    private enum MusicWrite {
+        case start
+        case pcm(signal: Bool)
+    }
+
+    /// 取消写任务不代表这次传输没写成。取写之前的账本，按传输实际返回的结果记账，
+    /// 再看任务还能否继续。提示音和垫音不计音乐包，但写失败同样会结束共用的写任务。
+    private func write(_ data: Data, on transport: any Transport, music part: MusicWrite? = nil) async -> Bool
+    {
+        let link = music
+        do {
+            try await transport.send(data)
+        } catch is CancellationError {
+            link?.update { $0.writeCancelled = true }
+            return false
+        } catch {
+            link?.update { $0.writeFailed = true }
+            return false
+        }
+        if let link, let part {
+            switch part {
+            case .start:
+                link.update { $0.starts += 1 }
+            case .pcm(let signal):
+                let at = now()
+                link.update { $0.written.add(signal: signal, at: at) }
+            }
+        }
+        return !Task.isCancelled
+    }
+
     /// 向车机声明这种类型（AudioStart），格式照这一帧的。返回 false 表示传输已坏。
     private func declare(
         _ type: EasyConnAudio.AudioType, as frame: AudioFrame, on transport: any Transport
@@ -684,12 +750,8 @@ actor AudioSender {
         let config = EasyConnAudio.StartConfig(
             type: type, sampleRate: frame.sampleRate, channel: frame.channels,
             format: EasyConnAudio.formatS16LE)
-        guard
-            (try? await transport.send(
-                EasyConnFraming.business(EasyConnAudio.startCommand, EasyConnAudio.encodeStart(config))))
-                != nil
-        else { return false }
-        guard !Task.isCancelled else { return false }
+        let start = EasyConnFraming.business(EasyConnAudio.startCommand, EasyConnAudio.encodeStart(config))
+        guard await write(start, on: transport, music: type == .music ? .start : nil) else { return false }
         notes?.note(
             "easyconn.audio.declared",
             [
@@ -703,21 +765,20 @@ actor AudioSender {
     }
 
     private func send(
-        _ frame: AudioFrame, as type: EasyConnAudio.AudioType, on transport: any Transport
+        _ packet: Packet, as type: EasyConnAudio.AudioType, on transport: any Transport
     ) async -> Bool {
+        let frame = packet.frame
         let command = EasyConnAudio.dataCommand(for: type)
         for silence in padding(before: frame, as: type) {
-            guard (try? await transport.send(EasyConnFraming.business(command, silence))) != nil else {
+            guard await write(EasyConnFraming.business(command, silence), on: transport) else {
                 return false
             }
-            guard !Task.isCancelled else { return false }
             // 发静音的这一会儿里这种类型被叫停了、或者换了格式重新声明：这一帧不跟在后面发。
             guard !isHeld(type), declared[type] == Format(frame) else { return true }
         }
-        guard (try? await transport.send(EasyConnFraming.business(command, frame.payload))) != nil else {
-            return false
-        }
-        guard !Task.isCancelled else { return false }
+        let data = EasyConnFraming.business(command, frame.payload)
+        guard await write(data, on: transport, music: type == .music ? .pcm(signal: packet.signal) : nil)
+        else { return false }
         // 发这一包的那一会儿里这种类型被叫停了（先不出声、换了业务通道、收尾）：不为它挂「放完了」的
         // 定时器——声明的账已经清了，挂上去也没有人撤。
         guard !isHeld(type), declared[type] == Format(frame) else { return true }

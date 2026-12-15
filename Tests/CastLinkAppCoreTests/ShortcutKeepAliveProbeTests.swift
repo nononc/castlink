@@ -14,9 +14,12 @@ final class ShortcutKeepAliveProbeTests: XCTestCase {
     private final class ScriptedKeepAlive: CastKeepAlive, @unchecked Sendable {
         private let lock = NSLock()
         private var entries: [String] = []
+        private var observedCasts: [Int?] = []
         private var alive = true
 
         var calls: [String] { lock.withLock { entries } }
+        var audioScopes: [Int?] { lock.withLock { observedCasts } }
+        func observeAudio(forCast number: Int?) { lock.withLock { observedCasts.append(number) } }
         func answer(_ alive: Bool) { lock.withLock { self.alive = alive } }
 
         func castWillStart() async { lock.withLock { entries.append("willStart") } }
@@ -93,6 +96,19 @@ final class ShortcutKeepAliveProbeTests: XCTestCase {
                 line: line)
             return before
         }
+    }
+
+    func testCallAudioObservationBelongsToTheRealCastNotTheShortcutProbe() async throws {
+        let rig = Rig()
+        let before = try await rig.aBackgroundRunWaitingForTheCar()
+        XCTAssertEqual(rig.keepAlive.audioScopes, [1, nil], "只在第一遍真正投屏的起止各通知一次")
+        for step in 1...12 {
+            try await rig.tick(expecting: before.probes + 2 + step)
+        }
+        try await waitUntil("等车结束") { rig.probes.last == "state=done" }
+        XCTAssertEqual(rig.keepAlive.audioScopes, [1, nil], "后台等车不监听通话")
+        let session = await rig.controller.snapshot.session
+        XCTAssertNil(session)
     }
 
     /// 「在后台开始投屏」先把保活点起来（`shortcut.probe` 那一串照记）：经蓝牙向车机要热点的那

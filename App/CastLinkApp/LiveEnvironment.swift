@@ -90,9 +90,11 @@ enum LiveEnvironment {
         // 车机反连手机的监听口开在所有网卡上：车机可能在热点网段，也可能在同一个 Wi‑Fi 里。
         // 邀请先钉在和车机同网段的那块网卡上，连不通再放开；反连只认被邀请的那个地址。
         let easyConn = easyConnOptions(notes: notes)
+        let musicProbe = notes.map { _ in EasyConnMusicProbe() }
         var sinks: [any ProjectionSink] = [
             EasyConnReverseSink(
                 phoneHost: "0.0.0.0",
+                musicProbe: musicProbe,
                 // 这一项和下面的 `ignoresActivation` 是「实验功能」里的两项：接收端每次开投现算这一句，所以读的是那
                 // 一刻的开关。调试启动参数开了的一直算开着。
                 // 「投屏时传输声音」关着开的投要请车机切到蓝牙音乐（`0x20210`）：不在这里接——控制器在开投那一刻
@@ -147,7 +149,7 @@ enum LiveEnvironment {
         var keepAlive: (any CastKeepAlive)?
         // [裁:CarPlay同机 开始]
         // 车载界面跑在 App 自己的进程里：投屏期间循环播静音，不让系统在锁屏、离开 App 之后把 App 挂起。
-        keepAlive = LiveKeepAlive(clock: clock, notes: notes)
+        keepAlive = LiveKeepAlive(clock: clock, notes: notes) { musicProbe?.fields(at: $0) ?? [] }
         // [裁:CarPlay同机 结束]
         var environment = CastEnvironment(
             runtime: runtime, sinks: sinks, sources: sources, store: store, localAddresses: addresses,
