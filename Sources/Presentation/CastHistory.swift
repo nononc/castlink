@@ -532,6 +532,7 @@ enum CastHistoryParser {
         var launchRecords: [DiagnosticsRecord] = []
         var launch = 0
         var current: HistoryCast?
+        var audioCast: String?
 
         // 下一次启动记的 `app.previous_exit` 说的是刚被截断的那一次：编号对得上才算
         func noteUnfinished(_ note: DiagnosticsRecord.Note) {
@@ -543,6 +544,18 @@ enum CastHistoryParser {
             casts[last].exitState = field("state")
         }
         func append(_ record: DiagnosticsRecord) {
+            // 普通连接上下文可以带前后两分钟，通话与路由只能留在实际投屏段内。切段时就过滤，
+            // 这样「查看日志」、复制和单次导出用的是同一份。旧记录没有编号时仍须在起止之间。
+            if let note = record.note {
+                switch note.topic {
+                case "cast.start": audioCast = note.fields.first { $0.name == "n" }?.value
+                case "cast.end": audioCast = nil
+                case "app.audio.path":
+                    guard let audioCast else { return }
+                    if let n = note.fields.first(where: { $0.name == "n" }), n.value != audioCast { return }
+                default: break
+                }
+            }
             guard current != nil else {
                 launchRecords.append(record)
                 if let note = record.note {
@@ -558,6 +571,7 @@ enum CastHistoryParser {
             if current?.peer == nil, let session = record.session { current?.peer = session.peer }
         }
         func close(byRestart: Bool) {
+            audioCast = nil
             guard var cast = current else { return }
             cast.endedByRestart = byRestart && cast.note("cast.end") == nil
             casts.append(cast)

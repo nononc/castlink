@@ -818,8 +818,8 @@ public struct CastCopy: Sendable, Equatable {
     /// Wi‑Fi 名称只说「可能」：各版均只记短摘要（早先的调试版曾记过原文，旧记录里还可能有；见 `IAP2SameDeviceActivator.diagnosticNetworkValue`）。
     public var diagnosticsExportFooter: String {
         pick(
-            "记录最近几次投屏的连接过程与传输数据，包含车机名称与手机网络地址，也可能包含填写的车机热点名称；不包含密码和画面内容。可通过系统分享发送给开发者。",
-            "A record of recent connections and transmission data, including car names and phone addresses, and possibly the car hotspot names you entered. Passwords and screen content are never included. Share it with the developers using the share sheet."
+            "记录最近几次投屏的连接与传输情况、通话状态、音频活动和输出类型。包含车机名称、手机网络地址，可能包含车机热点名称。不含密码、电话号码、画面或声音内容。可通过系统分享发送给开发者。",
+            "Recent casting logs include connection and transfer details, call status, audio activity and output types, car names, phone network addresses, and possibly car hotspot names. They exclude passwords, phone numbers, screen content, and audio recordings. Share them with the developers using the share sheet."
         )
     }
     public var audioSection: String { pick("声音", "Audio") }
@@ -2088,8 +2088,8 @@ public struct CastCopy: Sendable, Equatable {
     public var copyRawRecords: String { pick("复制本次原始记录", "Copy Raw Records") }
     public var rawRecordsFooter: String {
         pick(
-            "原始记录包含本次投屏各步骤的技术参数，不包含画面内容、证书和密钥。",
-            "Raw records contain the technical details of each step of this cast, without picture content, certificates, or keys."
+            "原始记录包含本次投屏的技术参数、通话状态、音频活动和输出类型，不包含电话号码、画面或声音内容、证书和密钥。",
+            "Raw records include technical details, call status, audio activity and output types during this cast. They exclude phone numbers, screen content, audio recordings, certificates, and keys."
         )
     }
     /// 记录里按名字写的失败原因（`"\(reason)"`）认回来。

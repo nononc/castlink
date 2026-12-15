@@ -10,8 +10,8 @@ import UIKit
 /// 后台保活在 App 里的接法：规则（AppCore 的 `BackgroundKeepAlive`）+ 真去播静音的那一头（AppleMedia 的
 /// `SilenceLoopPlayer`）+ 声音会话的系统通知（`SilenceDisturbanceWatcher`）。
 ///
-/// 控制器只认 `CastKeepAlive` 的四个时刻，这里原样转给规则；另外一直听着系统通知，听到就告诉规则
-/// （没在保活的时候规则不理）。要 `Info.plist` 里声明后台模式 `audio` 才有用：没声明的话静音照播，
+/// 四个保活时刻原样转给规则。音频诊断单独跟着实际投屏编号，不跟着快捷指令的预保活。
+/// 要 `Info.plist` 里声明后台模式 `audio` 才有用：没声明的话静音照播，
 /// 但 App 进后台照样被挂起。
 ///
 /// 第二道：正投着进后台时另向系统要一个「后台任务」（`CastBackgroundTask`）。它撑不了一趟投屏——
@@ -24,19 +24,28 @@ import UIKit
 final class LiveKeepAlive: CastKeepAlive {
     private let rules: BackgroundKeepAlive
     private let watcher: SilenceDisturbanceWatcher
+    private let audioWatch: CastAudioWatch?
     #if canImport(UIKit)
     private let backgroundTask: CastBackgroundTask
     #endif
 
-    init(clock: any TimeSource, notes: (any DiagnosticNotes)?) {
+    init(
+        clock: any TimeSource, notes: (any DiagnosticNotes)?,
+        music: @escaping @Sendable (Instant) -> [DiagnosticNote.Field]
+    ) {
         let rules = BackgroundKeepAlive(playback: SilenceLoopPlayer(notes: notes), clock: clock, notes: notes)
         self.rules = rules
+        let audioWatch = notes.map { CastAudioWatch(clock: clock, notes: $0, music: music) }
+        self.audioWatch = audioWatch
         #if canImport(UIKit)
         let backgroundTask = CastBackgroundTask(notes: notes)
         self.backgroundTask = backgroundTask
         #endif
-        // 打断通知里另带的两样（开始的原因、结束时系统说没说可以恢复）只转给规则去记，规则不拿它们做判断。
+        // 开始的原因、结束时系统说没说可以恢复只用于诊断，不影响保活规则。
         watcher = SilenceDisturbanceWatcher(onDisturbanceWithDetail: { disturbance, heard in
+            audioWatch?.disturbed(
+                disturbance, resume: heard.resume, previousHFP: heard.previousHFP,
+                currentHFP: heard.currentHFP)
             let detail = BackgroundKeepAlive.InterruptionDetail(why: heard.why, resume: heard.resume)
             switch disturbance {
             case .interruptionBegan: rules.disturbed(.interruptionBegan, detail: detail)
@@ -51,6 +60,14 @@ final class LiveKeepAlive: CastKeepAlive {
             #endif
         })
         watcher.start()
+    }
+
+    func observeAudio(forCast number: Int?) {
+        if let number {
+            audioWatch?.start(forCast: number)
+        } else {
+            audioWatch?.stop()
+        }
     }
 
     func castWillStart() async {

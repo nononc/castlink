@@ -20,6 +20,7 @@ final class AudioSenderTests: XCTestCase {
         private var arrived: [(data: Data, written: Bool)] = []
         private var stalled: Bool
         private var broken = false
+        private var cancelled = false
         private var parked: [(index: Int, waiter: CheckedContinuation<Void, Never>)] = []
 
         init(stalled: Bool = false) {
@@ -40,7 +41,10 @@ final class AudioSenderTests: XCTestCase {
                 if !park { c.resume() }
             }
             // 卡着的时候连接坏了：这一下没写成。
-            if !lock.withLock({ arrived[index].written }) { throw TransportError.closed }
+            if !lock.withLock({ arrived[index].written }) {
+                if lock.withLock({ cancelled }) { throw CancellationError() }
+                throw TransportError.closed
+            }
         }
 
         func release() {
@@ -67,9 +71,10 @@ final class AudioSenderTests: XCTestCase {
         /// 从现在起卡住发送，直到 `release()`。
         func stall() { lock.withLock { stalled = true } }
         /// 从现在起连接坏了：`send` 抛错，卡着的那几下也抛错（没写成）。
-        func breakNow() {
+        func breakNow(cancelled: Bool = false) {
             let waiting = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
                 broken = true
+                self.cancelled = cancelled
                 defer { parked = [] }
                 return parked.map(\.waiter)
             }
@@ -438,6 +443,136 @@ final class AudioSenderTests: XCTestCase {
         await sender.close()
     }
 
+    /// 声明和垫音都成功、真实内容还卡在写里：这时不能说音乐已经送出。播报也不能算成音乐。
+    func testCallDiagnosticsSeparateSignalAtInputFromCompletedMusicWrites() async {
+        let clock = VirtualClock()
+        let probe = EasyConnMusicProbe()
+        @Sendable func snapshot() -> DiagnosticNote {
+            DiagnosticNote(topic: "sample", fields: probe.fields(at: clock.now()))
+        }
+        let wire = ScriptedTransport(stalled: true)
+        let sender = AudioSender(
+            cushion: .init(music: .milliseconds(20), prompts: .milliseconds(0)), now: { clock.now().nanos })
+        await sender.attach(wire, musicProbe: probe)
+        await sender.enqueue(pcm(20))
+        for written in 0...2 {
+            let waiting = await eventually { wire.sent.count == written && wire.parkedCount == 1 }
+            XCTAssertTrue(waiting)
+            XCTAssertEqual(snapshot()["musicInSignal"], "1")
+            XCTAssertEqual(snapshot()["musicOut"], "0")
+            XCTAssertEqual(snapshot()["musicStarts"], written == 0 ? "0" : "1")
+            if written < 2 { wire.releaseOne() }
+        }
+        clock.advance(by: .milliseconds(10))
+        wire.release()
+        await sender.enqueue(pcm(0))
+        await sender.enqueue(pcm(5, lane: .mainHigh))
+        await sender.enqueue(pcm(25, lane: .alternate))
+        let delivered = await eventually { snapshot()["musicOut"] == "3" && wire.sent.count == 7 }
+        XCTAssertTrue(delivered)
+        XCTAssertEqual(snapshot()["musicIn"], "3")
+        XCTAssertEqual(snapshot()["musicOutSignal"], "1")
+        XCTAssertEqual(snapshot()["musicInSignalAgeMs"], "10")
+        XCTAssertEqual(snapshot()["musicOutSignalAgeMs"], "0")
+        await sender.close()
+        XCTAssertEqual(snapshot()["ecLink"], "-")
+    }
+
+    func testCallDiagnosticsKeepLastFocusAfterLimitAndIsolateReconnections() async {
+        let clock = VirtualClock()
+        let probe = EasyConnMusicProbe()
+        func snapshot() -> DiagnosticNote {
+            DiagnosticNote(topic: "sample", fields: probe.fields(at: clock.now()))
+        }
+        let notes = RecordingNotes()
+        let first = AudioSender(notes: notes, now: { clock.now().nanos })
+        await first.attach(ScriptedTransport(), musicProbe: probe)
+        for _ in 0..<AudioSender.focusNoteLimit { await first.focusChanged(.ducked) }
+        clock.advance(by: .seconds(1))
+        await first.focusChanged(.lostPermanently)
+        clock.advance(by: .milliseconds(800))
+        await first.enqueue(pcm(20))
+        XCTAssertEqual(snapshot()["ecLink"], "1")
+        XCTAssertEqual(snapshot()["ecFocus"], "4145")
+        XCTAssertEqual(snapshot()["ecFocusAgeMs"], "800")
+        XCTAssertEqual(snapshot()["ecHold"], "displaced")
+        XCTAssertEqual(snapshot()["musicInSignal"], "1")
+        XCTAssertEqual(snapshot()["musicOutSignal"], "0")
+        XCTAssertEqual(notes.notes(about: "easyconn.audio.focus").count, AudioSender.focusNoteLimit)
+
+        let next = AudioSender()
+        await next.attach(ScriptedTransport(), musicProbe: probe)
+        await first.focusChanged(.gained)
+        await first.stop()
+        XCTAssertEqual(snapshot()["ecLink"], "2")
+        XCTAssertEqual(snapshot()["ecFocus"], "-")
+        XCTAssertEqual(snapshot()["ecFocusAgeMs"], "-")
+        XCTAssertEqual(snapshot()["ecHold"], "none")
+        XCTAssertEqual(snapshot()["musicIn"], "0")
+        XCTAssertEqual(notes.notes(about: "easyconn.audio.totals").first?["ecLink"], "1")
+        await next.close()
+    }
+
+    func testCallDiagnosticsDoNotCreditAFailedWriteOrLoseHeldFrameLevels() async {
+        let probe = EasyConnMusicProbe()
+        @Sendable func snapshot() -> DiagnosticNote {
+            DiagnosticNote(topic: "sample", fields: probe.fields(at: .init(nanos: 0)))
+        }
+        let wire = ScriptedTransport()
+        let sender = AudioSender()
+        await sender.attach(wire, musicProbe: probe)
+        await sender.enqueue(pcm(0))
+        for byte in [UInt8(0), 20, 1, 0, 40] { await sender.enqueue(pcm(byte, rate: 44100)) }
+        let switched = await eventually { snapshot()["musicOut"] == "6" }
+        XCTAssertTrue(switched)
+        XCTAssertEqual(snapshot()["musicOutSignal"], "2")
+        XCTAssertEqual(snapshot()["musicStarts"], "2")
+        wire.breakNow()
+        await sender.enqueue(pcm(88, rate: 44100))
+        let failed = await eventually { snapshot()["ecWriteFailed"] == "1" }
+        XCTAssertTrue(failed)
+        XCTAssertEqual(snapshot()["musicInSignal"], "3")
+        XCTAssertEqual(snapshot()["musicOutSignal"], "2")
+        await sender.close()
+    }
+
+    /// 音乐总账等写任务退出才结算，也要留下两路音乐各自的时长；播报换格式时写的是转换后的块，
+    /// 不得把原包送给旧音轨，或把它算成音乐。最后一包音乐是前面两包播报都已处理的屏障。
+    func testMusicProbePreservesBothSourceDurationsAndSendsTheConvertedPrompt() async throws {
+        let notes = RecordingNotes()
+        let wire = ScriptedTransport()
+        let sender = AudioSender(notes: notes)
+        await sender.attach(wire, musicProbe: EasyConnMusicProbe())
+        func block(_ mark: UInt8, _ lane: AudioFrame.Lane, rate: Int = 48000, channels: Int = 2) -> AudioFrame
+        {
+            AudioFrame(
+                encoding: .pcm, payload: Data(repeating: mark, count: rate / 50 * channels * 2),
+                ptsNanos: 0, sampleRate: rate, channels: channels, lane: lane)
+        }
+        await sender.enqueue(block(12, .main))
+        await sender.enqueue(block(20, .alternate))
+        await sender.enqueue(block(30, .alternate, rate: 16000, channels: 1))
+        await sender.enqueue(block(0, .mainHigh))
+        let delivered = await eventually { wire.sent.last?.suffix(3840) == Data(count: 3840) }
+        XCTAssertTrue(delivered)
+        await sender.stop(tellingTheCar: false)
+
+        XCTAssertEqual(
+            story(wire.sent), ["开始 音乐 48000/2", "音乐 12", "开始 播报 48000/2", "播报 20", "播报 30", "音乐 0"])
+        let prompts = packets(wire.sent).filter { $0.command == EasyConnAudio.dataCommand(for: .tts) }
+        XCTAssertEqual(prompts.last?.body, Data(repeating: 30, count: 3840))
+        let totals = notes.notes(about: "easyconn.audio.totals")
+        let music = try XCTUnwrap(totals.first { $0["type"] == "music" })
+        XCTAssertEqual(music["musicIn"], "2")
+        XCTAssertEqual(music["musicOut"], "2")
+        XCTAssertEqual(music["musicOutSignal"], "1")
+        XCTAssertEqual(totals.first { $0["type"] == "tts" }?["converted"], "1")
+        let sources = try XCTUnwrap(
+            notes.notes(about: "easyconn.audio.sources").first { $0["type"] == "music" })
+        XCTAssertEqual(sources["mainMs"], "20")
+        XCTAssertEqual(sources["mainHighMs"], "20")
+    }
+
     // MARK: - 被车机别的音源占着的时候，播报发不发
     //
     // 车机报的「永久失去」说的是音乐那一种长期的声音焦点。播报是另一回事：车机为它申请的是「短暂、可压低」的
@@ -634,6 +769,96 @@ final class AudioSenderTests: XCTestCase {
     }
 
     // MARK: - 停的时候手上还有一下没写完
+
+    /// 第 2 包正在写、第 3 包还在排，看到队列清空就知道 stop 已经接手。与放行之间不靠真时间碰运气。
+    func testCallAudioTotalsSettleTheLastMusicWriteBeforeReporting() async throws {
+        for result in ["written", "failed", "cancelled"] {
+            let wire = ScriptedTransport()
+            let notes = RecordingNotes()
+            let sender = AudioSender(notes: notes)
+            let probe = EasyConnMusicProbe()
+            await sender.attach(wire, musicProbe: probe)
+            await sender.enqueue(pcm(21))
+            let first = await eventually { wire.sent.count == 2 }
+            XCTAssertTrue(first)
+            wire.stall()
+            await sender.enqueue(pcm(22))
+            await sender.enqueue(pcm(23))
+            let blocked = await eventually { wire.parkedCount == 1 }
+            XCTAssertTrue(blocked)
+            let pending = await sender.backlog
+            XCTAssertEqual(pending, 1)
+            async let finished: Void = sender.stop(tellingTheCar: false)
+            let stopping = await eventually { await sender.backlog == 0 }
+            XCTAssertTrue(stopping)
+            XCTAssertTrue(notes.notes(about: "easyconn.audio.totals").isEmpty, "不能在第 2 包返回前结账")
+            let next = ScriptedTransport()
+            await sender.attach(next, musicProbe: probe)
+            if result == "written" { wire.release() } else { wire.breakNow(cancelled: result == "cancelled") }
+            await finished
+            let totals = notes.notes(about: "easyconn.audio.totals")
+            XCTAssertEqual(totals.count, 1)
+            let old = try XCTUnwrap(totals.first)
+            XCTAssertEqual(old["ecLink"], "1")
+            XCTAssertEqual(old["musicIn"], "3")
+            XCTAssertEqual(old["musicOut"], "\(wire.sent.count - 1)", result)
+            XCTAssertEqual(old["musicOutSignal"], result == "written" ? "2" : "1", result)
+            XCTAssertEqual(old["ecWriteFailed"], result == "failed" ? "1" : "0", result)
+            XCTAssertEqual(old["ecWriteCancelled"], result == "cancelled" ? "1" : "0", result)
+            let current = DiagnosticNote(topic: "sample", fields: probe.fields(at: .init(nanos: 0)))
+            XCTAssertEqual(current["ecLink"], "2")
+            XCTAssertEqual(current["musicOut"], "0")
+            XCTAssertEqual(current["ecWriteFailed"], "0")
+            await sender.close()
+        }
+    }
+
+    func testCallAudioTotalsIncludeAnAudioStartCompletedDuringStop() async throws {
+        let wire = ScriptedTransport(stalled: true)
+        let notes = RecordingNotes()
+        let sender = AudioSender(notes: notes)
+        await sender.attach(wire, musicProbe: EasyConnMusicProbe())
+        await sender.enqueue(pcm(21))
+        await sender.enqueue(pcm(22))
+        let blocked = await eventually { wire.parkedCount == 1 }
+        XCTAssertTrue(blocked)
+        async let finished: Void = sender.stop(tellingTheCar: false)
+        let stopping = await eventually { await sender.backlog == 0 }
+        XCTAssertTrue(stopping)
+        wire.release()
+        await finished
+        let old = try XCTUnwrap(notes.notes(about: "easyconn.audio.totals").first)
+        XCTAssertEqual(story(wire.sent), ["开始 音乐 48000/2"])
+        XCTAssertEqual(old["musicStarts"], "1")
+        XCTAssertEqual(old["musicOut"], "0")
+    }
+
+    func testCallAudioTotalsOfReplacedWriterDoNotChangeTheNewCounters() async throws {
+        let oldWire = ScriptedTransport()
+        let notes = RecordingNotes()
+        let sender = AudioSender(notes: notes)
+        let probe = EasyConnMusicProbe()
+        await sender.attach(oldWire, musicProbe: probe)
+        await sender.enqueue(pcm(21))
+        let first = await eventually { oldWire.sent.count == 2 }
+        XCTAssertTrue(first)
+        oldWire.stall()
+        await sender.enqueue(pcm(22))
+        let blocked = await eventually { oldWire.parkedCount == 1 }
+        XCTAssertTrue(blocked)
+        await sender.attach(ScriptedTransport(), musicProbe: probe)
+        XCTAssertTrue(notes.notes(about: "easyconn.audio.totals").isEmpty)
+        oldWire.release()
+        let settled = await eventually { !notes.notes(about: "easyconn.audio.totals").isEmpty }
+        XCTAssertTrue(settled)
+        let old = try XCTUnwrap(notes.notes(about: "easyconn.audio.totals").first)
+        XCTAssertEqual(old["ecLink"], "1")
+        XCTAssertEqual(old["musicOut"], "2")
+        let current = DiagnosticNote(topic: "sample", fields: probe.fields(at: .init(nanos: 0)))
+        XCTAssertEqual(current["ecLink"], "2")
+        XCTAssertEqual(current["musicOut"], "0")
+        await sender.close()
+    }
 
     private final class Flag: @unchecked Sendable {
         private let lock = NSLock()

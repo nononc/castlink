@@ -506,6 +506,19 @@ final class SilenceDisturbanceWatcherTests: XCTestCase {
         center.post(name: Self.names.interruption, object: nil, userInfo: info)
     }
 
+    func testReturningToMediaKeepsThePreviousHandsFreeEvidenceForDiagnostics() {
+        let watcher = makeDetailWatcher(names: Self.namesWithDetail)
+        watcher.start()
+        postRouteChange(before: "hfp", now: "a2dp")
+        postRouteChange(before: "", now: "a2dp")
+        postReset()
+        XCTAssertEqual(
+            heard.upTo(.mediaServicesReset),
+            [.routeChanged(.backToMediaBluetooth), .routeChanged(.backToMediaBluetooth), .mediaServicesReset])
+        XCTAssertEqual(details.all.map(\.previousHFP), [true, nil, nil])
+        XCTAssertEqual(details.all.map(\.currentHFP), [false, false, nil])
+    }
+
     /// 「开始」带着原因的数：翻成词交出来；通知里没带就是 nil。别的几种事两样都是 nil。
     func testABeginningCarriesWhyItBegan() {
         let watcher = makeDetailWatcher(names: Self.namesWithDetail)

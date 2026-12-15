@@ -40,6 +40,7 @@ public struct EasyConnReverseSink: ProjectionSink, AudioLeftToPhoneAware, Initia
     private let prefetch: Int
     private let pullHoldNanos: UInt64
     private let audioCushion: EasyConnAudioCushion?
+    private let musicProbe: EasyConnMusicProbe?
     /// 每次开投现读（见 `init`）。
     private let quietAfterSilence: @Sendable () -> TimeSpan?
     private let livenessTimeout: TimeSpan?
@@ -200,6 +201,8 @@ public struct EasyConnReverseSink: ProjectionSink, AudioLeftToPhoneAware, Initia
         pullHoldNanos: UInt64 = 80_000_000,
         // 每种声音起播之前先垫多长的静音（见 `defaultAudioCushion`）；nil 不垫。
         audioCushion: EasyConnAudioCushion? = EasyConnReverseSink.defaultAudioCushion,
+        // 给应用在通话、声音去向变化时取当前音乐收发计数；不给就不额外统计。
+        musicProbe: EasyConnMusicProbe? = nil,
         // 一路声音连着这么久全是零就不再发它的全零包、把车机那一种的播放器停掉，再有声音时重新起（见
         // `AudioSender.quietAfterSilence`）。nil 照发（默认）——手机什么都不放时也按满速发全零。给的话用
         // `quietAfterSilenceWhenOn`。
@@ -291,6 +294,7 @@ public struct EasyConnReverseSink: ProjectionSink, AudioLeftToPhoneAware, Initia
         self.prefetch = prefetch
         self.pullHoldNanos = pullHoldNanos
         self.audioCushion = audioCushion
+        self.musicProbe = musicProbe
         self.quietAfterSilence = quietAfterSilence
         self.livenessTimeout = livenessTimeout
         self.liveness = liveness
@@ -510,7 +514,8 @@ public struct EasyConnReverseSink: ProjectionSink, AudioLeftToPhoneAware, Initia
                     try await withThrowingTaskGroup(of: Bool.self) { group in
                         group.addTask {
                             try await session.accept(
-                                biz: bizListener, ctrl: ctrlListener, media: mediaListener
+                                biz: bizListener, ctrl: ctrlListener, media: mediaListener,
+                                musicProbe: musicProbe
                             ) { gate.ignoreEarlierCallbacks(than: $0, on: 10922) }
                             return true
                         }
@@ -3071,7 +3076,7 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
     ///   这样拆的）照旧当场有结论，不等。
     func accept(
         biz bizListener: any TransportListener, ctrl ctrlListener: any TransportListener,
-        media mediaListener: any TransportListener,
+        media mediaListener: any TransportListener, musicProbe: EasyConnMusicProbe? = nil,
         businessIsUp: @Sendable (_ second: any Transport) -> Void = { _ in }
     ) async throws {
         var bizIterator = bizListener.connections.makeAsyncIterator()
@@ -3085,7 +3090,7 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
         // 控制口、视频口上比这一条还早连上来的，不可能是这一次的（见 `businessIsUp` 的说明）。
         businessIsUp(p2c)
         bizTransport = p2c
-        await audioSender.attach(p2c)
+        await audioSender.attach(p2c, musicProbe: musicProbe)
         startBiz(p2c, carAsks: false)
 
         // 手机不在 C2P 上主动发任何包，心跳也不发。这条通道由车机发起、严格一问一答（车机自己每 3 秒

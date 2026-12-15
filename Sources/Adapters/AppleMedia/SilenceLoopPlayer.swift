@@ -363,12 +363,15 @@ public enum SilenceDisturbance: Sendable, Equatable {
     case routeChanged(SilenceRouteChange)
 }
 
-/// 一条打断通知里另带的两样。只为记录：保活的规则不拿它们做判断。别的几种通知两样都是 nil。
+/// 只用于记录，不影响保活。打断和路由各带自己的字段；拿不到时不猜。
 public struct SilenceInterruptionDetail: Sendable, Equatable {
     /// 「开始」是因为什么：系统给的原因翻成的词（见 `word(forReason:)`）。通知里没带是 nil。
     public var why: String?
     /// 「结束」时系统说没说「可以恢复」。通知里没带是 nil。
     public var resume: Bool?
+    /// 路由通知前后的口里有没有免提。即使现在已经回到蓝牙音乐，也要记得原来走过免提。
+    public var previousHFP: Bool?
+    public var currentHFP: Bool?
 
     public init(why: String? = nil, resume: Bool? = nil) {
         self.why = why
@@ -519,9 +522,12 @@ public final class SilenceDisturbanceWatcher: @unchecked Sendable {
                 },
                 center.addObserver(forName: names.routeChange, object: nil, queue: queue) { note in
                     let kinds = routeKinds(note)
-                    report(
-                        .routeChanged(.classify(previous: kinds.previous, current: kinds.current)),
-                        SilenceInterruptionDetail())
+                    var detail = SilenceInterruptionDetail()
+                    if !kinds.previous.isEmpty {
+                        detail.previousHFP = kinds.previous.contains(.handsFreeBluetooth)
+                    }
+                    detail.currentHFP = kinds.current.contains(.handsFreeBluetooth)
+                    report(.routeChanged(.classify(previous: kinds.previous, current: kinds.current)), detail)
                 },
             ]
         }
