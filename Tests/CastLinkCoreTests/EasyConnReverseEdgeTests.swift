@@ -137,7 +137,7 @@ final class EasyConnReverseEdgeTests: XCTestCase {
         let big = Data([0, 0, 0, 1, 0x65] + Array(repeating: UInt8(0xAB), count: 1200))
         try await session.send(.video(VideoFrame(codec: .h264, annexB: big, ptsNanos: 0, keyframe: true)))
         // 正常小帧（远小于上限）：应送达。车机只收到这一帧，证明超限大帧被丢弃。
-        let small = Data([0, 0, 0, 1, 0x65, 0x01, 0x02])
+        let small = SyntheticH264.keyframe(displayWidth: 16, displayHeight: 16)
         try await session.send(.video(VideoFrame(codec: .h264, annexB: small, ptsNanos: 0, keyframe: true)))
         try await waitUntil { await car.recorder.videoCount() == 1 }
         let count = await car.recorder.videoCount()
@@ -797,7 +797,9 @@ final class EasyConnReverseEdgeTests: XCTestCase {
         // 会话没被判掉线：还能往里送画面。
         try await session.send(
             .video(
-                VideoFrame(codec: .h264, annexB: Data([0, 0, 0, 1, 0x65, 0x88]), ptsNanos: 0, keyframe: true))
+                VideoFrame(
+                    codec: .h264, annexB: SyntheticH264.keyframe(displayWidth: 2016, displayHeight: 752),
+                    ptsNanos: 0, keyframe: true))
         )
         await session.teardown()
     }
@@ -825,7 +827,9 @@ final class EasyConnReverseEdgeTests: XCTestCase {
         // 会话的第一帧得是关键帧（在它之前的增量帧宿不发）：它被预取送走。
         try await session.send(
             .video(
-                VideoFrame(codec: .h264, annexB: Data([0, 0, 0, 1, 0x65, 0x88]), ptsNanos: 0, keyframe: true))
+                VideoFrame(
+                    codec: .h264, annexB: SyntheticH264.keyframe(displayWidth: 2016, displayHeight: 752),
+                    ptsNanos: 0, keyframe: true))
         )
         // maxDepth 8 → 需再多发几帧才让队列真正溢出清队。多发到 12 稳妥。
         let delta = Data([0, 0, 0, 1, 0x41, 0x9A])
@@ -892,7 +896,8 @@ final class EasyConnReverseEdgeTests: XCTestCase {
             try await session.send(
                 .video(
                     VideoFrame(
-                        codec: .h264, annexB: Data([0, 0, 0, 1, 0x65, 0x88]), ptsNanos: 0, keyframe: true)))
+                        codec: .h264, annexB: SyntheticH264.keyframe(displayWidth: 2016, displayHeight: 752),
+                        ptsNanos: 0, keyframe: true)))
             try await sendDeltas(3)
             try await waitUntil("4 帧预取都已写成", timeoutSeconds: 10) {
                 session.liveStats?.videoFramesSent == 4
@@ -969,7 +974,8 @@ final class EasyConnReverseEdgeTests: XCTestCase {
         try await session.send(
             .video(
                 VideoFrame(
-                    codec: .h264, annexB: startCode + Data([0x65, 0x01]), ptsNanos: 0,
+                    codec: .h264, annexB: SyntheticH264.keyframe(displayWidth: 2016, displayHeight: 752),
+                    ptsNanos: 0,
                     keyframe: true)))
         for i in 0..<2 {
             try await session.send(
@@ -1242,8 +1248,10 @@ final class EasyConnReverseEdgeTests: XCTestCase {
         for await p in sink.discover(env: env) { peers.append(p) }
         let session = try await sink.connect(to: try XCTUnwrap(peers.first), env: env)
         for index in 0..<3 {
+            let picture = SyntheticH264.keyframe(
+                displayWidth: 2016, displayHeight: 752, payload: Data([UInt8(index)]))
             let frame = VideoFrame(
-                codec: .h264, annexB: Data([0, 0, 0, 1, 0x65, UInt8(index)]), ptsNanos: 0, keyframe: true)
+                codec: .h264, annexB: picture, ptsNanos: 0, keyframe: true)
             try await session.send(.video(frame))
         }
         try await waitUntil("车机发完默认回传", timeoutSeconds: 10) { await car.mirror.repliesSent }

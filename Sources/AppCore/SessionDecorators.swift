@@ -378,14 +378,26 @@ enum CastPipeline {
     /// 和内容源的能力取交集。谈不拢为 nil。
     ///
     /// 尺寸自己定的接收端（车机浏览器不另外指定时）估得准；尺寸由对端定的（亿连车机报它那块屏多大）估不准。
-    /// 只在没有记着的格式、又非得让内容源先起来的时候用（一开始就没有网络），估错了先起的那一个重起一次。
+    /// 只在没有记着的格式、又非得让内容源先起来的时候用（一开始就没有网络）。可纠正的先起源在声明前再对一次。
     static func likelyFormat(
         of sink: any ProjectionSink, with source: SourceCapabilities, by settings: CastSettings,
         startingAt pixels: (width: Int, height: Int)? = nil
     ) -> NegotiatedFormat? {
         let target = sized(sink, by: settings, startingAt: pixels)
-        guard let format = try? FormatNegotiator.negotiate(source: source, sink: target.capabilities) else {
+        guard var format = try? FormatNegotiator.negotiate(source: source, sink: target.capabilities) else {
             return nil
+        }
+        if let sizing = target as? any InitialStreamSizing {
+            let previous = pixels.flatMap {
+                $0.width <= source.maxWidth && $0.height <= source.maxHeight ? $0 : nil
+            }
+            let size = sizing.tentativeStreamSize(estimate: format, previous: previous)
+            guard size.width > 0, size.height > 0, size.width <= source.maxWidth,
+                size.height <= source.maxHeight
+            else { return nil }
+            format = NegotiatedFormat(
+                width: size.width, height: size.height, fps: format.fps, videoCodec: format.videoCodec,
+                hasAudio: format.hasAudio)
         }
         return settings.limitingFrameRate(of: format)
     }

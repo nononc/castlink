@@ -79,6 +79,68 @@ final class EasyConnMirrorVideoTests: XCTestCase {
 
     // MARK: - 关键帧自己没带参数集
 
+    /// libx264 对纯色帧以 sps-id=0 / 1 各编码一次。只取 SPS、PPS 和 IDR 片头；
+    /// 两组的宏块宽高完全相同。独立解码验证：改用另一组的 PPS 后没有画面。
+    func testIDRReferencesMustResolveThroughTheRightPPSAndSPSAtBothSizes() {
+        let p0 = bytes("68ce0fc8")
+        let p1 = bytes("6848e0fc80")
+        let i0 = bytes("6588843a26280009")
+        let i1 = bytes("6588410e898a0002")
+        for (hex0, hex1) in [
+            (
+                "6742c020da01dc156c0440000003004000000f03c60ca8",
+                "6742c020568077055b0110000003001000000303c0f1832a"
+            ),
+            (
+                "6742c028da0092067b0110000003001000000303c0f1832a",
+                "6742c028568024819ec044000003000400000300f03c60ca80"
+            ),
+        ] {
+            let s0 = bytes(hex0)
+            let s1 = bytes(hex1)
+            func prepared(_ nals: [Data], _ memory: Sets? = nil) -> Prepared {
+                Video.prepare(annexB: unit(nals), keyframe: true, remembered: memory)
+            }
+            let zero = prepared([s0, p0, i0])
+            let one = prepared([s1, p1, i1])
+            XCTAssertNil(zero.problem)
+            XCTAssertNil(one.problem)
+            XCTAssertEqual(prepared([s1, i1], one.parameterSets), one, "同编号记忆能补齐")
+            XCTAssertEqual(prepared([i0], zero.parameterSets), zero)
+            let multiple = prepared([s0, s1, p0, p1, i1])
+            XCTAssertNil(multiple.problem)
+            XCTAssertEqual(split(multiple.frame).first, s1, "车机从第一份 SPS 读尺寸，必须是 IDR 真正引用的那一份")
+            XCTAssertNotNil(prepared([s0, i0]).problem, "缺 PPS")
+            XCTAssertNotNil(prepared([s1, i1], zero.parameterSets).problem, "缓存中只有 0，片引用 1")
+            XCTAssertNotNil(prepared([s1, p0, i0]).problem, "片和 PPS 相符，PPS 找不到它引用的 SPS")
+            XCTAssertNotNil(prepared([s1, p1, i1, i0]).problem, "后续 IDR 片也要检查")
+            XCTAssertNotNil(prepared([s0, p0, Data([0x65])]).problem, "片头截断，读不出引用")
+            XCTAssertNotNil(prepared([s0, Data([0x68]), i0]).problem, "PPS 头截断")
+        }
+    }
+
+    /// 两份 libx264 的 SPS 编号都是 0。用完整的图像验证过，解码器按同号的最后一份出图；
+    /// 车机首帧检查却只读最前面一份。不能让两头看到不同的尺寸，也不能把旧定义移到新定义后面。
+    func testTheLastDefinitionOfTheReferencedSPSDeterminesBothTheWireSizeAndTheCache() {
+        let car = bytes("6742c020dc077055b0110000030001000003003c0f183380")
+        let wide = bytes("6742c028dc024819ec0440000003004000000f03c60ce0")
+        let otherID = bytes("6742c020568077055b0110000003001000000303c0f1832a")
+        let p0 = bytes("68ce0fc8")
+        let i0 = bytes("6588843a0c6001e2")
+        for (old, active) in [(car, wide), (wide, car)] {
+            let sets = [old, otherID, active, p0]
+            let alone = Video.prepare(annexB: unit(sets), keyframe: true, remembered: nil)
+            for prepared in [
+                Video.prepare(annexB: unit(sets + [i0]), keyframe: true, remembered: nil),
+                Video.prepare(annexB: unit([i0]), keyframe: true, remembered: alone.parameterSets),
+            ] {
+                XCTAssertNil(prepared.problem)
+                XCTAssertEqual(split(prepared.frame), [active, otherID, p0, i0])
+                XCTAssertEqual(prepared.parameterSets, Sets(sequence: [active, otherID], picture: [p0]))
+            }
+        }
+    }
+
     /// 有的源只在开头单独交一次参数集，之后的关键帧不带：用记着的补在前面。
     func testAKeyframeWithoutParameterSetsGetsTheRememberedOnes() {
         let prepared = Video.prepare(annexB: unit([idr]), keyframe: true, remembered: remembered)
@@ -89,7 +151,7 @@ final class EasyConnMirrorVideoTests: XCTestCase {
                 firstPictureIsIDR: true))
     }
 
-    /// 没有可补的：帧照原样（和以前一样发出去），说明原因。
+    /// 没有可补的：保留原始画面单元供检查，报告不能独立起解。
     func testWithNothingRememberedABareKeyframeGoesOutAsItIsWithTheReason() {
         let prepared = Video.prepare(annexB: unit([delimiter, idr]), keyframe: true, remembered: nil)
         XCTAssertEqual(
@@ -158,7 +220,7 @@ final class EasyConnMirrorVideoTests: XCTestCase {
         // 带了序列参数集、哪里都没有图像参数集：序列参数集照样打头（车机的首帧校验只看它）。
         let noPicture = Video.prepare(annexB: unit([idr, sps]), keyframe: true, remembered: nil)
         XCTAssertEqual(noPicture.frame, unit([sps, idr]))
-        XCTAssertNil(noPicture.problem)
+        XCTAssertEqual(noPicture.problem, .missingPPS)
     }
 
     /// 帧里带着新的参数集：发的是新的，记着的换成新的。
@@ -187,10 +249,12 @@ final class EasyConnMirrorVideoTests: XCTestCase {
     /// 一帧里有不止一组参数集、互相穿插着：序列参数集全排在图像参数集前面（每个图像参数集引用的序列
     /// 参数集都已经在它前面了），各自的先后不变。
     func testSeveralParameterSetsAreGroupedSequenceFirst() {
-        let frame = unit([sps, pps, spsHigh, ppsOther, idr])
+        let spsOne = bytes("6742c020568077055b0110000003001000000303c0f1832a")
+        let ppsOne = bytes("6848e0fc80")
+        let frame = unit([sps, pps, spsOne, ppsOne, idr])
         let prepared = Video.prepare(annexB: frame, keyframe: true, remembered: nil)
-        XCTAssertEqual(prepared.frame, unit([sps, spsHigh, pps, ppsOther, idr]))
-        XCTAssertEqual(prepared.parameterSets, Sets(sequence: [sps, spsHigh], picture: [pps, ppsOther]))
+        XCTAssertEqual(prepared.frame, unit([sps, spsOne, pps, ppsOne, idr]))
+        XCTAssertEqual(prepared.parameterSets, Sets(sequence: [sps, spsOne], picture: [pps, ppsOne]))
         XCTAssertNil(prepared.problem)
     }
 
@@ -214,7 +278,7 @@ final class EasyConnMirrorVideoTests: XCTestCase {
     func testAProfileTheCarDoesNotKnowIsReported() {
         XCTAssertEqual(Video.acceptedProfiles, [66, 77, 100, 110, 122, 144])
         for profile in 0...255 {
-            let sequence = Data([0x67, UInt8(profile), 0x00, 0x1E, 0x55])
+            let sequence = Data([0x67, UInt8(profile), 0x00, 0x1E, 0x80])  // SPS 0，与 PPS 引用一致
             let prepared = Video.prepare(annexB: unit([sequence, pps, idr]), keyframe: true, remembered: nil)
             XCTAssertEqual(prepared.frame, unit([sequence, pps, idr]), "档次 \(profile)")
             if Video.acceptedProfiles.contains(profile) {
@@ -321,7 +385,10 @@ final class EasyConnMirrorVideoTests: XCTestCase {
                 var payload = (0..<Int.random(in: 1...5, using: &rng)).map { _ in
                     UInt8.random(in: 1...255, using: &rng)
                 }
-                if type == 7 { payload[0] = 66 }
+                // 随机尾部不充当参数引用。完整的 IDR、PPS、SPS 都用编号 0，缺失任一个由排列决定。
+                if type == 7 { payload.insert(contentsOf: [66, 0xC0, 0x1E, 0x80], at: 0) }
+                if type == 8 { payload.insert(0xCE, at: 0) }
+                if type == 5 { payload.insert(contentsOf: [0x88, 0x84], at: 0) }
                 units.append(Data([0x60 | type] + payload))
             }
             let bytes = units.reduce(into: Data()) {
@@ -337,7 +404,12 @@ final class EasyConnMirrorVideoTests: XCTestCase {
             // 补不了参数集的关键帧会报出来；别的都整理得成。
             let hasSequence = units.contains { $0[0] & 0x1F == 7 } || memory != nil
             let uncompletable = keyframe && !pictures.isEmpty && !hasSequence
-            XCTAssertEqual(prepared.problem, uncompletable ? .noParameterSets : nil, "\(Array(bytes))")
+            let firstIsIDR = pictures.first.map { $0[0] & 0x1F == 5 } == true
+            let hasPPS = memory != nil || units.contains { $0[0] & 0x1F == 8 }
+            let missingPPS = keyframe && firstIsIDR && !hasPPS
+            XCTAssertEqual(
+                prepared.problem, uncompletable ? .noParameterSets : missingPPS ? .missingPPS : nil,
+                "\(Array(bytes))")
             if keyframe, !pictures.isEmpty, hasSequence {
                 XCTAssertEqual(sent.first.map { $0[0] & 0x1F }, 7, "\(Array(bytes))")
                 XCTAssertEqual(Array(prepared.frame.prefix(4)), [0, 0, 0, 1])
@@ -403,21 +475,27 @@ final class EasyConnMirrorVideoTests: XCTestCase {
         var known = remembered ?? Sets(sequence: [], picture: [])
         if !sequence.isEmpty { known.sequence = sequence }
         if !picture.isEmpty { known.picture = picture }
+        let firstPicture = rest.map { $0[0] & 0x1F }.first { (1...5).contains($0) }
+        // 穷举用的两份 SPS 都是 0 号，PPS 与 IDR 也都引用 0。排除同号的旧值，重复的同一份照留。
+        if keyframe, firstPicture == 5, !known.picture.isEmpty, let latest = known.sequence.last {
+            known.sequence = known.sequence.filter { $0 == latest }
+        }
         let sets = known.sequence.isEmpty && known.picture.isEmpty ? nil : known
         func made(_ units: [Data], problem: Video.KeyframeProblem? = nil) -> Prepared {
             Prepared(
                 frame: unit(units), parameterSets: sets, problem: problem, slice: kind,
-                firstPictureIsIDR: all.compactMap(\.first).map { $0 & 0x1F }.first { (1...5).contains($0) }
-                    .map { $0 == 5 },
+                firstPictureIsIDR: firstPicture.map { $0 == 5 },
                 parameterSetsOnly: !kept.isEmpty
                     && kept.allSatisfy { [7, 8].contains(($0.first ?? 0) & 0x1F) })
         }
         guard keyframe, hasPicture else { return made(kept) }
         guard let lead = known.sequence.first else { return made(kept, problem: .noParameterSets) }
         let profile = lead.count > 1 ? Int(lead[lead.startIndex + 1]) : -1
+        let missingPPS = firstPicture == 5 && known.picture.isEmpty
         return made(
             known.sequence + known.picture + rest,
-            problem: Video.acceptedProfiles.contains(profile) ? nil : .unsupportedProfile(profile))
+            problem: Video.acceptedProfiles.contains(profile)
+                ? (missingPPS ? .missingPPS : nil) : .unsupportedProfile(profile))
     }
 
     /// 各种单元各种排法（最多四个）× 四种起始码写法 × 开头有没有多余的字节 × 末尾有没有孤零零的起始码 ×

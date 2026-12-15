@@ -102,14 +102,30 @@ final class EasyConnFirstFrameTests: XCTestCase {
         await session.teardown()
     }
 
-    /// 车机自己的首帧校验还在：没有参数集的帧宿判断不了、照发，车机把它当首帧校验，不放行。
-    func testAFirstFrameWithoutParameterSetsIsStillRejectedByTheCar() async throws {
-        let (car, session) = try await connect(pullCount: 1)
-        try await session.send(video(Data([0, 0, 0, 1, 0x65, 0x88, 0x01]), keyframe: true))
-        await waitUntil("车机拒掉这一帧") { await car.mirror.rejectedFrames == 1 }
-        let shown = await car.recorder.videoCount()
-        XCTAssertEqual(shown, 0)
+    func testAFirstFrameWithoutParameterSetsIsRejectedBeforeSendingToTheCar() async throws {
+        let notes = RecordingNotes()
+        let (car, session) = try await connect(pullCount: 1, notes: notes)
+        let bare = Data([0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21])
+        XCTAssertFalse(
+            EasyConnFirstFrameCheck.accepts(firstFrame: bare, repliedWidth: 1904, repliedHeight: 672))
+        try await session.send(video(bare, keyframe: true))
+        XCTAssertEqual(
+            notes.notes(about: "easyconn.video.keyframe.unusable").first?["reason"], "noParameterSets")
+        try await session.send(
+            video(SyntheticH264.keyframe(displayWidth: 1904, displayHeight: 672), keyframe: true))
+        await waitUntil("真正的首帧已到") { await car.recorder.videoCount() == 1 }
+        let rejected = await car.mirror.rejectedFrames
+        XCTAssertEqual(rejected, 0)
         await session.teardown()
+    }
+
+    func testSyntheticKeyframeTagsCannotBeMisreadAsPPSNumbers() {
+        for tag in [Data([0x01]), Data([0x88, 0x23]), Data(repeating: 0x80, count: 16)] {
+            let frame = SyntheticH264.keyframe(displayWidth: 1904, displayHeight: 672, payload: tag)
+            let shaped = EasyConnMirrorVideo.prepare(annexB: frame, keyframe: true, remembered: nil)
+            XCTAssertNil(shaped.problem, "标签应在片头之后，不能改变 IDR 引用")
+            XCTAssertEqual(shaped.frame.suffix(tag.count), tag)
+        }
     }
 
     /// 合成 SPS 的字节与参考实现逐字节一致（参考值的显示尺寸已用 ffprobe 读回确认）。

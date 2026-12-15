@@ -273,15 +273,72 @@ final class EasyConnKeyframeCompletionTests: XCTestCase {
 
     // MARK: - 整理不成的
 
-    /// 源从头到尾没交过参数集：关键帧补不了，照原样发（和以前一样，车机不认），记一笔——同一种原因
-    /// 只记一次。之后来了带参数集的关键帧，画面就有了；再来不带的，宿补得上，不再记。
-    func testAKeyframeThatCannotBeCompletedGoesOutAsBeforeAndIsNotedOnce() async throws {
+    /// 虚拟车的首帧检查只看宽高，本身认不出少了 PPS。把末尾的完整帧作为屏障，直接比收到的字节和顺序。
+    func testAnIDRWithoutAPPSCannotOpenTheGateForItselfOrItsDeltas() async throws {
+        let rig = Rig()
+        let session = try await rig.connect()
+        let missing = Self.unit([Self.sps, Self.idr])
+        for _ in 0..<2 { try await session.send(video(missing, keyframe: true)) }
+        try await session.send(video(Self.delta(4), keyframe: false))
+        try await session.send(video(Self.fullKeyframe, keyframe: true))
+        try await session.send(video(Self.delta(9), keyframe: false))
+        try await waitUntil("完整关键帧后的屏障到了") { await rig.shown().last == Self.delta(9) }
+        let shown = await rig.shown()
+        XCTAssertEqual(shown, [Self.fullKeyframe, Self.delta(9)])
+        XCTAssertEqual(rig.unusable(), ["reason=missingPPS"], "同一缺口只记一次")
+        await session.teardown()
+        var requests = 0
+        for await event in session.inputEvents where event == .keyframeRequest { requests += 1 }
+        XCTAssertEqual(requests, 1, "同一缺口不反复索要关键帧")
+    }
+
+    func testAnUnusableIDRDoesNotReplaceTheLastGoodReconnectPrimer() async throws {
+        let rig = Rig()
+        let first = try await rig.connect()
+        try await first.send(video(Self.fullKeyframe, keyframe: true))
+        try await rig.waitForShown(1, "上一幅有效关键帧确实到了")
+        // 这次只有 PPS 0，片头的 pic_parameter_set_id 是 1。
+        let mismatched = Self.unit([Self.sps, Data([0x65, 0x88, 0x41, 0x0e, 0x89, 0x8a])])
+        try await first.send(video(mismatched, keyframe: true))
+        try await first.send(video(Self.delta(3), keyframe: false))
+        await first.teardown()
+        let car = rig.car
+        try await waitUntil("前一次连接已结束") { await car.mirror.c2pEnded }
+        rig.clock.advance(by: VirtualEasyConnCar.measuredDisconnectSettleTime)
+        let before = await rig.shown()
+        let second = try await rig.connect()
+        try await waitUntil("重连垫帧已到") { await rig.shown().count > before.count }
+        let frames = await rig.shown()
+        XCTAssertEqual(frames.last, Self.fullKeyframe, "不能垫引用错误的画面")
+        XCTAssertEqual(frames.count, 2, "不完整的 IDR 和依赖它的增量都不应发出")
+        XCTAssertEqual(rig.unusable(), ["reason=parameterMismatch"])
+        await second.teardown()
+    }
+
+    func testMissingSequenceAndUnsupportedProfileDoNotCountAsRecovery() async throws {
+        let rig = Rig()
+        let session = try await rig.connect()
+        var unsupported = Self.sps
+        unsupported[1] = 88
+        try await session.send(video(Self.bareKeyframe, keyframe: true))
+        try await session.send(video(Self.unit([unsupported, Self.pps, Self.idr]), keyframe: true))
+        try await session.send(video(Self.fullKeyframe, keyframe: true))
+        try await session.send(video(Self.delta(11), keyframe: false))
+        try await waitUntil("带完整参数的帧恢复") { await rig.shown().last == Self.delta(11) }
+        let frames = await rig.shown()
+        let rejected = await rig.car.mirror.rejectedFrames
+        XCTAssertEqual(frames, [Self.fullKeyframe, Self.delta(11)])
+        XCTAssertEqual(rejected, 0, "本端能判定缺参数的首帧不应让车机接手试错")
+        await session.teardown()
+    }
+
+    /// 没有参数集：本端拦住，同一种原因只记一次。之后带参数集的关键帧和能补齐的裸 IDR 都送到。
+    func testAKeyframeThatCannotBeCompletedIsHeldAndNotedOnce() async throws {
         let rig = Rig()
         let session = try await rig.connect()
         let car = rig.car
         try await session.send(video(Self.bareKeyframe, keyframe: true))
         try await session.send(video(Self.bareKeyframe, keyframe: true))
-        try await waitUntil("车机把这两帧都拒了", timeoutSeconds: 10) { await car.mirror.rejectedFrames == 2 }
         XCTAssertEqual(rig.unusable(), ["reason=noParameterSets"], "同一种原因只记一次")
 
         try await session.send(video(Self.fullKeyframe, keyframe: true))
@@ -289,11 +346,13 @@ final class EasyConnKeyframeCompletionTests: XCTestCase {
         try await rig.waitForShown(2, "带参数集的关键帧和它之后的关键帧上屏")
         let shown = await rig.shown()
         XCTAssertEqual(shown, [Self.fullKeyframe, Self.fullKeyframe])
+        let rejected = await car.mirror.rejectedFrames
+        XCTAssertEqual(rejected, 0, "整理不成的两帧已在手机端拦住")
         XCTAssertEqual(rig.unusable(), ["reason=noParameterSets"], "补得上了，不再记")
         await session.teardown()
     }
 
-    /// 档次车机不认（它只认 66 / 77 / 100 / 110 / 122 / 144）：照发，记一笔是哪个档次，只记一次；
+    /// 档次车机不认（它只认 66 / 77 / 100 / 110 / 122 / 144）：不发，记一笔是哪个档次，只记一次；
     /// 换成认得的档次之后再出现同样的问题，重新记。
     func testAProfileTheCarCannotReadIsNotedOnce() async throws {
         var extended = Self.sps
@@ -305,11 +364,10 @@ final class EasyConnKeyframeCompletionTests: XCTestCase {
         try await session.send(video(odd, keyframe: true))
         try await session.send(video(Self.fullKeyframe, keyframe: true))
         try await session.send(video(odd, keyframe: true))
-        let car = rig.car
-        try await waitUntil("四帧车机都收到了", timeoutSeconds: 10) {
-            let (shown, rejected) = await (car.recorder.videoCount(), car.mirror.rejectedFrames)
-            return shown + rejected == 4
-        }
+        try await session.send(video(Self.bareKeyframe, keyframe: true))
+        try await rig.waitForShown(2, "只收到两幅能独立起解的图")
+        let shown = await rig.shown()
+        XCTAssertEqual(shown, [Self.fullKeyframe, Self.fullKeyframe], "旧的有效参数不能被坏档次覆盖")
         XCTAssertEqual(rig.unusable(), ["reason=profile profile=88", "reason=profile profile=88"])
         await session.teardown()
     }

@@ -359,6 +359,8 @@ actor EventBox {
         var saysNightMode = false
         /// 这一条是触控报告的话：手机收到它之后，哪几个槽按着（位图）。别的命令为 nil。
         var touchDown: UInt8?
+        /// 与 queuedAt 分开：合并前的等待时间也要量，但过期仍按最新报告入队的时刻判断。
+        var timing: TouchTiming.Sample?
     }
 
     /// 通道建好前排队的命令最多保留这么久、这么多条：只为跨过「画面已走、通道差几十毫秒才建好」
@@ -376,6 +378,7 @@ actor EventBox {
     private var generation = 0
     private var cseq = 0
     private var touches = TouchContactTable()
+    private weak var touchTiming: TouchTiming?
     /// 触控报告是报给手机上哪一个 HID 设备的（最近一次 `sendTouch` 说的）：换通道时替还按着的手指说「都抬起
     /// 了」要用。
     private var touchDevice: String?
@@ -489,15 +492,16 @@ actor EventBox {
         wake = continuation
         writer = Task { [weak self] in
             for await _ in wakeups {
-                while let message = await self?.dequeue(generation: current) {
+                while let item = await self?.dequeue(generation: current) {
                     ReceiverInterleaving.at(.commandDequeued)
                     // 超长消息在加密前就被拒（不消耗 nonce），丢这一条即可，通道不受影响。
-                    guard let frame = try? cipher.encrypt(message) else { continue }
+                    guard let frame = try? cipher.encrypt(item.message) else { continue }
                     guard (try? await transport.send(frame)) != nil else {
                         await self?.channelBroke(generation: current)
                         return
                     }
-                    await self?.commandWritten(generation: current)
+                    let writtenAt = item.timing?.now
+                    await self?.commandWritten(generation: current, timing: item.timing, at: writtenAt)
                     ReceiverInterleaving.at(.commandSent)
                 }
             }
@@ -623,28 +627,33 @@ actor EventBox {
     /// 命令入队。通道尚未建立时先排队（与画面流互不等待），attach 时按序补发未过期的；
     /// 队列只在条数超限时丢最旧。`wake` 为空（未 attach）时只排队、不唤醒写任务。
     /// - Parameter touchDown: 这一条是触控报告的话，手机收到它之后哪几个槽按着（`Pending.touchDown`）。
-    func sendCommand(_ plist: BinaryPlist.Value, coalescing: Coalescing = .none, touchDown: UInt8? = nil) {
+    func sendCommand(
+        _ plist: BinaryPlist.Value, coalescing: Coalescing = .none, touchDown: UInt8? = nil,
+        timing: TouchTiming.Sample? = nil
+    ) {
         // 喊停之后来的命令直接丢：留着的话会在下一次启动、通道建好时被回放。
         guard !closed, let body = try? BinaryPlist.serialize(plist) else { return }
         let now = clock?.now()
         let kind = SentCommandLedger.kind(of: plist)
+        var item = Pending(
+            body: body, key: nil, queuedAt: now, kind: kind, touchDown: touchDown, timing: timing)
         switch coalescing {
         case .none:
-            pending.append(Pending(body: body, key: nil, queuedAt: now, kind: kind, touchDown: touchDown))
+            break
         case .replaceLast(let key):
+            item.key = key
             if let last = pending.indices.last, pending[last].key == key {
-                pending[last].body = body
-                pending[last].queuedAt = now
-                pending[last].touchDown = touchDown
+                item.timing?.replaces(pending[last].timing, in: .hid)
+                pending[last] = item
                 return
             }
-            pending.append(Pending(body: body, key: key, queuedAt: now, kind: kind, touchDown: touchDown))
         case .startAnew(let key):
-            pending.append(Pending(body: body, key: key, queuedAt: now, kind: kind, touchDown: touchDown))
+            item.key = key
         case .unique(let key):
             if pending.contains(where: { $0.key == key }) { return }
-            pending.append(Pending(body: body, key: key, queuedAt: now, kind: kind, touchDown: touchDown))
+            item.key = key
         }
+        pending.append(item)
         // 仅在未 attach（无通道可消费）时限制积压条数——避免手机连上前命令无界堆积；
         // attach 之后由单写任务持续排空，不在这里丢命令（否则一口气来 300 条会被截掉）。
         if wake == nil, pending.count > Self.maxPending {
@@ -662,6 +671,7 @@ actor EventBox {
     /// 抬起都不理，到重新按下才再算（`TouchContactTable.cancelAll`）。别的命令不动。
     private func voidQueuedTouches() {
         pending.removeAll { $0.kind == Self.touchKind }
+        touchTiming?.interrupt()
         _ = touches.cancelAll()
         touchTallies.set(touches.tally)
     }
@@ -732,11 +742,13 @@ actor EventBox {
             finger: touch.pointerID, x: x, y: y, phase: touch.phase, previousCanBeReplaced: tailIsAMove)
         touchTallies.set(touches.tally)
         guard let update else { return }
+        if let owner = touch.timing?.owner { touchTiming = owner }
         let key = "\(Self.touchMoveKey)\(update.downMask)"
         let coalescing: Coalescing =
             !update.pureMove ? .none : update.keepsPrevious ? .startAnew(key) : .replaceLast(key)
         sendCommand(
-            Self.touchCommand(update.report, uuid: uuid), coalescing: coalescing, touchDown: update.downMask)
+            Self.touchCommand(update.report, uuid: uuid), coalescing: coalescing, touchDown: update.downMask,
+            timing: touch.timing)
     }
 
     /// 喊停：关掉通道。之后到下一次 `open()` 之前，再来的连接当场关掉、再来的命令丢掉。
@@ -758,13 +770,13 @@ actor EventBox {
     // MARK: - 私有
 
     /// 写任务取下一条：出队时才编 CSeq，保证线上 CSeq 连续（被合并掉的命令不占号）。
-    private func dequeue(generation: Int) -> Data? {
+    private func dequeue(generation: Int) -> (message: Data, timing: TouchTiming.Sample?)? {
         guard generation == self.generation, wake != nil else { return nil }
         voidTouchesThatWaitedTooLong()
         guard !pending.isEmpty else { return nil }
         let next = pending.removeFirst()
         touchBeingWritten = next.touchDown
-        if next.raw { return next.body }
+        if next.raw { return (next.body, nil) }
         let body = next.body
         cseq += 1
         sentCommands.sent(cseq: cseq, kind: next.kind, channel: generation)
@@ -775,14 +787,15 @@ actor EventBox {
         var frame = Data(capacity: header.count + body.count)
         frame.append(header)
         frame.append(body)
-        return frame
+        return (frame, next.timing)
     }
 
     /// 写任务手上那一条写成了（发送返回了）：是触控报告的话，手机现在看到的就是它说的那几个槽按着。
     /// 已经被换掉的通道上晚回来的不算。
-    private func commandWritten(generation: Int) {
-        guard generation == self.generation else { return }
+    private func commandWritten(generation: Int, timing: TouchTiming.Sample?, at writtenAt: Instant?) {
+        guard generation == self.generation, wake != nil else { return }
         if let down = touchBeingWritten {
+            if let writtenAt { timing?.written(at: writtenAt) }
             phoneSawDown = down
             // 手机现在看到的就是这一份说的：换通道时欠它的那一声不欠了。
             allUpOwed = false
@@ -822,6 +835,11 @@ actor EventBox {
     /// - Parameter keepingTouches: 手指的账留着不清（`attach` 这样叫：留还是作废由 `carriedOver` 定；
     ///   `channelLost` 也这样叫，它自己把还按着的作废）。不留的只有喊停（`close`）：整个清掉。
     private func detach(keepingTouches: Bool = false) -> (any Transport)? {
+        // 第一次挂上时排着的报告仍有效，换通道或结束这一通则不跨代追踪后续画面。
+        if transport != nil || !keepingTouches {
+            touchTiming?.interrupt()
+            touchTiming = nil
+        }
         wake?.finish()
         wake = nil
         writer?.cancel()

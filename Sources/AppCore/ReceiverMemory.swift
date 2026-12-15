@@ -162,6 +162,15 @@ public struct ReceiverMemory: Sendable {
         store.set(nil, forKey: formatsKey)
     }
 
+    /// 只有这几种接收端的协商条件变了，其他协议下哪怕同名的车也保留原来的格式和次序。
+    func forgetFormats(for sinks: Set<SinkID>) {
+        guard !sinks.isEmpty else { return }
+        let all = allFormats()
+        let kept = all.filter { !sinks.contains(SinkID($0.sinkID)) }
+        guard kept.count != all.count else { return }
+        store.set(kept.isEmpty ? nil : try? JSONEncoder().encode(kept), forKey: formatsKey)
+    }
+
     private func lastFormat(sinkID: String, identity: String) -> NegotiatedFormat? {
         allFormats().first { $0.sinkID == sinkID && $0.identity == identity }?.format
     }

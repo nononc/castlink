@@ -49,7 +49,7 @@ private final class SlowInputSource: ProjectionSource, @unchecked Sendable {
 /// 回注队列里积压的移动。内容源的回注口卡着、慢的时候（手机那头不收、收得慢），排着的移动越攒越多；原来
 /// 是一条不落地排着，后面的抬起、取消要等它们一条一条送完才到——用例里卡住之后送 240 次移动再断开，放行
 /// 之后「取消」排在第 240 次移动后面。现在排着的移动按手指并：两个边界（按下、抬起、取消）之间每根手指
-/// 只留一条，取消之前最多再送「按着的手指数」条。
+/// 通常只留一条；正常抬起可以保留折返的末点，取消之前最多再送「按着的手指数」条。
 ///
 /// 并不能改意思：拖出去又回到原地的那一下，不能并成「原地按下、原地抬起」（那是点了一下）——至少留着一条
 /// 离开过原地的移动。链路正常（没有积压）时一条都不并。
@@ -153,8 +153,7 @@ final class InputBacklogTests: XCTestCase {
         injector.finish()
     }
 
-    /// 拖出去又回到原地、然后抬起，都发生在回注口卡着的时候：不并成「原地按下、原地抬起」。抬起之前留的那
-    /// 一条是离开过原地的。
+    /// 回注口卡着时一次完整折返：去程保最远，回程保真实末点，不能只靠抬起包的位置。
     func testADragOutAndBackIsNotMergedIntoATap() async throws {
         let source = SlowInputSource(blocked: true)
         let injector = InputInjector(source)
@@ -166,8 +165,8 @@ final class InputBacklogTests: XCTestCase {
         source.release()
         try await waitUntil("抬起到了") { source.events.last == self.touch(.ended, 0.25) }
         XCTAssertEqual(
-            words(source.events), ["began 0@0.25", "moved 0@0.75", "ended 0@0.25"],
-            "留着的那一条是拖得最远的那一下；抬起自己带着最后的位置")
+            words(source.events), ["began 0@0.25", "moved 0@0.75", "moved 0@0.25", "ended 0@0.25"],
+            "一百下移动只留最远和最后两下")
         injector.finish()
     }
 
@@ -247,8 +246,8 @@ final class InputBacklogTests: XCTestCase {
     /// 0.004 是 8 个像素（抖动，留最新的），0.0045 是 9 个（离开过，留最远的）；宽 400 时 2% 才 8 个像素。
     /// 不知道画面多大时照归一化坐标的 1% 量。
     func testWithAKnownPictureSizeLeavingIsMeasuredInPixels() {
-        /// 按下、拖出去 `far`、回到原地、抬起都排着：抬起前面留着的那一条移动在哪儿。
-        func keptMove(_ far: Double, picture: (width: Int, height: Int)?) -> Double? {
+        /// 按下、拖出去 `far`、回到原地、抬起都排着：抬起前实际保留的所有移动。
+        func keptMoves(_ far: Double, picture: (width: Int, height: Int)?) -> [Double] {
             var backlog = InputBacklog()
             backlog.picture = picture
             let events = [
@@ -259,15 +258,14 @@ final class InputBacklogTests: XCTestCase {
             while let event = backlog.next() {
                 if case .touch(let touch) = event, touch.phase == .moved { moves.append(touch.point.x) }
             }
-            XCTAssertEqual(moves.count, 1, "抬起前面只留一条移动")
-            return moves.first
+            return moves
         }
-        XCTAssertEqual(keptMove(0.004, picture: (2000, 1000)), 0.5, "8 个像素：抖动，留最新的")
-        XCTAssertEqual(keptMove(0.0045, picture: (2000, 1000)), 0.5 + 0.0045, "9 个像素：离开过，留最远的")
-        XCTAssertEqual(keptMove(0.02, picture: (400, 1000)), 0.5, "宽 400 时 2% 才 8 个像素：还是抖动")
-        XCTAssertEqual(keptMove(0.0225, picture: (400, 1000)), 0.5 + 0.0225, "9 个像素：离开过")
-        XCTAssertEqual(keptMove(0.009, picture: nil), 0.5, "不知道画面多大：照 1% 量")
-        XCTAssertEqual(keptMove(0.011, picture: nil), 0.5 + 0.011)
+        XCTAssertEqual(keptMoves(0.004, picture: (2000, 1000)), [0.5], "8 个像素：抖动，留最新的")
+        XCTAssertEqual(keptMoves(0.0045, picture: (2000, 1000)), [0.5 + 0.0045, 0.5], "9 个像素：离开过，且回来了")
+        XCTAssertEqual(keptMoves(0.02, picture: (400, 1000)), [0.5], "宽 400 时 2% 才 8 个像素：还是抖动")
+        XCTAssertEqual(keptMoves(0.0225, picture: (400, 1000)), [0.5 + 0.0225, 0.5], "9 个像素：离开过")
+        XCTAssertEqual(keptMoves(0.009, picture: nil), [0.5], "不知道画面多大：照 1% 量")
+        XCTAssertEqual(keptMoves(0.011, picture: nil), [0.5 + 0.011, 0.5])
     }
 
     /// 正好 8 个像素的那一下已经送走了（改不掉了）：它不算离开过原地。之后拖出去 12 个像素又回来、抬起：
@@ -286,7 +284,7 @@ final class InputBacklogTests: XCTestCase {
         while let event = backlog.next() {
             if case .touch(let touch) = event, touch.phase == .moved { moves.append(touch.point.x) }
         }
-        XCTAssertEqual(moves, [0.506], "离开过原地的那一条留着")
+        XCTAssertEqual(moves, [0.506, 0.5], "越过抖动范围的去程和回程各留一下")
     }
 
     /// 这一次投屏的回注队列建好之后，内容源才说（或者改了）画面多大——平常就是这个先后，接收端中途换格式
@@ -303,12 +301,12 @@ final class InputBacklogTests: XCTestCase {
         injector.send(touch(.moved, 0.25))
         injector.send(touch(.ended, 0.25))
         source.release()
-        try await waitUntil("都到了") { source.events.count == 3 }
+        try await waitUntil("抬起已到") { source.events.last == self.touch(.ended, 0.25) }
         let moves = source.events.compactMap { event -> Double? in
             guard case .touch(let touch) = event, touch.phase == .moved else { return nil }
             return touch.point.x
         }
-        XCTAssertEqual(moves, [0.2545], "照像素量：9 个像素算离开过，留的是拖出去的那一条")
+        XCTAssertEqual(moves, [0.2545, 0.25], "照像素量：9 个像素算离开过，回程也留着")
         injector.finish()
     }
 

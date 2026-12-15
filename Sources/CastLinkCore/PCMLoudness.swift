@@ -1,3 +1,4 @@
+import CastLinkPorts
 import Foundation
 
 /// 一包 PCM 声音（16 位小端有符号整数，见 `AudioFrame.Encoding.pcm`）有多响，只分三档。
@@ -34,5 +35,28 @@ public enum PCMLoudness: Sendable, Equatable {
             }
             return anything ? .faint : .zero
         }
+    }
+}
+
+/// 实时读数只看最近一秒达到过的最高一档。保存三个时刻，不保存样本，也不用定时器。
+package struct PCMActivity: Sendable {
+    package static let window = TimeSpan.seconds(1)
+    private var last: Instant?
+    private var nonzero: Instant?
+    private var signal: Instant?
+
+    package init() {}
+
+    package mutating func record(_ level: PCMLoudness, at now: Instant) {
+        last = now
+        if level != .zero { nonzero = now }
+        if level == .audible { signal = now }
+    }
+
+    package func peak(at now: Instant) -> PCMLoudness? {
+        guard let last, now < last.adding(Self.window) else { return nil }
+        if let signal, now < signal.adding(Self.window) { return .audible }
+        if let nonzero, now < nonzero.adding(Self.window) { return .faint }
+        return .zero
     }
 }

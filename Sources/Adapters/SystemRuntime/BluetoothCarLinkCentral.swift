@@ -83,8 +83,9 @@ public final class BluetoothCarLinkCentral: NSObject, BluetoothCarLink, @uncheck
     /// 在它里面（`BluetoothNamedCar`）。没点名为 nil。只在 `queue` 上读写。
     private var named: BluetoothNamedCar?
     /// 点了名的那一回听到的、认不出是哪一台的像车机的：退路要连它时用。只在 `queue` 上读写。
-    private var strangers: [String: (peripheral: CBPeripheral, advertisesService: Bool, connectable: Bool?)] =
-        [:]
+    private var strangers:
+        [String: (peripheral: CBPeripheral, advertisesService: Bool, connectable: Bool?, heardAt: Instant)] =
+            [:]
     /// 退路只走一回。
     private var stoodIn = false
     /// 听到的每一台广播里厂商数据的摘要：连上哪一台，就把那一台的报出去。只在 `queue` 上读写。
@@ -108,9 +109,7 @@ public final class BluetoothCarLinkCentral: NSObject, BluetoothCarLink, @uncheck
     private var number = 0
     private var notifying: CBCharacteristic?
     private var writing: CBCharacteristic?
-    private var pendingWrite: (@Sendable (Bool) -> Void)?
-    /// 不带应答的那种写，系统说现在写不了时先放着的那一块。
-    private var heldChunk: Data?
+    private var writes = BluetoothLinkWrites()
 
     /// - seconds: 听多久；这么久没有像车机的就收场。
     /// - carServices: 除了认得的那几个，广播了这些服务标识的也算像车机；连上之后要找的服务除了认得的那一个
@@ -174,18 +173,17 @@ public final class BluetoothCarLinkCentral: NSObject, BluetoothCarLink, @uncheck
 
     public func write(_ chunk: Data, done: @escaping @Sendable (Bool) -> Void) {
         queue.async { [self] in
-            guard stage == .open, let peripheral, let writing, pendingWrite == nil,
+            guard stage == .open, let peripheral, let writing, !writes.busy,
                 !chunk.isEmpty, chunk.count <= Self.chunkLimit
             else { return done(false) }
             if writing.properties.contains(.write) {
-                pendingWrite = done
+                writes.wait(for: peripheral, on: writing, done: done)
                 peripheral.writeValue(chunk, for: writing, type: .withResponse)
             } else if peripheral.canSendWriteWithoutResponse {
                 peripheral.writeValue(chunk, for: writing, type: .withoutResponse)
                 done(true)
             } else {
-                pendingWrite = done
-                heldChunk = chunk
+                writes.wait(for: peripheral, on: writing, held: chunk, done: done)
             }
         }
     }
@@ -254,7 +252,7 @@ public final class BluetoothCarLinkCentral: NSObject, BluetoothCarLink, @uncheck
         candidates[key] = stranger.peripheral
         picker.saw(
             key: key, looksLikeCar: true, advertisesService: stranger.advertisesService,
-            connectable: stranger.connectable)
+            connectable: stranger.connectable, at: stranger.heardAt)
         connectIfPicked()
         return stage == .connecting
     }
@@ -307,7 +305,7 @@ public final class BluetoothCarLinkCentral: NSObject, BluetoothCarLink, @uncheck
         peripheral = nil
         key = nil
         listenLeft = max(listenLeft, Self.minimumResume)
-        picker.resumed(at: now())
+        picker.resumed(at: now(), repeatsAdvertisements: !listensInBackground)
         resumeListening(central)
     }
 
@@ -328,9 +326,7 @@ public final class BluetoothCarLinkCentral: NSObject, BluetoothCarLink, @uncheck
         // 连着车机、通道没建成的那三种：蓝牙连接先不断，报 `failed`，等拿着它的那一方来断。
         if tells, peripheral != nil, was == .settingUp || was == .open, ending.leavesTheConnectionUp {
             enter(.failed)
-            let waiting = pendingWrite
-            pendingWrite = nil
-            heldChunk = nil
+            let waiting = writes.clear()
             events(.failed(ending))
             waiting?(false)
             expire(after: Self.failedLinger) { [weak self] in self?.end(.closed, tells: false) }
@@ -345,9 +341,7 @@ public final class BluetoothCarLinkCentral: NSObject, BluetoothCarLink, @uncheck
             central?.cancelPeripheralConnection(peripheral)
         }
         if was != .idle, was != .waitingForPower { log.finished() }
-        let waiting = pendingWrite
-        pendingWrite = nil
-        heldChunk = nil
+        let waiting = writes.clear()
         notifying = nil
         writing = nil
         peripheral = nil
@@ -389,6 +383,7 @@ extension BluetoothCarLinkCentral: CBCentralManagerDelegate {
         rssi signal: NSNumber
     ) {
         guard stage == .listening else { return }
+        let heardAt = now()
         let advertised = advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID] ?? []
         let connectable = (advertisementData[CBAdvertisementDataIsConnectable] as? NSNumber)?.boolValue
         let manufacturer = advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data
@@ -419,7 +414,7 @@ extension BluetoothCarLinkCentral: CBCentralManagerDelegate {
                     let before = strangers[key]
                     strangers[key] = (
                         peripheral, judged.advertisesCarService || before?.advertisesService == true,
-                        connectable ?? before?.connectable
+                        connectable ?? before?.connectable, heardAt
                     )
                 }
                 return
@@ -432,7 +427,7 @@ extension BluetoothCarLinkCentral: CBCentralManagerDelegate {
         // 点了名、走到这里的就是对上了记号的那一台：没连上过几回也照连（`BluetoothCarPicker.Memory`）。
         picker.saw(
             key: key, looksLikeCar: judged.looksLikeCar, advertisesService: judged.advertisesCarService,
-            connectable: connectable, known: named != nil)
+            connectable: connectable, known: named != nil, at: heardAt)
         connectIfPicked()
     }
 
@@ -559,20 +554,19 @@ extension BluetoothCarLinkCentral: CBPeripheralDelegate {
     public func peripheral(
         _ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: (any Error)?
     ) {
-        guard characteristic === writing, heldChunk == nil, let done = pendingWrite else { return }
+        guard stage == .open, writes.expectsReply(from: peripheral, on: characteristic) else { return }
         // 写被拒是因为对面要求先配对：整条通道按「要配对」收场（收场时那一块照样回「没写成」）。
         if Self.asksForPairing(error) { return fail(.pairingRequired, error: error) }
-        pendingWrite = nil
+        guard let done = writes.clear() else { return }
         if let error { log.linkEnded(number: number, ending: "writeRefused", error: Self.word(error)) }
         done(error == nil)
     }
 
     public func peripheralIsReady(toSendWriteWithoutResponse peripheral: CBPeripheral) {
-        guard stage == .open, let writing, let chunk = heldChunk, let done = pendingWrite else { return }
-        heldChunk = nil
-        pendingWrite = nil
-        peripheral.writeValue(chunk, for: writing, type: .withoutResponse)
-        done(true)
+        guard stage == .open, let writing, let ready = writes.takeReady(from: peripheral, on: writing)
+        else { return }
+        peripheral.writeValue(ready.chunk, for: writing, type: .withoutResponse)
+        ready.done(true)
     }
 }
 #endif

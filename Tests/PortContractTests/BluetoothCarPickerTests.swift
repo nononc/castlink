@@ -82,6 +82,63 @@ final class BluetoothCarPickerTests: XCTestCase {
         XCTAssertNil(picker.pick(at: at(9000)))
     }
 
+    private func afterTryingTheService(_ known: Bool = false) -> BluetoothCarPicker {
+        let memory = BluetoothCarPicker.Memory()
+        var picker = picker(memory)
+        picker.saw(key: "B", looksLikeCar: true, advertisesService: false, connectable: true, known: known)
+        XCTAssertNil(picker.pick(at: start))
+        picker.saw(key: "A", looksLikeCar: true, advertisesService: true, connectable: true)
+        XCTAssertEqual(picker.pick(at: at(100)), "A")
+        memory.lacksService("A")
+        picker.resumed(at: at(25_000))
+        return picker
+    }
+
+    func testResumingAfterALongPauseDoesNotPromoteAnOldNameWithoutANewSighting() {
+        var picker = afterTryingTheService()
+        XCTAssertFalse(picker.hasNameOnlyWaiting(at: at(25_010)))
+        XCTAssertNil(picker.pick(at: at(27_050)), "没再听到 B：仅仅经过让先期不是它还在的证据")
+        picker.saw(key: "B", looksLikeCar: false, advertisesService: false, connectable: true)
+        XCTAssertEqual(picker.pick(at: at(27_100)), "B", "新广播不用重报名字")
+    }
+
+    func testHearingTheNameAgainStillHonorsAvailabilityAndServicePriority() {
+        var picker = afterTryingTheService()
+        picker.saw(key: "B", looksLikeCar: true, advertisesService: false, connectable: false)
+        XCTAssertFalse(picker.hasNameOnlyWaiting(at: at(25_100)))
+        picker.saw(key: "B", looksLikeCar: false, advertisesService: true, connectable: nil)
+        XCTAssertNil(picker.pick(at: at(25_200)))
+        picker.saw(key: "B", looksLikeCar: false, advertisesService: false, connectable: true)
+        XCTAssertEqual(picker.pick(at: at(25_300)), "B", "服务后到、又可连，不必等让先期")
+        var named = afterTryingTheService(true)
+        XCTAssertTrue(named.hasNameOnlyWaiting(at: at(25_100)))
+        XCTAssertEqual(named.pick(at: at(27_050)), "B", "点名且对上记号的不是陌生弱候选")
+    }
+
+    func testCompletingOldDetailsDoesNotCountAsHearingTheRadioAgain() {
+        var picker = afterTryingTheService()
+        picker.saw(key: "B", looksLikeCar: true, advertisesService: false, connectable: true, at: at(50))
+        XCTAssertNil(picker.pick(at: at(27_050)))
+        picker.saw(
+            key: "B", looksLikeCar: false, advertisesService: false, connectable: false, at: at(27_100))
+        picker.saw(key: "B", looksLikeCar: true, advertisesService: false, connectable: true, at: at(60))
+        XCTAssertNil(picker.pick(at: at(27_150)), "旧包后处理不能覆盖最新的不可连")
+        picker.saw(key: "B", looksLikeCar: false, advertisesService: false, connectable: true, at: at(27_200))
+        XCTAssertEqual(picker.pick(at: at(27_210)), "B")
+    }
+
+    func testBackgroundWithoutRepeatedAdvertisementsAndShortPausesKeepTheCandidate() {
+        for (resumed, repeats) in [(25_000, false), (650, true)] {
+            var picker = picker()
+            picker.saw(key: "B", looksLikeCar: true, advertisesService: false, connectable: true, at: start)
+            picker.saw(key: "A", looksLikeCar: false, advertisesService: true, connectable: true, at: at(50))
+            XCTAssertEqual(picker.pick(at: at(100)), "A")
+            picker.resumed(at: at(Int64(resumed)), repeatsAdvertisements: repeats)
+            XCTAssertTrue(picker.hasNameOnlyWaiting(at: at(Int64(resumed + 100))))
+            XCTAssertEqual(picker.pick(at: picker.graceEnds), "B")
+        }
+    }
+
     /// 回头接着听：只凭名字像的那一段重新让。
     func testTheGraceStartsOverWhenListeningResumes() {
         var picker = picker()

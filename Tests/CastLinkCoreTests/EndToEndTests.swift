@@ -381,7 +381,8 @@ final class EndToEndTests: XCTestCase {
     func testEasyConnReverseFlowWithAvccConversion() async throws {
         let fabric = InMemoryFabric()
         let env = RuntimeEnv(clock: VirtualClock(), random: DeterministicRandom(), fabric: fabric)
-        let car = VirtualEasyConnCar(width: 1280, height: 720, fps: 30, pullCount: 4)
+        let car = VirtualEasyConnCar(
+            width: 1280, height: 720, fps: 30, pullCount: 4, enforceFirstFrameCheck: true)
         car.start(env: env)
 
         let sink = EasyConnReverseSink()
@@ -389,48 +390,61 @@ final class EndToEndTests: XCTestCase {
         for await p in sink.discover(env: env) { peers.append(p) }
         let session = try await sink.connect(to: try XCTUnwrap(peers.first), env: env)
 
+        // 独立拼出 avcC 的长度前缀。第一帧含三段（SPS、PPS、IDR），其余是增量帧。
+        let sps = SyntheticH264.sps(displayWidth: 1280, displayHeight: 720)
+        var expected: [Data] = []
         for i in 0..<4 {
-            // 模拟编码器的 avcC 输出（4 字节长度前缀 + NAL），转 Annex-B 再送。
-            let nal = Data([0x65, UInt8(i), 0xAA])
-            let avcc = Data([0, 0, 0, UInt8(nal.count)]) + nal
+            let nals =
+                i == 0
+                ? [sps, SyntheticH264.pps, SyntheticH264.idrHeader + Data([0, 0xAA])]
+                : [Data([0x41, 0x9A, UInt8(i), 0xAA])]
+            let avcc = nals.reduce(into: Data()) { $0 += Data([0, 0, 0, UInt8($1.count)]) + $1 }
+            expected.append(nals.reduce(into: Data()) { $0 += SyntheticH264.startCode + $1 })
             let annexB = try AnnexB.avccToAnnexB(avcc)
             try await session.send(
                 .video(VideoFrame(codec: .h264, annexB: annexB, ptsNanos: 0, keyframe: i == 0)))
         }
-        try await waitUntil { await car.recorder.videoCount() == 4 }
-        let got = await car.recorder.videoCount()
-        XCTAssertEqual(got, 4, "avcC→AnnexB 转换后应拉到 4 帧")
+        try await waitUntil("车机收到转换后的四帧") { await car.recorder.videoCount() == 4 }
+        let got = await car.recorder.frames.compactMap { frame -> Data? in
+            guard case .video(let video) = frame else { return nil }
+            return video.annexB
+        }
+        XCTAssertEqual(got, expected, "四帧的每个长度前缀都换成起始码，单元内容和先后不变")
         await session.teardown()
     }
 
     /// 长稳 soak：持续投 300 帧（每 30 帧一个关键帧），车机全部按序收到且字节一致。
-    /// 覆盖 PullQueue 背压、Fubs264 编解码在长会话下的状态正确性。
+    /// 覆盖 PullQueue 背压与 Annex-B 拉帧在长会话下的状态正确性。
     func testEasyConnReverseSoak() async throws {
         let fabric = InMemoryFabric()
         let env = RuntimeEnv(clock: VirtualClock(), random: DeterministicRandom(), fabric: fabric)
         let total = 300
-        let car = VirtualEasyConnCar(width: 1280, height: 720, fps: 30, pullCount: total)
+        let car = VirtualEasyConnCar(
+            width: 1280, height: 720, fps: 30, pullCount: total, enforceFirstFrameCheck: true)
         car.start(env: env)
         let sink = EasyConnReverseSink()
         var peers: [DiscoveredPeer] = []
         for await p in sink.discover(env: env) { peers.append(p) }
         let session = try await sink.connect(to: try XCTUnwrap(peers.first), env: env)
 
-        let sps = Data([0x67, 0x42, 0x00, 0x1F, 0xAB])
-        let pps = Data([0x68, 0xCE, 0x3C, 0x80])
-        let startCode = Data([0, 0, 0, 1])
         var expected: [Data] = []
         for i in 0..<total {
             let keyframe = i % 30 == 0
-            var annexB = Data()
-            if keyframe { annexB += startCode + sps + startCode + pps }
-            annexB += startCode + Data([keyframe ? 0x65 : 0x41, UInt8(i & 0xFF), UInt8(i >> 8)])
+            let mark = Data([UInt8(i & 0xFF), UInt8(i >> 8)])
+            let annexB =
+                keyframe
+                ? SyntheticH264.keyframe(displayWidth: 1280, displayHeight: 720, payload: mark)
+                : SyntheticH264.startCode + Data([0x41, 0x9A]) + mark
             expected.append(annexB)
             try await session.send(
                 .video(VideoFrame(codec: .h264, annexB: annexB, ptsNanos: 0, keyframe: keyframe)))
             // 供给与拉取交错，避免背压清队（soak 验证的是长会话稳定而非丢帧策略）。
             if i % 4 == 3 { await Task.yield() }
-            while await car.recorder.videoCount() < i - 4 { await Task.yield() }
+            if i > 4 {
+                try await waitUntil("长流已送 \(i + 1) 帧，车机至少收到 \(i - 4) 帧", timeoutSeconds: 10) {
+                    await car.recorder.videoCount() >= i - 4
+                }
+            }
         }
         try await waitUntil("车机收齐 \(total) 帧") { await car.recorder.videoCount() == total }
         let frames = await car.recorder.frames.compactMap { frame -> VideoFrame? in

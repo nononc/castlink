@@ -213,7 +213,7 @@ public final class SyntheticVideoEncoder: VideoEncoder, @unchecked Sendable {
             if keyframe {
                 return SyntheticH264.keyframe(
                     displayWidth: configuration.width, displayHeight: configuration.height,
-                    payload: Data([0x88]) + tagBytes(tag), maxReorderFrames: 0,
+                    payload: tagBytes(tag), maxReorderFrames: 0,
                     colour: .matching(configuration.colorMatrix), profile: configuration.h264Profile)
             }
             return startCode + Data([0x41, 0x9A]) + tagBytes(tag)

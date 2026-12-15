@@ -9,6 +9,8 @@ public enum SyntheticH264 {
     public static let startCode = Data([0, 0, 0, 1])
     /// 一条常见的 Baseline PPS（内容与尺寸无关）。
     public static let pps = Data([0x68, 0xCE, 0x3C, 0x80])
+    /// NAL 5、首宏块 0、I 片、引用 PPS 0。测试标记放在这些字段之后，不充当片头。
+    public static let idrHeader = Data([0x65, 0x88, 0x84])
 
     /// 显示尺寸为 `displayWidth × displayHeight` 的 SPS NAL（含 NAL 头 0x67）。
     ///
@@ -112,14 +114,14 @@ public enum SyntheticH264 {
 
     /// 一帧带参数集的关键帧（Annex-B）：SPS + PPS + 一个 IDR 片（`payload` 为片内容占位）。
     public static func keyframe(
-        displayWidth: Int, displayHeight: Int, payload: Data = Data([0x88, 0x84, 0x21]),
+        displayWidth: Int, displayHeight: Int, payload: Data = Data([0x21]),
         maxReorderFrames: Int? = nil, colour: ColourDescription? = nil, profile: H264Profile = .baseline
     ) -> Data {
         startCode
             + sps(
                 displayWidth: displayWidth, displayHeight: displayHeight, maxReorderFrames: maxReorderFrames,
                 colour: colour, profile: profile)
-            + startCode + pps + startCode + Data([0x65]) + payload
+            + startCode + pps + startCode + idrHeader + payload
     }
 
     /// 加防竞争字节：载荷里出现 `00 00` 后跟 ≤ 3 的字节时插入 `03`。

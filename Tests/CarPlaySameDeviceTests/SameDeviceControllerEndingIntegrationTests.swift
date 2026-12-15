@@ -1154,6 +1154,70 @@ final class SameDeviceControllerEndingIntegrationTests: XCTestCase {
         await controller.stopCasting()
     }
 
+    func testTheFirstDeclarationFromTheEarlySameDeviceSourceUsesTheLocatedScreen() async throws {
+        let clock = VirtualClock()
+        let fabric = InMemoryFabric()
+        let notes = IntegrationNoteRecorder()
+        let link = VirtualConnectivityMonitor(initial: .down)
+        let accessory = CarPlayCrypto.generateEd25519()
+        let controllerKey = CarPlayCrypto.generateEd25519()
+        let controllerID = Data("early-screen".utf8)
+        let config = CarPlaySameDeviceConfig(
+            deviceName: "CastLink-Early", accessoryLTSK: accessory.privateKey,
+            accessoryLTPK: accessory.publicKey, knownControllers: [controllerID: controllerKey.publicKey])
+        let runtime = RuntimeEnv(
+            clock: clock, random: DeterministicRandom(), fabric: fabric, connectivity: link, notes: notes)
+        let sink = IntegrationStubSink(
+            negotiated: NegotiatedFormat(
+                width: 1904, height: 672, fps: 60, videoCodec: .h264, hasAudio: false))
+        let option = SourceOption(id: SourceID("carplay.same-device")) {
+            CarPlaySameDeviceSource.liveIAP2(
+                identityStore: IntegrationIdentityStore(), transport: IntegrationIAP2Host(mode: .normal),
+                signer: IntegrationAuthSigner(), localAddress: "127.0.0.1", clock: clock, config: config,
+                notes: notes)
+        }
+        let controller = CastController(
+            CastEnvironment(
+                runtime: runtime, sinks: [sink], sources: [option], store: InMemoryKeyValueStore()))
+        await controller.startDiscovery()
+        let found = await waitUntil { await !controller.snapshot.receivers.rows.isEmpty }
+        XCTAssertTrue(found)
+        let first = await controller.snapshot.receivers.rows.first
+        let row = try XCTUnwrap(first)
+        await controller.setInterfaceSize(.dotsPerInch(160), for: row.peer)
+        await controller.cast(to: row)
+        let ready = await waitUntil {
+            notes.snapshot().contains { $0.topic == "carplay.same_device.started" }
+        }
+        XCTAssertTrue(ready)
+        let before = try XCTUnwrap(notes.snapshot().last { $0.topic == "cast.interface.size" })
+        link.set(.up)
+        let attached = await waitUntil {
+            let all = notes.snapshot()
+            guard let result = all.last(where: { $0.topic == "cast.source.attach" }) else { return false }
+            return result["outcome"] == "joined"
+                || all.filter { $0.topic == "carplay.same_device.started" }.count == 2
+        }
+        XCTAssertTrue(attached)
+        let phone = StreamingCarPlayPhone(
+            controllerID: controllerID, controllerLTSK: controllerKey.privateKey,
+            accessoryLTPK: accessory.publicKey, streamConnectionID: 1)
+        try await phone.connect(
+            env: runtime, host: "carplay-receiver",
+            sps: SyntheticH264.sps(displayWidth: 1904, displayHeight: 672),
+            pps: SyntheticH264.pps
+        ) { _ in }
+        let display = try XCTUnwrap(notes.snapshot().last { $0.topic == "carplay.receiver.display" })
+        let finalSize = try XCTUnwrap(notes.snapshot().last { $0.topic == "cast.interface.size" })
+        XCTAssertEqual(display["pixels"], "1904x672")
+        XCTAssertEqual(display["widthMM"], finalSize["mm"])
+        XCTAssertNotEqual(before["mm"], finalSize["mm"], "两种像素对应的毫米不同，不能用早先的那一份")
+        XCTAssertEqual(notes.snapshot().filter { $0.topic == "carplay.same_device.started" }.count, 1)
+        XCTAssertEqual(notes.snapshot().last { $0.topic == "cast.source.attach" }?["outcome"], "joined")
+        await phone.close()
+        await controller.stopCasting()
+    }
+
     func testControllerInterfaceSizeFlowsViaUseDisplayAndRespectsExplicitOverride() async throws {
         // 1. 控制器通过 setInterfaceSize(.physicalWidth(millimeters: 318)) → SizedSource → useDisplay(_:) → CarPlayLoopbackSource。
         do {
@@ -2195,6 +2259,9 @@ private final class IntegrationStubSink: ProjectionSink, @unchecked Sendable {
     private var videoFrames = 0
     private var connects = 0
     private var activeSession: IntegrationStubSession?
+    private let negotiated: NegotiatedFormat
+
+    init(negotiated: NegotiatedFormat = .hd1080p30) { self.negotiated = negotiated }
 
     func videoFrameCount() -> Int { lock.withLock { videoFrames } }
     func connectCount() -> Int { lock.withLock { connects } }
@@ -2213,7 +2280,7 @@ private final class IntegrationStubSink: ProjectionSink, @unchecked Sendable {
     }
 
     func connect(to peer: DiscoveredPeer, env: RuntimeEnv) async throws -> any SinkSession {
-        let session = IntegrationStubSession { [weak self] frame in
+        let session = IntegrationStubSession(negotiated: negotiated) { [weak self] frame in
             if case .video = frame {
                 self?.lock.withLock { self?.videoFrames += 1 }
             }
@@ -2227,7 +2294,7 @@ private final class IntegrationStubSink: ProjectionSink, @unchecked Sendable {
 }
 
 private final class IntegrationStubSession: SinkSession, @unchecked Sendable {
-    let negotiated = NegotiatedFormat.hd1080p30
+    let negotiated: NegotiatedFormat
     let inputEvents: AsyncStream<InputEvent>
     private let cont: AsyncStream<InputEvent>.Continuation
     private let onFrame: @Sendable (MediaFrame) -> Void
@@ -2235,7 +2302,11 @@ private final class IntegrationStubSession: SinkSession, @unchecked Sendable {
     private let lock = NSLock()
     private var isDropped = false
 
-    init(onFrame: @escaping @Sendable (MediaFrame) -> Void = { _ in }) {
+    init(
+        negotiated: NegotiatedFormat = .hd1080p30,
+        onFrame: @escaping @Sendable (MediaFrame) -> Void = { _ in }
+    ) {
+        self.negotiated = negotiated
         var c: AsyncStream<InputEvent>.Continuation!
         inputEvents = AsyncStream { c = $0 }
         cont = c

@@ -59,4 +59,14 @@ public enum EasyConnCarStatus {
     public static func encode(_ status: RunStatus) -> Data {
         Data(#"{"runStatus":\#(status.rawValue)}"#.utf8)
     }
+
+    /// 车端自己发起的开关事件。通知可能早于录音请求；不是授权、开录成功或收到 PCM 的证明。
+    public enum MicrophoneSwitch: Int, Sendable { case on = 4160, off = 4161 }
+
+    public static func microphoneSwitch(in body: Data) -> MicrophoneSwitch? {
+        guard let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+            let value = object["micStatus"] as? Int
+        else { return nil }
+        return MicrophoneSwitch(rawValue: value)
+    }
 }

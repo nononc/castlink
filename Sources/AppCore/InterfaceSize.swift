@@ -168,6 +168,20 @@ struct SizedSource: ProjectionSource {
         return try await inner.start(prefer: prefer, env: env)
     }
 
+    /// 先起时只知道估值，手机还没接入时可以一次定下真实的画布。和中途换尺寸不同，
+    /// 这里不能分两步交毫米和像素：手机随时可能来问。
+    var initialScreenAdjustment: (@Sendable (NegotiatedFormat) async -> Bool)? {
+        guard let source = inner as? any InitialScreenAdjustable else { return nil }
+        return { format in
+            let resolution = resolve(choice, format.width, format.height)
+            guard await source.adjustInitialScreen(to: format, display: display(resolution)) else {
+                return false
+            }
+            note(resolution, for: format)
+            return true
+        }
+    }
+
     /// 中途换格式也是「知道了新像素」的一刻：先按新像素把毫米算好交给里面那个源，再让它换——它换得了的话，
     /// 报给手机的就是新像素对应的毫米，不是旧像素算的那个（不然画布和像素又对不上了）。换成了记一笔。
     /// 换不了的（车载界面现在就换不了；控制器会按新格式重新开始，那时 `start` 再交一次）不记。

@@ -143,7 +143,7 @@ public enum CarPlaySameDeviceMediaHooks {
     }
 }
 
-private final class UDPAudioChannelAdapter: CarPlayAudioChannel, Sendable {
+private final class UDPAudioChannelAdapter: CarPlayMicrophoneReporter, CarPlayBufferedPrompt {
     private let receiver: CarPlayUDPAudioReceiver
     let microphone: CarPlayMicrophoneFormat?
 
@@ -154,6 +154,10 @@ private final class UDPAudioChannelAdapter: CarPlayAudioChannel, Sendable {
 
     var dataPort: UInt16 { receiver.dataPort }
     var controlPort: UInt16 { receiver.controlPort }
+    var buffersPrompt: Bool {
+        CarPlayUDPAudioReceiver.buffersPrompt(
+            streamType: receiver.streamType, audioType: receiver.audioType, format: receiver.format)
+    }
 
     func start() async -> AsyncStream<AudioFrame> {
         await receiver.start()
@@ -166,6 +170,10 @@ private final class UDPAudioChannelAdapter: CarPlayAudioChannel, Sendable {
 
     func sendMicrophone(_ pcm: Data) async {
         await receiver.sendMicrophone(pcm)
+    }
+
+    func sendReportingDelivery(_ pcm: Data) async -> MicrophoneDelivery {
+        await receiver.sendReportingDelivery(pcm)
     }
 
     func setDecodingSuspended(_ suspended: Bool) async {

@@ -24,7 +24,6 @@ Sources/Sinks/BrowserReceiver/BrowserReceiverSink.swift: inputContinuation.yield
 Sources/Sinks/CarLifeSink/CarLifeSinkDiscovery.swift: round = Task { [weak self] in await self?.sendRound() }
 Sources/Sinks/CarLifeSink/SharedDatagramPort.swift: let task = Task {
 Sources/Sinks/CarLifeSink/SharedDatagramPort.swift: pump = Task { [weak self] in
-Sources/Sinks/EasyConnSink/EasyConnReverseSink.swift: inputContinuation.yield(.touch(TouchEvent(phase: .cancelled, point: point, pointerID: slot)))
-Sources/Sinks/EasyConnSink/EasyConnReverseSink.swift: inputContinuation.yield(.touch(event))
+Sources/Sinks/EasyConnSink/EasyConnReverseSink.swift: inputContinuation.yield(event)
 Tests/FaultInjectionTests/ScriptedCarPlayPhone.swift: ticker?.cancel()
 Tests/FaultInjectionTests/ScriptedCarPlayPhone.swift: ticker?.cancel()

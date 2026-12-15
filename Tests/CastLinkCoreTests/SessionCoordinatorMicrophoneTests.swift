@@ -39,7 +39,14 @@ private final class WishingSource: ProjectionSource, @unchecked Sendable {
     /// 此刻还有几处订着（会话没了之后不该有残留）。
     var liveSubscriptions: Int { wish.subscriberCount }
 
-    func want(_ sampleRate: Int) { wish.send(MicrophoneRequest(sampleRate: sampleRate)) }
+    func want(
+        _ sampleRate: Int, renewal: (id: Int, invokedAt: Instant)? = nil, withdrawn: OneShotSignal? = nil
+    ) {
+        var request = MicrophoneRequest(sampleRate: sampleRate)
+        request.renewal = renewal
+        request.withdrawn = withdrawn
+        wish.send(request)
+    }
     func release() { wish.send(nil) }
     /// 源不再报变化（最后说的那一句一直作数）。
     func stopReporting() { wish.finish() }
@@ -394,7 +401,7 @@ final class SessionCoordinatorMicrophoneTests: XCTestCase {
     }
 
     /// 「麦克风此刻有没有在往内容源送」（给人看的实时状态用，`SessionCoordinator.microphoneUplink`）：不转麦克风
-    /// 的一趟说不上（nil）；转的一趟一开始是没在送，内容源要了、接收端开录了是在送（带采样率），内容源不要了、
+    /// 的一趟说不上（nil）；转的一趟一开始是没在送，内容源要了、还没有样本时是等待数据（带采样率），内容源不要了、
     /// 会话没了都回到没在送；这一趟结束之后又说不上。
     func testTheUplinkStateFollowsTheRecording() async throws {
         let silent = Rig()
@@ -414,7 +421,7 @@ final class SessionCoordinatorMicrophoneTests: XCTestCase {
 
         rig.source.want(24000)
         let coordinator = rig.coordinator
-        try await waitUntil("开录了：在送") { await coordinator.microphoneUplink == .on(sampleRate: 24000) }
+        try await waitUntil("开录了：等待数据") { await coordinator.microphoneUplink == .on(sampleRate: 24000) }
         rig.source.release()
         try await waitUntil("内容源不要了：没在送") { await coordinator.microphoneUplink == .off }
 
@@ -428,6 +435,49 @@ final class SessionCoordinatorMicrophoneTests: XCTestCase {
         try await waitUntil("收工") { run.isFinished }
         uplink = await rig.coordinator.microphoneUplink
         XCTAssertNil(uplink, "这一趟结束了")
+    }
+
+    func testPartialSamplesHandoffAndWriteReceiptExpireAndDoNotCarryOverToTheNextRecording() async throws {
+        let rig = Rig()
+        let run = rig.run()
+        defer { run.cancel() }
+        try await rig.streamOneFrame(0)
+        let session = rig.sink.sessions[0]
+        let coordinator = rig.coordinator
+        rig.source.want(16000)
+        try await waitUntil("等样本") { await coordinator.microphoneUplink == .on(sampleRate: 16000) }
+        session.record(Data(count: 320))
+        try await waitUntil("只有 10 毫秒：有数据，尚未交出") {
+            await coordinator.microphoneUplink
+                == .receiving(sampleRate: 16000, level: .zero, delivery: .received)
+        }
+        XCTAssertTrue(rig.source.delivered.isEmpty)
+        session.record(Data(repeating: 0x20, count: 320))
+        try await waitUntil("凑够一块：已交给源，但没有出口回报") {
+            await coordinator.microphoneUplink
+                == .receiving(sampleRate: 16000, level: .audible, delivery: .handedOff)
+        }
+        let receipt = try XCTUnwrap(rig.source.delivered.first?.receipt)
+        for result: MicrophoneDelivery in [.buffered, .written, .failed] {
+            receipt.report(result)
+            let now = await coordinator.microphoneUplink
+            XCTAssertEqual(now, .receiving(sampleRate: 16000, level: .audible, delivery: result))
+        }
+        rig.clock.advance(by: .seconds(1))
+        let stale = await coordinator.microphoneUplink
+        XCTAssertEqual(stale, .on(sampleRate: 16000), "没新样本时不沿用上次电平和写入状态")
+        rig.source.release()
+        try await waitUntil("撤回") { await coordinator.microphoneUplink == .off }
+        rig.source.want(16000)
+        try await waitUntil("重新等样本") { await coordinator.microphoneUplink == .on(sampleRate: 16000) }
+        session.record(Data([8, 0]))
+        try await waitUntil("新的一次只有一个微弱样本") {
+            await coordinator.microphoneUplink
+                == .receiving(sampleRate: 16000, level: .faint, delivery: .received)
+        }
+        receipt.report(.written)
+        let next = await coordinator.microphoneUplink
+        XCTAssertEqual(next, .receiving(sampleRate: 16000, level: .faint, delivery: .received))
     }
 
     func testWithoutTheSwitchTheSourceIsNeverAskedAndNothingIsRecorded() async throws {
@@ -501,6 +551,94 @@ final class SessionCoordinatorMicrophoneTests: XCTestCase {
             rig.microphoneNotes, ["started rate=16000", "stopped rate=16000 chunks=3 why=released"])
         run.cancel()
         try await waitUntil("收工") { run.isFinished }
+    }
+
+    func testSameRateRenewalRequiresAnEmptyEndBeforeTheGestureAndIsConsumedOnce() async throws {
+        for hasSample in [false, true] {
+            let rig = Rig()
+            let run = rig.run()
+            defer { run.cancel() }
+            try await rig.streamOneFrame(0)
+            let session = rig.sink.sessions[0]
+            rig.source.want(16000)
+            try await waitUntil("开始第一次录音") { session.log == ["start 16000"] }
+            let early = rig.clock.now()
+            rig.clock.advance(by: .seconds(1))
+            if hasSample { session.record(Data(count: 2)) }  // 够一个采样，凑不够一块。
+            session.endRecording()
+            try await waitUntil("第一次录音自己结束") { rig.microphoneNotes.last == "finished rate=16000 chunks=0" }
+            rig.source.want(16000, renewal: (1, early))
+            let fresh = rig.clock.now()
+            rig.source.want(16000, renewal: (2, fresh))
+            if !hasSample {
+                try await waitUntil("只有无数据时才允许新动作再试") {
+                    session.log == ["start 16000", "stop", "start 16000"]
+                }
+                session.endRecording()
+                try await waitUntil("第二次也没给数据") { rig.microphoneNotes.last == "finished rate=16000 chunks=0" }
+                rig.source.want(16000, renewal: (2, fresh))
+            }
+            rig.source.release()
+            try await waitUntil("撤回已处理") {
+                rig.microphoneNotes.last == "stopped rate=16000 chunks=0 why=released"
+            }
+            XCTAssertEqual(
+                session.log,
+                hasSample ? ["start 16000", "stop"] : ["start 16000", "stop", "start 16000", "stop"])
+        }
+    }
+
+    func testAnEmptyEndCannotBeRestartedByChangingTheRateOrReplayingAnEarlierGesture() async throws {
+        let rig = Rig()
+        let run = rig.run()
+        defer { run.cancel() }
+        try await rig.streamOneFrame(0)
+        let session = rig.sink.sessions[0]
+        rig.source.want(24000)
+        try await waitUntil("确实开始了第一段") { session.log == ["start 24000"] }
+        let early = rig.clock.now()
+        rig.clock.advance(by: .milliseconds(2500))
+        session.endRecording()
+        try await waitUntil("接收端无数据结束") { rig.microphoneNotes.last == "finished rate=24000 chunks=0" }
+
+        // 没有撤回，只有声道的采样率变化或过早的动作。之后明确再要的 8 kHz 应只启动一次。
+        rig.source.want(16000)
+        rig.source.want(48000, renewal: (1, early))
+        rig.source.want(24000)
+        rig.source.want(8000, renewal: (2, rig.clock.now()))
+        try await waitUntil("新动作才允许重开") { session.log.last == "start 8000" }
+        XCTAssertEqual(session.log, ["start 24000", "stop", "start 8000"])
+        XCTAssertTrue(rig.microphoneNotes.contains("stopped rate=24000 chunks=0 why=renewed"))
+        session.endRecording()
+        try await waitUntil("第二段也没有样本") { rig.microphoneNotes.last == "finished rate=8000 chunks=0" }
+        rig.source.want(16000, renewal: (2, rig.clock.now()))
+        rig.source.release()
+        rig.source.want(32000)
+        try await waitUntil("撤回之后的新要求不受旧失败影响") { session.log.last == "start 32000" }
+        XCTAssertEqual(session.log, ["start 24000", "stop", "start 8000", "stop", "start 32000"])
+    }
+
+    func testWithdrawalWhileWaitingForPreviousStopPreventsANewStart() async throws {
+        let rig = Rig()
+        let run = rig.run()
+        defer { run.cancel() }
+        try await rig.streamOneFrame(0)
+        let session = rig.sink.sessions[0]
+        rig.source.want(16000)
+        try await waitUntil("开始录音") { session.log == ["start 16000"] }
+        session.endRecording()
+        try await waitUntil("无首包结束") { rig.microphoneNotes.last == "finished rate=16000 chunks=0" }
+        session.holdStops()
+        defer { session.releaseStops() }
+        let withdrawn = OneShotSignal()
+        rig.source.want(16000, renewal: (1, rig.clock.now()), withdrawn: withdrawn)
+        try await waitUntil("等待旧录音收尾") { session.log.last == "stop" }
+        withdrawn.fire()
+        rig.source.release()
+        session.releaseStops()
+        rig.source.want(49)  // 只作后续请求已取到的屏障，不足以开录。
+        try await waitUntil("排着的要求都处理完了") { rig.microphoneNotes.last == "unavailable rate=49" }
+        XCTAssertEqual(session.log, ["start 16000", "stop"])
     }
 
     /// 会话收尾会把录音流结束掉。看守任务这时要是还没醒过来（机器忙），转声音的任务不能把这当成「接收端

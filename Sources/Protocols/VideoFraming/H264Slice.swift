@@ -26,3 +26,35 @@ public enum H264SliceKind: Equatable, Sendable {
         }
     }
 }
+
+/// H.264 §7.3.2.1、§7.3.2.2、§7.3.3。只读带编号的头几个字段，不复制或解码整片。
+/// 同一幅 IDR 的每一片都应引用同一份 PPS，再由 PPS 找到实际使用的 SPS。
+package enum H264IDRReferences {
+    package static func requiredSequenceID(for units: some Sequence<Data>, pictures: [Data]) -> Int? {
+        var required: Int?
+        for nal in units where nal.first.map({ $0 & 0x1f == 5 }) == true {
+            var reader = RBSPBitReader(nalPayload: nal.dropFirst().prefix(16))
+            guard (try? reader.ue()) != nil, let type = try? reader.ue(), type <= 9,
+                type % 5 == 2 || type % 5 == 4,
+                let picture = try? reader.ue(), picture <= 255,
+                required == nil || required == picture
+            else { return nil }
+            required = picture
+        }
+        guard let required else { return nil }
+        // 同号参数集以最后交给解码器的为准。遇到读不出的引用，不能回头借一份更早的。
+        for pps in pictures.reversed() {
+            var reader = RBSPBitReader(nalPayload: pps.dropFirst().prefix(8))
+            guard let picture = try? reader.ue(), picture == required else { continue }
+            guard let sequence = try? reader.ue(), sequence <= 31 else { return nil }
+            return sequence
+        }
+        return nil
+    }
+
+    package static func sequenceID(of sps: Data) -> Int? {
+        var bits = RBSPBitReader(nalPayload: sps.dropFirst().prefix(12))
+        guard (try? bits.bits(24)) != nil, let id = try? bits.ue(), id <= 31 else { return nil }
+        return id
+    }
+}

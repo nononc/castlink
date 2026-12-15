@@ -23,8 +23,8 @@ final class AudioCapabilitySwitchesFullChainTests: XCTestCase {
     private static let carAddress = "192.168.43.77"
     private static let phoneAddress = "192.168.43.2"
     private let startCode = Data([0x00, 0x00, 0x00, 0x01])
-    private let sps = Data([0x67, 0x42, 0x00, 0x1F, 0xAB])
-    private let pps = Data([0x68, 0xCE, 0x3C, 0x80])
+    private let sps = SyntheticH264.sps(displayWidth: 1904, displayHeight: 672)
+    private let pps = SyntheticH264.pps
 
     /// 撤掉旧实验开关 `usePhoneMicForVoice` 后的升级兼容（改回去必红）：
     /// 旧版本存档里即便存着 `"usePhoneMicForVoice": "on"`，新版解码不崩、自动忽略该未知开关，
@@ -380,7 +380,7 @@ final class AudioCapabilitySwitchesFullChainTests: XCTestCase {
         let media = try await runtime.fabric.connect(
             to: TransportEndpoint("carplay-receiver:\(opened.dataPort)"))
         let mediaKey = VirtualCarPlayPhone.streamKey(secret: opened.secret, connectionID: 201)
-        let idr = startCode + Data([0x65, 0x88, 0x01])
+        let idr = startCode + SyntheticH264.idrHeader + Data([0x01])
         let delta = startCode + Data([0x41, 0x9A, 0x02])
         try await media.send(VirtualCarPlayPhone.configRecord(sps: sps, pps: pps))
         try await media.send(try VirtualCarPlayPhone.sealedRecord(idr, counter: 0, key: mediaKey))

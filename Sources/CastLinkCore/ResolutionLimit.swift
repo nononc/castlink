@@ -31,6 +31,13 @@ public protocol ResolutionLimitable: ProjectionSink {
     func limitingResolution(maxWidth: Int, maxHeight: Int) -> any ProjectionSink
 }
 
+/// 尺寸由对端指定、但先起时可以把估值规整到协议允许的范围。只给无网先起用，不改变正式协商。
+public protocol InitialStreamSizing: ProjectionSink {
+    func tentativeStreamSize(
+        estimate: NegotiatedFormat, previous: (width: Int, height: Int)?
+    ) -> (width: Int, height: Int)
+}
+
 /// 画面尺寸可由上层指定的接收端（车机浏览器跟屏出流时，按该听的那位观众窗口屏幕像素经规整后出流）。
 ///
 /// 上层在知道该是多大之后（观众报了自己的屏幕、上层按内容源画得了的像素规整过）拿它造一份「从这个像素起步」

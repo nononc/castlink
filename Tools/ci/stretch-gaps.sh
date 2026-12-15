@@ -47,6 +47,11 @@ if [ -z "$filter" ]; then
 fi
 mkdir -p "$out/bin"
 cp "$products/$target-test-runner" "$products/$target.so" "$out/bin/" || exit 2
+# Bundle.module 从测试副本旁边取资源（包括 CarPlay 主屏图标），缺包时会直接退出。
+for bundle in "$products"/CastLink_*.bundle; do
+    [ -d "$bundle" ] || continue
+    cp -R "$bundle" "$out/bin/" || exit 2
+done
 runner="$out/bin/$target-test-runner"
 : > "$out/summary.txt"
 unset LD_LIBRARY_PATH

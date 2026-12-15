@@ -477,8 +477,7 @@ final class CastControllerLiveStatsTests: XCTestCase {
         await rig.controller.stopCasting()
     }
 
-    /// 声音：状态和快照里的是同一个；内容源交出过声音的每一路各一条（格式是最近一包的），最近一秒有数据才算
-    /// 在出声。
+    /// 声音：状态和快照里的是同一个；最近一秒有数据与其中测到的电平分开报告。
     func testEachAudioLaneShowsItsFormatAndWhetherItIsFlowing() async throws {
         let rig = Rig()
         try await rig.castUntilPicture()
@@ -513,7 +512,8 @@ final class CastControllerLiveStatsTests: XCTestCase {
             later.audio.lanes,
             [
                 LiveStats.AudioLane(
-                    lane: .main, encoding: .pcm, sampleRate: 48000, channels: 2, flowing: true),
+                    lane: .main, encoding: .pcm, sampleRate: 48000, channels: 2, flowing: true,
+                    level: .audible),
                 LiveStats.AudioLane(
                     lane: .alternate, encoding: .aac, sampleRate: 24000, channels: 2, flowing: false),
             ], "主声音 1 毫秒前刚来过；另一路正好满一秒")
@@ -522,7 +522,7 @@ final class CastControllerLiveStatsTests: XCTestCase {
         await rig.controller.stopCasting()
     }
 
-    /// 麦克风：这一次投屏转麦克风的话，内容源没要是「没在送」，要了、接收端开录了是「在送」带采样率。
+    /// 麦克风：内容源没要是「没在送」，要了但还没有样本是「等待数据」带采样率。
     func testTheMicrophoneShowsWhetherItIsBeingRelayed() async throws {
         let rig = Rig(relaysMicrophone: true)
         try await rig.castUntilPicture()
@@ -530,12 +530,12 @@ final class CastControllerLiveStatsTests: XCTestCase {
         try await waitUntil("头一份") { watcher.latest != nil }
         XCTAssertEqual(watcher.latest?.audio.microphone, .off, "内容源还没说要")
 
-        // 内容源要麦克风 → 编排器叫接收端开录 → 之后的那一份里是「在送」。先等接收端真的被叫到开录（那是另外
+        // 内容源要麦克风 → 编排器叫接收端开录 → 之后的那一份里是「等待数据」。先等接收端真的被叫到开录（那是另外
         // 几个任务转出来的，和钟无关），再一份一份等：不然钟拨得比它们转得快，出多少份都还是「没在送」。
         let (clock, session) = (rig.clock, try XCTUnwrap(rig.sink.sessions.last))
         rig.source.wantMicrophone(16000)
         try await waitUntil("接收端被叫到开录") { session.microphoneStarts == 1 }
-        try await watcher.next(on: clock, "开录了：在送") { $0.audio.microphone == .on(sampleRate: 16000) }
+        try await watcher.next(on: clock, "已要求开录：等待数据") { $0.audio.microphone == .on(sampleRate: 16000) }
         rig.source.wantMicrophone(nil)
         try await waitUntil("接收端被叫到停录") { session.microphoneStops == 1 }
         try await watcher.next(on: clock, "内容源不要了：没在送") { $0.audio.microphone == .off }

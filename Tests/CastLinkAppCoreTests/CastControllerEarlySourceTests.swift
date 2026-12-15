@@ -229,8 +229,27 @@ final class CastControllerEarlySourceTests: XCTestCase {
         await rig.controller.stopCasting()
     }
 
-    /// 「分辨率上限」改了之后记着的格式不作数：下一次不先起（不然会按旧尺寸白起一通）。
-    func testChangingTheResolutionLimitForgetsTheRememberedFormats() async throws {
+    func testResolutionLimitOnlyInvalidatesReceiversThatAdoptIt() async {
+        let world = World(picturesLater: true)
+        let controller = world.controller()
+        let memory = ReceiverMemory(store: world.store)
+        let car = DiscoveredPeer(id: "car:10930", name: "车机", sinkID: world.sink.id, identity: "A")
+        let other = DiscoveredPeer(id: "car2:10930", name: "另一台", sinkID: world.sink.id, identity: "B")
+        let browser = DiscoveredPeer(id: "viewer", name: "可调", sinkID: SelfSizedSink.sinkID, identity: "A")
+        let ford = NegotiatedFormat(width: 1904, height: 672, fps: 60, videoCodec: .h264, hasAudio: true)
+        memory.rememberFormat(ford, of: car)
+        memory.rememberFormat(wide, of: other)
+        memory.rememberFormat(large, of: browser)
+        var settings = await controller.snapshot.settings
+        settings.resolution = .hd720
+        await controller.updateSettings(settings)
+        XCTAssertNil(memory.lastFormat(of: browser))
+        XCTAssertEqual(memory.lastFormat(of: car), ford)
+        XCTAssertEqual(memory.lastFormat(of: other), wide)
+    }
+
+    /// HeldSink 的尺寸由对端指定，它不实现 ResolutionLimitable。改别的协议的上限不影响这一次先起。
+    func testChangingTheResolutionLimitKeepsTheFormatDictatedByTheReceiver() async throws {
         let rig = Rig()
         try await rig.castOnceAndStop()
         var settings = await rig.controller.snapshot.settings
@@ -242,14 +261,13 @@ final class CastControllerEarlySourceTests: XCTestCase {
 
         settings.resolution = .hd720
         await rig.controller.updateSettings(settings)
-        XCTAssertNil(ReceiverMemory(store: rig.world.store).lastFormat(of: row.peer))
-
-        rig.sink.holdConnects()
-        await rig.controller.cast(to: row)
-        let sink = rig.sink
-        try await waitUntil("第二次：接收端那一头卡着") { sink.connectsBegun == 2 }
-        XCTAssertEqual(rig.world.captures.latestSource?.isStarted, false, "没有记着的格式，不先起")
+        XCTAssertEqual(ReceiverMemory(store: rig.world.store).lastFormat(of: row.peer), small)
+        try await rig.castAgainWithTheReceiverHeld()
+        XCTAssertEqual(rig.world.captures.latestSource?.startedFormat, small)
+        XCTAssertEqual(rig.notes("cast.source.early").last?["basis"], "remembered")
         rig.sink.releaseConnects()
+        try await waitUntil("接上先起的那一个") { rig.notes("cast.source.attach").count == 1 }
+        XCTAssertEqual(rig.notes("cast.source.attach").first?["outcome"], "joined")
         await rig.controller.stopCasting()
     }
 

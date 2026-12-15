@@ -118,7 +118,8 @@ actor AudioSender {
     private var declared: [EasyConnAudio.AudioType: Format] = [:]
     /// 和某种类型当前声明的格式不一样、先扣着没发的帧（见 `deliver`）。
     private var waitingToSwitch: [EasyConnAudio.AudioType: [AudioFrame]] = [:]
-    private var promptPCM = PromptPCM()
+    /// 同一播报轨可能同时来自主流上的提醒和另一路提示。每个来源分别保留跨包插值和分数采样。
+    private var promptPCM: [AudioFrame.Lane: PromptPCM] = [:]
     private var convertedPrompts = 0
     private var rejectedPrompts = 0
     /// 因为两路抢同一种类型丢过帧的类型：每次接上业务通道，每种类型只记一笔。
@@ -153,6 +154,32 @@ actor AudioSender {
         func left(at now: Int64) -> Int64 { sentNanos - (now - startedAt) }
     }
     private var playout: [EasyConnAudio.AudioType: Playout] = [:]
+    /// 停止已发，但按实时播放连已经交出去的样本都还放不完。只记格式和时间，不扣下一句、不延后停止。
+    private var drainingPrompt: (format: Format, playing: Playout)?
+
+    /// 同一轨下各原始来源交来的 PCM 时长与到达跨度。交错不代表在车上同时出声，不比较两条流的 PTS。
+    private struct Sources {
+        var millis: [AudioFrame.Lane: Double] = [:]
+        var firstAt: Int64?
+        var spanMillis = 0.0
+        var last: AudioFrame.Lane?
+        var switches = 0
+
+        mutating func count(_ frame: AudioFrame, at now: Int64) {
+            guard frame.sampleRate > 0, frame.channels > 0 else { return }
+            let samples = frame.payload.count / 2 / frame.channels
+            guard samples > 0 else { return }
+            let length = Double(samples) * 1000 / Double(frame.sampleRate)
+            let source = frame.origin?.lane ?? frame.lane
+            if let last, source != last { switches += 1 }
+            last = source
+            millis[source, default: 0] += length
+            let begin = firstAt ?? now
+            firstAt = begin
+            spanMillis = max(spanMillis, Double(now - begin) / 1_000_000 + length)
+        }
+    }
+    private var sources: [EasyConnAudio.AudioType: Sources] = [:]
     /// 每种类型这条业务通道上因为队满丢了几包（`maxBacklog`）；其中上一包发出去之后丢的几包；记过几笔。
     private var dropped: [EasyConnAudio.AudioType: Int] = [:]
     private var droppedSinceSent: [EasyConnAudio.AudioType: Int] = [:]
@@ -239,20 +266,20 @@ actor AudioSender {
     ///   - cushion: 每种类型起播之前先垫多长的静音（见 `EasyConnAudioCushion`）。nil 不垫。
     ///   - quietAfterSilence: 一路声音连着这么久全是零就不再发它的全零包；nil 照发（见同名属性）。
     ///   - promptsWhileDisplaced: 被车机别的音源占着的时候，音乐以外的那几种还发不发（见同名属性）。
-    ///   - now: 读钟（纳秒）。只用来估车机那头放到哪了。
+    ///   - now: 读钟（纳秒）。没另给时用挂停止计时器的那只钟，不能让播放估算停在零点。
     ///   - clock: 挂「播报放完了」的定时器用（见 `promptEndsAfter`）。不给就不替手机发 AudioStop。
     ///   - onOutputChange: 声音情况每变一次调一次（见 `SinkAudioOutput`）。
     init(
         notes: (any DiagnosticNotes)? = nil, cushion: EasyConnAudioCushion? = nil,
         quietAfterSilence: TimeSpan? = nil, promptsWhileDisplaced: Bool = true,
-        now: @escaping @Sendable () -> Int64 = { 0 }, clock: (any TimeSource)? = nil,
+        now: (@Sendable () -> Int64)? = nil, clock: (any TimeSource)? = nil,
         onOutputChange: @escaping @Sendable (SinkAudioOutput) -> Void = { _ in }
     ) {
         self.notes = notes
         self.cushion = cushion
         self.quietAfterSilence = quietAfterSilence
         self.promptsWhileDisplaced = promptsWhileDisplaced
-        self.now = now
+        self.now = now ?? { clock?.now().nanos ?? 0 }
         self.clock = clock
         self.onOutputChange = onOutputChange
     }
@@ -421,6 +448,7 @@ actor AudioSender {
     func enqueue(_ frame: AudioFrame) {
         guard frame.encoding == .pcm else { return }
         let (type, at) = (Self.audioType(for: frame.lane), now())
+        if notes != nil { sources[type, default: Sources()].count(frame, at: at) }
         let loudness = Self.loudness(of: frame.payload)
         var tally = arrivals[type] ?? (0, 0, 0)
         tally.packets += 1
@@ -511,7 +539,19 @@ actor AudioSender {
                 totals.fields.append(.init("rejectedPCM", "\(rejectedPrompts)"))
             }
             notes?.record(totals)
+            if let sources = sources[type], sources.millis.count > 1 {
+                notes?.note(
+                    "easyconn.audio.sources",
+                    [
+                        "type": Self.name(type), "mainMs": String(format: "%.0f", sources.millis[.main] ?? 0),
+                        "alternateMs": String(format: "%.0f", sources.millis[.alternate] ?? 0),
+                        "mainHighMs": String(format: "%.0f", sources.millis[.mainHigh] ?? 0),
+                        "spanMs": String(format: "%.0f", sources.spanMillis),
+                        "switches": "\(sources.switches)",
+                    ])
+            }
         }
+        sources = [:]
         convertedPrompts = 0
         rejectedPrompts = 0
         paddings = [:]
@@ -558,7 +598,8 @@ actor AudioSender {
         droppedSinceSent.removeAll()
         declared.removeAll()
         waitingToSwitch.removeAll()
-        promptPCM = PromptPCM()
+        promptPCM.removeAll()
+        drainingPrompt = nil
         playout.removeAll()
         lastGapAt.removeAll()
         quietTimers.values.forEach { $0.cancel() }
@@ -592,10 +633,8 @@ actor AudioSender {
         // 全零够久、不再发的那几种（见 `quietAfterSilence`）：排着的发完了就停掉，忘掉声明。
         for type in EasyConnAudio.AudioType.allCases where silent.contains(type) && declared[type] != nil {
             guard !pending.contains(where: { Self.audioType(for: $0.lane) == type }) else { continue }
-            declared[type] = nil
+            endTrack(type)
             waitingToSwitch[type] = nil
-            if type == .tts { promptPCM = PromptPCM() }
-            playout[type] = nil
             ended[type] = nil
             quietTimers.removeValue(forKey: type)?.cancel()
             await stop([type], on: transport)
@@ -621,9 +660,7 @@ actor AudioSender {
             guard !pending.contains(where: { Self.audioType(for: $0.lane) == type }) else { continue }
             ended[type] = nil
             quietTimers.removeValue(forKey: type)?.cancel()
-            declared[type] = nil
-            if type == .tts { promptPCM = PromptPCM() }
-            playout[type] = nil
+            endTrack(type)
             await stop([type], on: transport)
             guard !Task.isCancelled else { return false }
             let count = (endings[type] ?? 0) + 1
@@ -633,6 +670,17 @@ actor AudioSender {
             }
         }
         return true
+    }
+
+    private func endTrack(_ type: EasyConnAudio.AudioType) {
+        let format = declared.removeValue(forKey: type)
+        let playing = playout.removeValue(forKey: type)
+        guard type == .tts else { return }
+        promptPCM.removeAll()
+        drainingPrompt = nil
+        if let format, let playing, playing.left(at: now()) > 0 {
+            drainingPrompt = (format, playing)
+        }
     }
 
     /// 告诉车机停掉这几种类型的播放器。传输坏了发不出去无妨。
@@ -658,11 +706,18 @@ actor AudioSender {
     /// 每一处等待（发 AudioStop、发 AudioStart）回来都先看这个写任务是不是已经被换掉了（换了一条业务通道，
     /// 或者收尾了）。被换掉的不再往下做：声明的账这时已经是新通道的，旧任务再记一笔「声明过了」，新通道上
     /// 这种类型就不会再声明，数据到了车机没有播放器接。
-    private func deliver(_ frame: AudioFrame, on transport: any Transport) async -> Bool {
+    private func deliver(_ incoming: AudioFrame, on transport: any Transport) async -> Bool {
         guard !Task.isCancelled else { return false }
         // 这一帧出队之后、发出去之前变成了「先不出声」：不发（返回 true，写任务接着等）。
-        let type = Self.audioType(for: frame.lane)
+        let type = Self.audioType(for: incoming.lane)
         guard !isHeld(type) else { return true }
+        let frame: AudioFrame
+        if type == .tts {
+            guard let prepared = preparePrompt(incoming) else { return true }
+            frame = prepared
+        } else {
+            frame = incoming
+        }
         let format = Format(frame)
         guard let current = declared[type] else {
             guard await declare(type, as: frame, on: transport) else { return false }
@@ -671,23 +726,10 @@ actor AudioSender {
             return await send(frame, as: type, on: transport)
         }
         if current == format {
-            if type == .tts { promptPCM = PromptPCM() }
             if let skipped = waitingToSwitch.removeValue(forKey: type), let first = skipped.first {
                 noteSkipping(type, first, playing: current)
             }
             return await send(frame, as: type, on: transport)
-        }
-        if type == .tts {
-            // Carbit 的 AudioStop 不是旧队列已排空的确认。立即停、开新格式，旧块可能被当成新格式播放。
-            guard let converted = promptPCM.convert(frame, to: current.sampleRate, channels: current.channels)
-            else {
-                rejectedPrompts += 1
-                noteSkipping(type, frame, playing: current)
-                return true
-            }
-            convertedPrompts += 1
-            guard !converted.payload.isEmpty else { return true }
-            return await send(converted, as: type, on: transport)
         }
         var waiting = waitingToSwitch[type] ?? []
         // 扣着的是第三种格式的：从这一帧重新数。
@@ -711,6 +753,35 @@ actor AudioSender {
             guard await send(held, as: type, on: transport) else { return false }
         }
         return true
+    }
+
+    /// 车端的停止应答不是队列排空证明。旧样本仍覆盖这一刻时，重新声明也沿用旧格式，
+    /// 只转换新样本；过了预计末尾的新句仍然用自己的格式。真实车端播放进度不可见。
+    private func preparePrompt(_ input: AudioFrame) -> AudioFrame? {
+        if let drainingPrompt, drainingPrompt.playing.left(at: now()) <= 0 { self.drainingPrompt = nil }
+        let origin = input.origin?.lane ?? input.lane
+        let prepared: AudioFrame
+        if let current = declared[.tts] ?? drainingPrompt?.format, current != Format(input) {
+            guard
+                let converted = promptPCM[origin, default: PromptPCM()].convert(
+                    input, to: current.sampleRate, channels: current.channels)
+            else {
+                rejectedPrompts += 1
+                noteSkipping(.tts, input, playing: current)
+                return nil
+            }
+            convertedPrompts += 1
+            guard !converted.payload.isEmpty else { return nil }
+            prepared = converted
+        } else {
+            promptPCM[origin] = nil
+            prepared = input
+        }
+        if let drainingPrompt {
+            playout[.tts] = drainingPrompt.playing
+            self.drainingPrompt = nil
+        }
+        return prepared
     }
 
     /// 向车机声明这种类型（AudioStart），格式照这一帧的。返回 false 表示传输已坏。
@@ -786,11 +857,17 @@ actor AudioSender {
     ///   「同一个节拍上来晚了」，而是这一路停了一下重新起的（切歌、很短的暂停），节拍从头算，车机里一点
     ///   余量都没有，之后每一批晚几毫秒就断几毫秒。这时垫。（头一次分不出是哪一种：看的只有到达时刻。）
     private func padding(before frame: AudioFrame, as type: EasyConnAudio.AudioType) -> [Data] {
-        guard let cushionNanos = cushion?.nanos(for: type), cushionNanos > 0 else { return [] }
-        let bytesPerFrame = 2 * max(1, frame.channels)
+        let cushionNanos = cushion?.nanos(for: type) ?? 0
+        guard cushionNanos > 0 || (type == .tts && clock != nil) else { return [] }
         let rate = Int64(max(1, frame.sampleRate))
-        let length = Int64(frame.payload.count / bytesPerFrame) * 1_000_000_000 / rate
+        let length = Int64(frame.payload.count / 2 / max(1, frame.channels)) * 1_000_000_000 / rate
         let at = now()
+        if cushionNanos <= 0 {
+            // 不垫静音也可能一次到一批很长的播报。只累计有效时长，不加静音、不记垫音次数。
+            let left = max(0, playout[type]?.left(at: at) ?? 0)
+            playout[type] = Playout(startedAt: at, sentNanos: left + length)
+            return []
+        }
         // 上一包发出去之后，这种类型因为队满丢过几包（链路卡住过）。
         let lost = droppedSinceSent.removeValue(forKey: type) ?? 0
         if lost > 0 {
@@ -857,6 +934,7 @@ actor AudioSender {
         }
         // 静音切成块发，一块和这一帧一样大；这一帧不到 20 毫秒的（用例里常见的几个字节）按 20 毫秒的量，
         // 免得切成几千块。再封顶 8 KB，正常声音包不会超过这个大小。
+        let bytesPerFrame = 2 * max(1, frame.channels)
         let silent = Int(rate * padNanos / 1_000_000_000) * bytesPerFrame
         let twentyMillis = Int(rate / 50) * bytesPerFrame
         let likeThisFrame = max(frame.payload.count / bytesPerFrame * bytesPerFrame, twentyMillis)

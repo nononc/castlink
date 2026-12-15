@@ -3,7 +3,7 @@ import CastLinkPorts
 import Foundation
 
 /// 正在投的这一次此刻的状态，给人看的：画面多大码率、多少帧；送出去多少幅、
-/// 我们自己丢了多少、积着多少；声音哪几路在出声。界面订着的时候每秒一份（`CastController.liveStats()`）。
+/// 我们自己丢了多少、积着多少；声音哪几路有数据和有效电平。界面订着的时候每秒一份（`CastController.liveStats()`）。
 ///
 /// 只给人看：控制器不拿这些数做任何判断。没有「丢包率」——连接是 TCP，网络上丢的我们看不见；这里的「丢」
 /// 是我们自己决定不送的画面。
@@ -60,16 +60,19 @@ public struct LiveStats: Sendable, Equatable {
         public var channels: Int
         /// 最近一秒里这一路有没有数据。
         public var flowing: Bool
+        /// 同一秒里测到的最高一档。没有完整 PCM 时未知，不能据此判断车机是否播出。
+        public var level: PCMLoudness?
 
         public init(
             lane: AudioFrame.Lane, encoding: AudioFrame.Encoding, sampleRate: Int, channels: Int,
-            flowing: Bool
+            flowing: Bool, level: PCMLoudness? = nil
         ) {
             self.lane = lane
             self.encoding = encoding
             self.sampleRate = sampleRate
             self.channels = channels
             self.flowing = flowing
+            self.level = level
         }
     }
 
@@ -119,10 +122,11 @@ final class AudioLaneMeter: @unchecked Sendable {
         var sampleRate: Int
         var channels: Int
         var at: Instant
+        var origin: AudioFrame.Origin?
+        var levels = PCMActivity()
     }
 
-    /// 一路声音这么久没有数据就算「没在出声」。
-    static let quietAfter: TimeSpan = .seconds(1)
+    static let quietAfter = PCMActivity.window
 
     private let lock = NSLock()
     private let clock: any TimeSource
@@ -133,10 +137,24 @@ final class AudioLaneMeter: @unchecked Sendable {
     }
 
     func record(_ frame: AudioFrame) {
+        guard !frame.payload.isEmpty else { return }
         let now = clock.now()
+        let alignedPCM =
+            frame.encoding == .pcm && frame.channels > 0
+            && frame.payload.count.isMultiple(of: 2)
+            && (frame.payload.count / 2).isMultiple(of: frame.channels)
+        let level = alignedPCM ? PCMLoudness.of(frame.payload) : nil
         lock.withLock {
-            seen[frame.lane] = Seen(
-                encoding: frame.encoding, sampleRate: frame.sampleRate, channels: frame.channels, at: now)
+            var next = Seen(
+                encoding: frame.encoding, sampleRate: frame.sampleRate, channels: frame.channels,
+                at: now, origin: frame.origin)
+            if let last = seen[frame.lane], last.origin === frame.origin, last.encoding == frame.encoding,
+                last.sampleRate == frame.sampleRate, last.channels == frame.channels
+            {
+                next.levels = last.levels
+            }
+            if let level { next.levels.record(level, at: now) }
+            seen[frame.lane] = next
         }
     }
 
@@ -148,7 +166,7 @@ final class AudioLaneMeter: @unchecked Sendable {
                 guard let last = seen[lane] else { return nil }
                 return LiveStats.AudioLane(
                     lane: lane, encoding: last.encoding, sampleRate: last.sampleRate, channels: last.channels,
-                    flowing: now.nanos - last.at.nanos < Self.quietAfter.nanos)
+                    flowing: now < last.at.adding(Self.quietAfter), level: last.levels.peak(at: now))
             }
         }
     }

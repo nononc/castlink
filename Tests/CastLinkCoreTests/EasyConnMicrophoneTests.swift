@@ -26,15 +26,18 @@ final class EasyConnMicrophoneTests: XCTestCase {
         ///   - askingAnyway: 宿造的时候给没给「车机说没有也照请」（测试台对照用的那一个）。
         init(
             packets: Int, packetBytes: Int? = nil, carSaysItHasAMicrophone: Bool? = nil,
-            askingAnyway: Bool = false
+            askingAnyway: Bool = false, clock: any TimeSource = VirtualClock(),
+            firstAudioLimit: TimeSpan? = EasyConnReverseSink.defaultMicrophoneFirstPacketTimeout
         ) {
-            sink = EasyConnReverseSink(asksForMicrophoneEvenIfTheCarSaysNone: askingAnyway)
+            sink = EasyConnReverseSink(
+                asksForMicrophoneEvenIfTheCarSaysNone: askingAnyway,
+                microphoneFirstPacketTimeout: firstAudioLimit)
             // 视频帧从不供给：车机一直在拉帧，会话一直活着。
             car = VirtualEasyConnCar(
                 pullCount: 1, microphonePackets: packets, microphonePacketBytes: packetBytes,
                 saysItHasAMicrophone: carSaysItHasAMicrophone)
             env = RuntimeEnv(
-                clock: VirtualClock(), random: DeterministicRandom(), fabric: InMemoryFabric(),
+                clock: clock, random: DeterministicRandom(), fabric: InMemoryFabric(),
                 connectivity: link, notes: notes)
             car.start(env: env)
         }
@@ -222,6 +225,298 @@ final class EasyConnMicrophoneTests: XCTestCase {
         let sampleHex = packets[0].prefix(8).map { String(format: "%02x", $0) }.joined()
         let allNotesText = rig.notes.notes.map { String(describing: $0) }.joined(separator: "\n")
         XCTAssertFalse(allNotesText.contains(sampleHex), "诊断记录不得含音频字节")
+        await session.teardown()
+    }
+
+    /// 模拟挂起后唤醒：读数已经到了，定时回调还排在后面，业务口先处理了一包。
+    private struct DelayedTimers: TimeSource {
+        let reading = VirtualClock()
+        let callbacks = VirtualClock()
+        func now() -> Instant { reading.now() }
+        func schedule(after: TimeSpan, _ work: @escaping @Sendable () -> Void) -> any CancelToken {
+            callbacks.schedule(after: after, work)
+        }
+    }
+
+    func testTimeSpentAfterQueuingTheStartDoesNotExtendTheNoAudioDeadline() async throws {
+        struct SlowStartNote: DiagnosticNotes {
+            let clock: VirtualClock
+            let notes: RecordingNotes
+            func record(_ note: DiagnosticNote) {
+                notes.record(note)
+                if note.topic == "easyconn.mic", note["state"] == "started" {
+                    clock.advance(by: .milliseconds(300))
+                }
+            }
+        }
+        let clock = VirtualClock()
+        let rig = Rig(packets: 0, clock: clock)
+        let env = RuntimeEnv(
+            clock: clock, random: rig.env.random, fabric: rig.env.fabric,
+            notes: SlowStartNote(clock: clock, notes: rig.notes))
+        let session = try await rig.sink.connect(to: rig.peer, env: env)
+        _ = await session.startMicrophone(sampleRate: 16_000)
+        try await waitUntil("开录已发出") { await rig.car.mirror.microphoneRequests == [16_000] }
+        clock.advance(by: .milliseconds(2199))
+        XCTAssertNil(rig.notes.notes(about: "easyconn.mic").last?["why"])
+        clock.advance(by: .milliseconds(1))
+        let end = rig.notes.notes(about: "easyconn.mic").last
+        XCTAssertEqual(end?["why"], "no_audio")
+        XCTAssertEqual(end?["ms"], "2500")
+        await session.teardown()
+    }
+
+    func testFirstAudioArrivingAtOrAfterTheDeadlineCannotWinAgainstALateTimer() async throws {
+        for millis: Int64 in [2500, 2501, 2700] {
+            let clock = DelayedTimers()
+            let rig = Rig(packets: 0, clock: clock)
+            let session = try await rig.connect()
+            let recording = await session.startMicrophone(sampleRate: 24_000)
+            let stream = try XCTUnwrap(recording)
+            try await waitUntil("开录确实到车机") { await rig.car.mirror.microphoneRequests == [48_000] }
+            clock.reading.advance(by: .milliseconds(millis))
+            await rig.car.sendC2P(0x10060, Data(count: 1920))
+            try await rig.everyPacketAcknowledged("过期的包也有回执")
+            XCTAssertEqual(rig.notes.notes(about: "easyconn.mic").last?["why"], "no_audio", "\(millis) ms")
+            clock.callbacks.advance(by: .milliseconds(millis))
+            await session.stopMicrophone()
+            var bytes = 0
+            for await block in stream { bytes += block.count }
+            XCTAssertEqual(bytes, 0, "迟到首包不能作为本次录音，\(millis) ms")
+            XCTAssertTrue(rig.notes.notes(about: "easyconn.mic.samples").isEmpty)
+            try await waitUntil("已发的开录要有停录") { await rig.car.mirror.microphoneStops == 1 }
+            await session.teardown()
+            let commands = await rig.car.mirror.microphoneCommands
+            XCTAssertEqual(commands, ["start 48000", "stop"])
+        }
+    }
+
+    func testAFirstSampleSplitAcrossTheDeadlineCannotReviveTheExpiredRequest() async throws {
+        let clock = DelayedTimers()
+        let rig = Rig(packets: 0, clock: clock, firstAudioLimit: .milliseconds(150))
+        let session = try await rig.connect()
+        let recording = await session.startMicrophone(sampleRate: 16_000)
+        let stream = try XCTUnwrap(recording)
+        try await waitUntil("已开录") { await rig.car.mirror.microphoneRequests == [16_000] }
+        clock.reading.advance(by: .milliseconds(149))
+        await rig.car.sendC2P(0x10060, Data([1]))
+        try await rig.everyPacketAcknowledged("完整样本未到")
+        clock.reading.advance(by: .milliseconds(1))
+        await rig.car.sendC2P(0x10060, Data([0]))
+        try await rig.everyPacketAcknowledged("另一半也有回执")
+        XCTAssertEqual(rig.notes.notes(about: "easyconn.mic").last?["why"], "no_audio")
+        await session.stopMicrophone()
+        for await _ in stream { XCTFail("只有半个采样赶上了时限") }
+
+        let next = await session.startMicrophone(sampleRate: 16_000)
+        let fresh = try XCTUnwrap(next)
+        try await waitUntil("下一次已到车机") { await rig.car.mirror.microphoneRequests.count == 2 }
+        await rig.car.sendC2P(0x10060, Data([2, 0]))
+        let received = try await Self.collect(fresh, packets: 1)
+        XCTAssertEqual(received, [Data([2, 0])])
+        clock.callbacks.advance(by: .milliseconds(150))
+        await session.stopMicrophone()
+        try await waitUntil("两次各停一次") { await rig.car.mirror.microphoneStops == 2 }
+        await session.teardown()
+    }
+
+    func testAnOnTimeSampleOrDisabledDeadlineAllowsLaterAudioWithDelayedTimers() async throws {
+        for limit in [TimeSpan.milliseconds(2500), nil] {
+            let clock = DelayedTimers()
+            let rig = Rig(packets: 0, clock: clock, firstAudioLimit: limit)
+            let session = try await rig.connect()
+            let recording = await session.startMicrophone(sampleRate: 16_000)
+            let stream = try XCTUnwrap(recording)
+            try await waitUntil("已开录") { await rig.car.mirror.microphoneRequests == [16_000] }
+            clock.reading.advance(by: .milliseconds(limit == nil ? 2700 : 2499))
+            await rig.car.sendC2P(0x10060, Data([0, 0]))
+            try await rig.everyPacketAcknowledged("静音也算完整样本")
+            clock.reading.advance(by: .seconds(1))
+            clock.callbacks.advance(by: .seconds(3))
+            await rig.car.sendC2P(0x10060, Data([1, 0]))
+            try await rig.everyPacketAcknowledged("超过首包期限的后续包不受影响")
+            await session.stopMicrophone()
+            var received: [Data] = []
+            for await block in stream { received.append(block) }
+            XCTAssertEqual(received, [Data([0, 0]), Data([1, 0])])
+            XCTAssertEqual(rig.notes.notes(about: "easyconn.mic").last?["why"], "released")
+            await session.teardown()
+        }
+    }
+
+    func testAnEmptyPacketAndAHalfSampleCannotDisarmTheFirstAudioDeadline() async throws {
+        let rig = Rig(packets: 0)
+        let clock = try XCTUnwrap(rig.env.clock as? VirtualClock)
+        let session = try await rig.connect()
+        let recording = await session.startMicrophone(sampleRate: 16000)
+        XCTAssertNotNil(recording)
+        let car = rig.car
+        try await waitUntil("开录已到车机") { await car.mirror.microphoneRequests == [16000] }
+        await car.sendC2P(0x10060, Data())
+        await car.sendC2P(0x10060, Data([0x37]))
+        try await rig.everyPacketAcknowledged("两个不构成采样的包也都要应答")
+        clock.advance(by: .milliseconds(2500))
+        let stopped = rig.notes.notes(about: "easyconn.mic").last
+        XCTAssertEqual(stopped?["why"], "no_audio", "没有一整个 PCM 采样，不应一直保持录音请求")
+        XCTAssertEqual(stopped?["packets"], "2", "原始回包数仍如实报告")
+        await session.teardown()
+    }
+
+    func testCompleteSilentSamplesAreDataAndTheSummarySeparatesLevelsFromPacketCount() async throws {
+        let rig = Rig(packets: 0)
+        let clock = try XCTUnwrap(rig.env.clock as? VirtualClock)
+        let session = try await rig.connect()
+        let recording = await session.startMicrophone(sampleRate: 16000)
+        let stream = try XCTUnwrap(recording)
+        let car = rig.car
+        try await waitUntil("开录已到车机") { await car.mirror.microphoneRequests == [16000] }
+        clock.advance(by: .milliseconds(17))
+        await car.sendC2P(0x10060, Data(count: 1280))
+        try await rig.everyPacketAcknowledged("40 ms 全零样本已收到")
+        clock.advance(by: .milliseconds(40))
+        await car.sendC2P(0x10060, Data((0..<320).flatMap { _ in [UInt8(3), 0] }))
+        try await rig.everyPacketAcknowledged("20 ms 底噪已收到")
+        clock.advance(by: .milliseconds(20))
+        await car.sendC2P(0x10060, Data(repeating: 0x71, count: 640))
+        try await rig.everyPacketAcknowledged("20 ms 有效电平已收到")
+        let pcm = try await Self.collect(stream, packets: 3)
+        XCTAssertEqual(pcm.map(\.count), [1280, 640, 640])
+        clock.advance(by: .milliseconds(2500))
+        XCTAssertFalse(rig.microphoneNotes().contains { $0.contains("no_audio") })
+        await session.stopMicrophone()
+        await session.teardown()
+        let summaries = rig.notes.notes(about: "easyconn.mic.samples")
+        XCTAssertEqual(summaries.count, 1)
+        let note = try XCTUnwrap(summaries.first)
+        XCTAssertEqual(note["bytes"], "2560")
+        XCTAssertEqual(note["pcmMs"], "80")
+        XCTAssertEqual(note["silentMs"], "40")
+        XCTAssertEqual(note["faintMs"], "20")
+        XCTAssertEqual(note["signalMs"], "20")
+        XCTAssertEqual(note["firstMs"], "17")
+        XCTAssertEqual(note["maxGapMs"], "40")
+        XCTAssertTrue(note.fields.allSatisfy { Int($0.value) != nil }, "不记原始内容或设备标识")
+    }
+
+    func testCarInitiatedMicStatusIsNotARequestOrProofOfRecording() async throws {
+        let rig = Rig(packets: 0)
+        let session = try await rig.connect()
+        for status in [4160, 1234, 4161] {
+            await rig.car.sendCarStatus(Data("{\"micStatus\":\(status)}".utf8))
+        }
+        try await rig.everyPacketAcknowledged("车端状态都已应答")
+        let requested = await rig.car.mirror.microphoneRequests
+        XCTAssertTrue(requested.isEmpty)
+        XCTAssertTrue(rig.microphoneNotes().isEmpty)
+        XCTAssertEqual(rig.notes.notes(about: "easyconn.mic.switch").map { $0["event"] }, ["on", "off"])
+        await session.teardown()
+    }
+
+    func testQueuedStartIsNotAWrittenCommandAndAnAcknowledgementIsNotAudio() async throws {
+        let rig = Rig(packets: 0)
+        let clock = try XCTUnwrap(rig.env.clock as? VirtualClock)
+        let session = try await rig.connect()
+        let order = GapOrder()
+        defer { order.remove() }
+        order.hold(.microphoneCommandTaken)
+        _ = await session.startMicrophone(sampleRate: 16000)
+        try await waitUntil("开录在队列中，尚未写出") { order.visits(.microphoneCommandTaken) == 1 }
+        XCTAssertEqual(rig.notes.notes(about: "easyconn.mic").first?["state"], "started")
+        XCTAssertTrue(rig.notes.notes(about: "easyconn.mic.command").isEmpty)
+        XCTAssertTrue(rig.notes.notes(about: "easyconn.mic.reply").isEmpty)
+        clock.advance(by: .milliseconds(175))
+        order.letGo(.microphoneCommandTaken)
+        try await waitUntil("虚拟车已应答") { !rig.notes.notes(about: "easyconn.mic.reply").isEmpty }
+        // 等待发令任务处理后续命令，避免假定 send 返回和应答的排程顺序。
+        clock.advance(by: .milliseconds(2325))
+        try await waitUntil("2.5 秒从请求入队起算，收到应答但没有样本仍须停") {
+            await rig.car.mirror.microphoneStops == 1
+        }
+        let command = rig.notes.notes(about: "easyconn.mic.command").first
+        XCTAssertEqual(command?["cmd"], "start")
+        XCTAssertEqual(command?["result"], "written")
+        XCTAssertEqual(command?["queueMs"], "175")
+        XCTAssertEqual(rig.notes.notes(about: "easyconn.mic").last?["why"], "no_audio")
+        XCTAssertTrue(rig.notes.notes(about: "easyconn.mic.samples").isEmpty)
+        await session.teardown()
+    }
+
+    /// 发令任务已取出开录，但还没调用传输。下一次合法开录到车上就是排队命令都已处理完的屏障。
+    func testWithdrawnExpiredAndReplacedStartsNeverReachTheCarLate() async throws {
+        enum End: CaseIterable { case withdrawn, expired, replaced }
+        for end in End.allCases {
+            let rig = Rig(packets: 0)
+            let clock = try XCTUnwrap(rig.env.clock as? VirtualClock)
+            let session = try await rig.connect()
+            let order = GapOrder()
+            defer { order.remove() }
+            order.hold(.microphoneCommandTaken)
+            let started = await session.startMicrophone(sampleRate: 16000)
+            let first = try XCTUnwrap(started)
+            try await waitUntil("第一条开录尚未写") { order.visits(.microphoneCommandTaken) == 1 }
+            switch end {
+            case .withdrawn: await session.stopMicrophone()
+            case .expired: clock.advance(by: .milliseconds(2500))
+            case .replaced: break
+            }
+            _ = await session.startMicrophone(sampleRate: 8000)
+            try await withTimeout("失效请求的流已经结束", seconds: 5) {
+                for await _ in first { XCTFail("未发过开录的流不得有声音") }
+            }
+            let before = await rig.car.mirror.microphoneCommands
+            XCTAssertTrue(before.isEmpty)
+            order.letGo(.microphoneCommandTaken)
+            try await waitUntil("仍有效的请求已送达") { await rig.car.mirror.microphoneRequests.last == 8000 }
+            await session.stopMicrophone()
+            try await waitUntil("新请求已停录") { await rig.car.mirror.microphoneCommands.last == "stop" }
+            await session.teardown()
+            let commands = await rig.car.mirror.microphoneCommands
+            XCTAssertEqual(commands, ["start 8000", "stop"], "失效的 16 kHz 不能晚开，也不应凭空发停：\(end)")
+        }
+    }
+
+    func testAudioBeforeStartIsAcknowledgedButCannotFeedTheRequestOrDisarmItsTimer() async throws {
+        let rig = Rig(packets: 0, carSaysItHasAMicrophone: false, askingAnyway: true)
+        let clock = try XCTUnwrap(rig.env.clock as? VirtualClock)
+        let session = try await rig.connect()
+        let order = GapOrder()
+        defer { order.remove() }
+        order.hold(.microphoneCommandTaken)
+        let requested = await session.startMicrophone(sampleRate: 24000)
+        let stream = try XCTUnwrap(requested)
+        try await waitUntil("开始命令还在排队") { order.visits(.microphoneCommandTaken) == 1 }
+        await rig.car.sendC2P(0x10060, Data(count: 1920))
+        try await rig.everyPacketAcknowledged("早到的完整样本也必须回执")
+        clock.advance(by: .milliseconds(2500))
+        XCTAssertEqual(rig.notes.notes(about: "easyconn.mic").last?["why"], "no_audio")
+        await session.stopMicrophone()
+        order.letGo(.microphoneCommandTaken)
+        var count = 0
+        for await block in stream { count += block.count }
+        XCTAssertEqual(count, 0, "开录之前的声音不能被当成本次输入")
+        XCTAssertTrue(rig.notes.notes(about: "easyconn.mic.samples").isEmpty)
+        await session.teardown()
+    }
+
+    func testHalfSampleBeforeStartDoesNotContaminateTheFirstRealSample() async throws {
+        let rig = Rig(packets: 0)
+        let session = try await rig.connect()
+        let order = GapOrder()
+        defer { order.remove() }
+        order.hold(.microphoneCommandTaken)
+        let requested = await session.startMicrophone(sampleRate: 16000)
+        let stream = try XCTUnwrap(requested)
+        try await waitUntil("开始命令还在排队") { order.visits(.microphoneCommandTaken) == 1 }
+        await rig.car.sendC2P(0x10060, Data([0xff]))
+        try await rig.everyPacketAcknowledged("半个采样也要应答")
+        order.letGo(.microphoneCommandTaken)
+        try await waitUntil("车机现在才被要求录音") { await rig.car.mirror.microphoneRequests == [16000] }
+        let input = Data([1, 0, 2, 0])
+        await rig.car.sendC2P(0x10060, input)
+        let blocks = try await Self.collect(stream, packets: 1)
+        XCTAssertEqual(Self.samples(blocks[0]), [1, 2], "早到字节不能进入整形器")
+        await session.stopMicrophone()
+        XCTAssertEqual(rig.notes.notes(about: "easyconn.mic.samples").last?["bytes"], "4")
         await session.teardown()
     }
 
@@ -549,20 +844,22 @@ final class EasyConnMicrophoneTests: XCTestCase {
         await session.teardown()
     }
 
-    /// 开录、停录按调用的先后到车机，一条不乱：刚开就停，车机先收到开、再收到停——反过来的话它会一直
-    /// 录下去。连着开关 30 次、中间一点不等。
+    /// 已经开始的 30 次都要按顺序停。确认每次开始到达后立即停，不等停到达就请下一次。
     func testStartsAndStopsReachTheCarInTheOrderTheyWereAsked() async throws {
         let rig = Rig(packets: 1)
         let session = try await rig.connect()
+        let car = rig.car
         var expected: [String] = []
         for round in 0..<30 {
             let rate = [16_000, 48_000, 8_000][round % 3]
             let started = await session.startMicrophone(sampleRate: rate)
             XCTAssertNotNil(started)
+            try await waitUntil("第 \(round + 1) 次开录已到车上") {
+                await car.mirror.microphoneRequests.count == round + 1
+            }
             await session.stopMicrophone()
             expected += ["start \(rate)", "stop"]
         }
-        let car = rig.car
         try await waitUntil("60 条命令都到了车机", timeoutSeconds: 10) {
             await car.mirror.microphoneCommands.count == 60
         }
@@ -575,9 +872,10 @@ final class EasyConnMicrophoneTests: XCTestCase {
     func testSwitchingTheRateWithoutStoppingStopsTheCarFirst() async throws {
         let rig = Rig(packets: 1)
         let session = try await rig.connect()
-        _ = await session.startMicrophone(sampleRate: 16_000)
-        _ = await session.startMicrophone(sampleRate: 24_000)
         let car = rig.car
+        _ = await session.startMicrophone(sampleRate: 16_000)
+        try await waitUntil("旧采样率的录音确实已开始") { await car.mirror.microphoneRequests == [16_000] }
+        _ = await session.startMicrophone(sampleRate: 24_000)
         try await waitUntil("三条命令都到了车机", timeoutSeconds: 10) {
             await car.mirror.microphoneCommands.count == 3
         }

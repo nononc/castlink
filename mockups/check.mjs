@@ -1427,7 +1427,7 @@ try {
     const plain = (t) => t.replace(/\\u00a0/g, ' ').trim();
     const v = (k) => { const t = d.querySelector('[data-stat="' + k + '"]')?.innerText; return t == null ? t : plain(t); };
     const sec = d.closest('section');
-    // 值里带颜色层次的那几段：['tone-good:有声'] 这样；toned 的颜色要真的和这一行平常的字不一样。每一段外面还有一层不许断行的
+    // 值里带颜色层次的那几段：['tone-good:有信号'] 这样；toned 的颜色要真的和这一行平常的字不一样。每一段外面还有一层不许断行的
     // 壳（.part），不算在里面
     const tones = (k) => [...d.querySelectorAll('[data-stat="' + k + '"] span[class^="tone-"]')].map((x) => x.className + ':' + plain(x.innerText));
     const differs = (k) => [...d.querySelectorAll('[data-stat="' + k + '"] span[class^="tone-"]')].every((x) => getComputedStyle(x).color !== getComputedStyle(x.parentElement).color);
@@ -1449,10 +1449,10 @@ try {
     '首页三列实测值、车机声音独立成行', JSON.stringify(columns));
   let stats = await detailedStats();
   check(!!stats && stats.titles.join('/') === '画面/传输/声音' && !stats.afterPreview && /^[\d.]+ Mbps · \d+ 帧\/秒$/.test(stats.video)
-    && /^已发送 [\d,]+ 帧 · 丢帧 0 · 积压 \d+ 毫秒$/.test(stats.transport) && stats.audio === '48 kHz · 有声' && stats.footer === '',
+    && /^已发送 [\d,]+ 帧 · 丢帧 0 · 积压 \d+ 毫秒$/.test(stats.transport) && stats.audio === '48 kHz · 有信号' && stats.footer === '',
     '连接诊断：完整读数三行（画面 / 传输 / 声音）——码率、实际帧率（尺寸状态行已有），已发、丢、积压，声音；只有一路时不写「第一路」；解释不在首页', JSON.stringify(stats));
-  check(!!stats && stats.tones.audio.join('|') === 'tone-good:有声' && stats.tones.transport.length === 0 && stats.tones.video.length === 0 && stats.tonedDiffer,
-    '颜色层次：只有「有声」那一段是绿的；丢帧 0、不高的积压、画面那一行都是平常的字', JSON.stringify(stats));
+  check(!!stats && stats.tones.audio.join('|') === 'tone-good:有信号' && stats.tones.transport.length === 0 && stats.tones.video.length === 0 && stats.tonedDiffer,
+    '颜色层次：只有「有信号」那一段是绿的；丢帧 0、不高的积压、画面那一行都是平常的字', JSON.stringify(stats));
   check(!/丢包|延迟/.test(JSON.stringify(stats)), '不叫丢包、不叫延迟：走 TCP，看不到网络丢包', JSON.stringify(stats));
   await load('preset=preview-connecting&speed=0');
   check(!(await liveStats()) && !(await summary()).length, '还在连接：不显示上一段读数或虚假的零');
@@ -1485,7 +1485,12 @@ try {
   check(eq(backlogTone, { at249: false, at250: true, at0: false, noLine: false }), '积压不到清队线的一半不标，到了才标；接收端没给线的不标（界面里不另编一个数）', JSON.stringify(backlogTone));
   await load('preset=stats-mic&speed=0');
   stats = await detailedStats();
-  check(!!stats && stats.audio.endsWith('麦克风 16 kHz'), '开了麦克风的调试参数：声音那一行带上麦克风', JSON.stringify(stats));
+  check(!!stats && stats.audio.endsWith('麦克风 16 kHz 等待数据'), '麦克风只开了请求：等待数据', JSON.stringify(stats));
+  await page.eval(`live.world.statsLevel = 'zero'; live.world.statsMic = { khz: 16, level: 'zero', delivery: 'written' }; live.emit()`);
+  await painted();
+  stats = await liveStats();
+  check(stats?.audio === '48 kHz · 静音 · 麦克风 16 kHz 静音 · 已写出' && !stats.tones.audio.length,
+    '投屏声与车麦都只有静音：不标绿；车麦写出结果另外列', JSON.stringify(stats));
   // 车机在握手里明说它没有麦克风（= LiveStatsLines）：不请它录，声音那一行末尾说「车机报告无麦克风」
   await load('preset=stats-mic-none&speed=0');
   stats = await detailedStats();

@@ -573,6 +573,7 @@ final class CarPlayUDPAudioAndTimingTests: XCTestCase {
     /// Opus 编码器偶发先返 0 包、下一次连续吐出 2 包时，每包 RTP 时间戳步进仍恒为 sampleRate/50（不折半）。
     func testUDPAudioReceiverOpusBurstOutputAdvancesTimestampByFull20msPerPacket() async throws {
         let network = InMemoryDatagramNetwork()
+        let notes = RecordingNotes()
         let receiverHost = network.host("192.168.43.2")
         let phoneHost = network.host("192.168.43.1")
         let phoneMicSocket = try phoneHost.bind(port: 0, options: DatagramOptions())
@@ -593,11 +594,16 @@ final class CarPlayUDPAudioAndTimingTests: XCTestCase {
             decoderFactory: StubCompressedDecoderFactory(),
             forwardsVoiceAudio: true,
             microphoneUplink: CarPlayUDPAudioReceiver.MicrophoneUplink(
-                peerPort: phoneMicSocket.localPort, format: format, encoder: encoder))
+                peerPort: phoneMicSocket.localPort, format: format, encoder: encoder),
+            notes: notes)
 
         let chunk = Data(repeating: 0x11, count: 960)  // 20 ms @ 24 kHz mono
-        await receiver.sendMicrophone(chunk)  // 第 1 次攒包返 []
-        await receiver.sendMicrophone(chunk)  // 第 2 次一次吐出 2 包
+        let first = await receiver.sendReportingDelivery(chunk)  // 第 1 次攒包返 []
+        XCTAssertEqual(first, .buffered)
+        let buffered = await receiver.currentStats()
+        XCTAssertEqual(buffered.uplinkPackets, 0, "交给编码器不代表已写出")
+        let second = await receiver.sendReportingDelivery(chunk)  // 第 2 次一次吐出 2 包
+        XCTAssertEqual(second, .written)
 
         let d1 = try await phoneInbox.next(description: "Opus 突吐第 1 包")
         let d2 = try await phoneInbox.next(description: "Opus 突吐第 2 包")
@@ -607,7 +613,39 @@ final class CarPlayUDPAudioAndTimingTests: XCTestCase {
         XCTAssertEqual(p1.timestamp, 0)
         XCTAssertEqual(p2.timestamp, 480, "24 kHz Opus 每 20 ms 包时间戳步进应恒为 480，而非均摊折半为 240")
         await receiver.stop()
+        let stopped = try XCTUnwrap(notes.notes(about: "carplay.udp_audio.stopped").first)
+        XCTAssertEqual(stopped["micBlocks"], "2")
+        XCTAssertEqual(stopped["micBuffered"], "1")
+        XCTAssertEqual(stopped["micEncoded"], "2")
+        XCTAssertEqual(stopped["micPackets"], "2")
+        XCTAssertEqual(stopped["micErrors"], "0")
         await phoneMicSocket.close()
+    }
+
+    func testAnEncodedMicrophonePacketIsNotReportedWrittenWhenTheDatagramWriteFails() async throws {
+        let network = InMemoryDatagramNetwork()
+        let notes = RecordingNotes()
+        let format = try CarPlayAudioFormat(bits: 64)
+        // 内存网只接收点分十进制的 IPv4 地址；故意给一个无效名字，确定性地让 send 失败。
+        let receiver = try CarPlayUDPAudioReceiver(
+            datagrams: network.host("192.168.43.2"), sharedSecret: Data(repeating: 0x55, count: 32),
+            peerHost: "invalid-test-peer", streamType: 100, audioType: "speechRecognition",
+            connectionID: 42, format: format,
+            microphoneUplink: .init(
+                peerPort: 6002, format: format,
+                encoder: try PassthroughPCMAudioEncoderFactory().makeEncoder(format: format)), notes: notes)
+        let sent = await receiver.sendReportingDelivery(Data(repeating: 0x37, count: 960))
+        XCTAssertEqual(sent, .failed)
+        await receiver.stop()
+        let summary = try XCTUnwrap(notes.notes(about: "carplay.udp_audio.stopped").first)
+        XCTAssertEqual(summary["micBlocks"], "1")
+        XCTAssertEqual(summary["micEncoded"], "1")
+        XCTAssertEqual(summary["micPackets"], "0")
+        XCTAssertEqual(summary["micErrors"], "1")
+        XCTAssertTrue(notes.notes(about: "carplay.udp_audio.mic_first_packet").isEmpty)
+        XCTAssertEqual(notes.notes(about: "carplay.udp_audio.mic_error").first?["kind"], "send_failed")
+        XCTAssertFalse(String(describing: notes.notes).contains("invalid-test-peer"))
+        XCTAssertEqual(network.activeSocketCount, 0)
     }
 
     func testMediaHooksMicrophoneGatingAndGracefulFallbackWhenEncoderMissing() async throws {
@@ -1094,7 +1132,7 @@ final class CarPlayUDPAudioAndTimingTests: XCTestCase {
         XCTAssertTrue(notes.snapshot().contains { $0.topic == "carplay.same_device.stopped" })
     }
 
-    private func sealDownlinkAudio(
+    func sealDownlinkAudio(
         secret: Data, connectionID: UInt64, seq: UInt16, timestamp: UInt32, nonce: UInt64,
         payload: Data
     ) throws -> Data {
@@ -1657,7 +1695,7 @@ final class CarPlayUDPAudioAndTimingTests: XCTestCase {
         await noPeer.stop()
     }
 
-    private func waitUntil(
+    func waitUntil(
         attempts: Int = 200, condition: @Sendable () async -> Bool
     ) async -> Bool {
         for _ in 0..<attempts {
@@ -1728,12 +1766,12 @@ private final class BurstOpusStubEncoder: CarPlayAudioStreamEncoder, @unchecked 
     }
 }
 
-private struct StaticImportedIdentityStore: CarPlayIdentityStore {
+struct StaticImportedIdentityStore: CarPlayIdentityStore {
     var status: CarPlayIdentityStatus { .imported(Date(timeIntervalSince1970: 0)) }
     var mountConfig: CarPlayIdentityMountConfig { CarPlayIdentityMountConfig() }
 }
 
-private struct NoopSameDeviceActivator: SameDeviceActivator {
+struct NoopSameDeviceActivator: SameDeviceActivator {
     var isAvailable: Bool { true }
     func activate(request: SameDeviceActivationRequest) async throws -> any SameDeviceActivationHandle {
         Handle()

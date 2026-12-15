@@ -14,7 +14,7 @@ import Foundation
 /// 最后激活 iAP2（防止手机在监听口就绪前连回吃拒）。
 /// - 全部诊断字段只记固定原因代号（零自由文本 `"\(error)"`、零敏感字节）。
 /// - 并发 `stop` 时后到者等待正在进行的收尾完成后才返回。
-public final class CarPlaySameDeviceSource: ProjectionSource, Sendable {
+public final class CarPlaySameDeviceSource: InitialScreenAdjustable, Sendable {
     /// 启动同机内容源时附带的一次性诊断路由探针（非阻塞；返回的可取消句柄在 `stop` 时调用）。
     public typealias RouteProbeStarter =
         @Sendable (_ notes: (any DiagnosticNotes)?) -> (@Sendable () -> Void)?
@@ -442,22 +442,10 @@ public final class CarPlaySameDeviceSource: ProjectionSource, Sendable {
             mediaHooks = CarPlayMediaHooks()
         }
 
-        let effectiveWidthMM: Double
-        let effectiveHeightMM: Double?
-        if let explicitWidth = config.widthPhysicalMM {
-            effectiveWidthMM = explicitWidth
-            // 调试参数显式覆盖宽度时，仅当同时显式给了高度才传高度，否则按显式宽度等比折算。
-            effectiveHeightMM = config.heightPhysicalMM
-        } else if let productDisplay = displayBox.value,
-            CarPlayReceiverInfo.acceptsPhysicalWidthMM(productDisplay.physicalWidthMM)
-        {
-            effectiveWidthMM = productDisplay.physicalWidthMM
-            effectiveHeightMM = config.heightPhysicalMM ?? productDisplay.physicalHeightMM
-        } else {
-            effectiveWidthMM = CarPlayReceiverInfo.defaultPhysicalWidthMM
-            effectiveHeightMM = config.heightPhysicalMM
-        }
-        let effectiveCornerMasks = config.cornerMasks || (displayBox.value?.cornerMasks ?? false)
+        let size = effectiveDisplay(displayBox.value)
+        let effectiveWidthMM = size.physicalWidthMM
+        let effectiveHeightMM = size.physicalHeightMM
+        let effectiveCornerMasks = size.cornerMasks
         let effectiveDeclaresSafeArea = config.declaresSafeArea && !effectiveCornerMasks
         let display = CarPlayDisplayDeclaration(
             widthPhysicalMM: effectiveWidthMM,
@@ -871,6 +859,28 @@ public final class CarPlaySameDeviceSource: ProjectionSource, Sendable {
     public func audioReclaims() async -> AsyncStream<Void> {
         guard let loopback = await state.currentLoopback() else { return AsyncStream { $0.finish() } }
         return await loopback.audioReclaims()
+    }
+
+    private func effectiveDisplay(_ product: SourceDisplay?) -> SourceDisplay {
+        // 调试参数显式覆盖宽度时，仅当同时显式给了高度才传高度，否则按显式宽度等比折算。
+        let usable = product.flatMap {
+            config.widthPhysicalMM == nil && CarPlayReceiverInfo.acceptsPhysicalWidthMM($0.physicalWidthMM)
+                ? $0 : nil
+        }
+        return SourceDisplay(
+            physicalWidthMM: config.widthPhysicalMM ?? usable?.physicalWidthMM
+                ?? CarPlayReceiverInfo.defaultPhysicalWidthMM,
+            physicalHeightMM: config.heightPhysicalMM ?? usable?.physicalHeightMM,
+            cornerMasks: config.cornerMasks || product?.cornerMasks == true)
+    }
+
+    /// 这条激活路径和 Bonjour TXT 不向手机声明尺寸。真正能否修订由接收端在接入控制连接的锁里判。
+    /// 自定义激活器可能已经用过 prefer，不替它作这个承诺。
+    public func adjustInitialScreen(to format: NegotiatedFormat, display: SourceDisplay) async -> Bool {
+        guard activator is IAP2SameDeviceActivator, let loopback = await state.currentLoopback() else {
+            return false
+        }
+        return loopback.adjustInitialScreen(to: format, display: effectiveDisplay(display))
     }
 
     /// 当前不支持会话中途动态改分辨率，返回 false 交由编排器按既有契约处理。

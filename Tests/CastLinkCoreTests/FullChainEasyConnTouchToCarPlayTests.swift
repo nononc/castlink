@@ -1,6 +1,5 @@
 import BinaryPlist
 import CarPlayCrypto
-import CarPlayLoopback
 import CastLinkCore
 import CastLinkPorts
 import EasyConnProtocol
@@ -8,6 +7,7 @@ import EasyConnSink
 import Foundation
 import XCTest
 
+@testable import CarPlayLoopback
 @testable import Simulation
 
 /// 手机最近一次收到的触控 HID 报告，解读成「槽位:状态」：如 `0:down@476,168 1:up`。
@@ -63,7 +63,9 @@ final class FullChainEasyConnTouchToCarPlayTests: XCTestCase {
 
     func testCarTouchesReachThePhoneAsHIDReportsWithBothFingersAndPhases() async throws {
         let fabric = InMemoryFabric()
-        let env = RuntimeEnv(clock: VirtualClock(), random: DeterministicRandom(), fabric: fabric)
+        let notes = RecordingNotes()
+        let env = RuntimeEnv(
+            clock: VirtualClock(), random: DeterministicRandom(), fabric: fabric, notes: notes)
 
         // 最小车机：应答邀请 → 回连三条通道 → 发视频配置（真车的屏参）。
         let control = ControlChannelBox()
@@ -106,9 +108,10 @@ final class FullChainEasyConnTouchToCarPlayTests: XCTestCase {
         for _ in 0..<800 where !projected {
             do {
                 try await phone.project(
-                    env: env, host: "carplay-receiver", sps: Data([0x67, 0x42, 0x00, 0x1F, 0xAB]),
-                    pps: Data([0x68, 0xCE, 0x3C, 0x80]),
-                    frames: [startCode + Data([0x65, 0x88, 0x01])], closeMedia: false)
+                    env: env, host: "carplay-receiver",
+                    sps: SyntheticH264.sps(displayWidth: 1904, displayHeight: 672),
+                    pps: SyntheticH264.pps,
+                    frames: [startCode + SyntheticH264.idrHeader + Data([0x01])], closeMedia: false)
                 projected = true
             } catch is TransportError {
                 try await Task.sleep(nanoseconds: 5_000_000)
@@ -140,6 +143,15 @@ final class FullChainEasyConnTouchToCarPlayTests: XCTestCase {
         try await touch(1, x: 952, y: 336, slot: 0, expect: "0:up 1:down@1500,504", "先抬第一指")
         try await touch(1, x: 1500, y: 504, slot: 1, expect: "0:up 1:up", "全部抬起")
 
+        try await waitUntil("六份触控报告的发送都已返回") { await source.events.touchWritesAreSettled }
+        XCTAssertTrue(notes.notes(about: "easyconn.touch.timing").isEmpty, "不逐条记录操作")
+        pipeline.cancel()
+        _ = try? await pipeline.value
         await source.stop()
+        let timing = notes.notes(about: "easyconn.touch.timing")
+        XCTAssertEqual(timing.count, 1)
+        XCTAssertEqual(timing.first?["samples"], "6")
+        XCTAssertEqual(timing.first?["inputMerged"], "0")
+        XCTAssertEqual(timing.first?["hidMerged"], "0")
     }
 }

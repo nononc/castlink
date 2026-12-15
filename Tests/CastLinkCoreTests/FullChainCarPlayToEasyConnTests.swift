@@ -48,10 +48,10 @@ final class FullChainCarPlayToEasyConnTests: XCTestCase {
             controllerID: controllerID, controllerLTSK: controllerKeys.privateKey,
             accessoryLTPK: accessory.publicKey, streamConnectionID: 9)
 
-        let sps = Data([0x67, 0x42, 0x00, 0x1F, 0xAB])
-        let pps = Data([0x68, 0xCE, 0x3C, 0x80])
+        let sps = SyntheticH264.sps(displayWidth: 2016, displayHeight: 752)
+        let pps = SyntheticH264.pps
         let startCode = Data([0, 0, 0, 1])
-        let idr = startCode + Data([0x65, 0x88, 0x01])
+        let idr = startCode + SyntheticH264.idrHeader + Data([0x01])
         let delta = startCode + Data([0x41, 0x9A, 0x02])
         let pcm = Data((0..<24).map { UInt8($0) })
         var projected = false

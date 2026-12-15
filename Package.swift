@@ -165,7 +165,9 @@ let package = Package(
                 "CarPlayPairing", "CarPlayCrypto", "CarPlayReceiverControl",
                 "CarPlayScreenStream", "VideoFraming",
             ],
-            path: "Sources/MediaSources/CarPlayLoopback"
+            path: "Sources/MediaSources/CarPlayLoopback",
+            // /info 直接发送 PNG 文件字节，不能按 App 图标资源重新编码。
+            resources: [.copy("VehicleButton")]
         ),
 
         // [裁:CarPlay同机 开始]

@@ -1,10 +1,11 @@
 import CastLinkCore
 import CastLinkPorts
 import EasyConnProtocol
-import EasyConnSink
 import Foundation
 import Simulation
 import XCTest
+
+@testable import EasyConnSink
 
 /// 麦克风那条反着走的路，编排器接**真的亿连宿**、对虚拟车机：内容源说要，车机被请去录；车机照真接收端的
 /// 样子每包 30 毫秒地送，到内容源手里是整 20 毫秒一块、采样一个不差；要 24 kHz 时车机录的是 48 kHz、宿抽
@@ -246,16 +247,46 @@ final class SessionCoordinatorCarMicrophoneTests: XCTestCase {
         XCTAssertEqual(rig.source.delivered.count, 9)
     }
 
+    func testRapidWithdrawalsWhileTheCommanderIsBlockedDoNotStartOldRecordings() async throws {
+        let rig = Rig()
+        let casting = rig.cast()
+        defer { casting.cancel() }
+        let source = rig.source
+        try await waitUntil("有人在听要求") { source.isBeingWatched }
+        let order = GapOrder()
+        defer { order.remove() }
+        order.hold(.microphoneCommandTaken)
+        for round in 0..<8 {
+            source.want(round.isMultiple(of: 2) ? 16_000 : 48_000)
+            source.release()
+        }
+        let notes = rig.notes
+        try await waitUntil("八次都在第一次写出前撤回") {
+            order.visits(.microphoneCommandTaken) == 1
+                && notes.notes(about: "session.microphone").filter { $0["state"] == "stopped" }.count == 8
+        }
+        source.want(8000)
+        order.letGo(.microphoneCommandTaken)
+        let car = rig.car
+        try await waitUntil("最后一次仍有效的开录已送达") { await car.mirror.microphoneRequests.last == 8000 }
+        source.release()
+        try await waitUntil("最后一次也停了") { await car.mirror.microphoneCommands.last == "stop" }
+        try await rig.stop(casting)
+        let commands = await car.mirror.microphoneCommands
+        XCTAssertEqual(commands, ["start 8000", "stop"])
+    }
+
     func testAskingAndReleasingInQuickSuccessionReachesTheCarInTheSameOrder() async throws {
         let rig = Rig()
         let casting = rig.cast()
         // 会话建好、看守任务订上之后才开始（之前说的话只有最后一句作数）。
         let source = rig.source
         try await waitUntil("会话建好，有人在听内容源要不要麦克风", timeoutSeconds: 10) { source.isBeingWatched }
-        // 手机一会儿要、一会儿不要，一句紧挨着一句（语音助手刚唤起就取消，再唤起）：不等车机、不等声音。
+        // 请求已经发出时要配对停录。不等声音、不等停录回执就再要一次。
         let rounds = 8
         for round in 0..<rounds {
             rig.source.want(round.isMultiple(of: 2) ? 16_000 : 48_000)
+            try await waitUntil("开录已到达") { await rig.car.mirror.microphoneRequests.count == round + 1 }
             rig.source.release()
         }
         let (car, notes) = (rig.car, rig.notes)

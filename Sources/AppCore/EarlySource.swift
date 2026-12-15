@@ -9,8 +9,8 @@ import Foundation
 /// 同时照常去连接收端。
 /// - 接收端连上、要的画面和先起用的一样（宽、高、编码、帧率）：已经在跑的这一个接上去。接上之前出的帧丢掉、
 ///   不攒；接上的那一刻向内容源要一个关键帧，带画面的关键帧到之前的增量帧也不发（接收端解不了）。
-/// - 不一样，或者先起的这一个没起来，或者它在接上之前自己结束了：停掉它，照平常的次序新起一个。
-///   所以先起只会更快，不会比平常差。
+/// - 无历史时估错了尺寸，而手机还没接入：支持 `InitialScreenAdjustable` 的源可以在首次声明前一次改好。
+///   其他对不上、没起来、接上之前自己结束了的情况：停掉它，照平常的次序新起一个。
 /// - 例外：它没起来 / 结束的原因是「再试也一样」的那两种（车机热点名称不是手机连着的那个、密码多半
 ///   不对，见 `endsTheCastForGood`）——不新起：新起的那一个只会再把手机踢下网一次、再等一遍，换来同一个
 ///   结果。编排器拿到的是一条已经结束的帧流，这一次投屏以内容源说的那个原因收场。
@@ -23,7 +23,7 @@ final class EarlySource: ProjectionSource, @unchecked Sendable {
     let id: SourceID
     let capabilities: SourceCapabilities
 
-    private let make: @Sendable () -> any ProjectionSource
+    private var make: @Sendable () -> any ProjectionSource
     private let format: NegotiatedFormat
     private let basis: Basis
     private let number: Int
@@ -70,7 +70,7 @@ final class EarlySource: ProjectionSource, @unchecked Sendable {
     ///   - first: 已经建好的那一个内容源（先起的就是它）。
     ///   - make: 再建一个：没接成的时候新起的那一个从这里来。
     ///   - format: 先起用的画面格式。
-    ///   - basis: 这个格式是哪来的（只进记录）。
+    ///   - basis: 这个格式是哪来的。只有猜的尺寸才尝试在第一次声明前纠正。
     ///   - number: 控制器给这一次投屏的编号（和 `cast.start` 里的 `n` 是同一个）。
     ///   - givesUpOnWiFiEnding: 先起的那一个以 Wi‑Fi 对不上的那两种原因收场时，这一次投屏是不是到此为止
     ///     （蓝牙一键开投的那一次给 false，见这个属性的说明）。
@@ -89,6 +89,11 @@ final class EarlySource: ProjectionSource, @unchecked Sendable {
         self.clock = clock
         self.notes = notes
         self.givesUpOnWiFiEnding = givesUpOnWiFiEnding
+    }
+
+    /// 这一趟已经定位到车，接不上而不得不重启时用新的网络上下文。先起的那个不动。
+    func whenStartingOver(_ factory: @escaping @Sendable () -> any ProjectionSource) {
+        lock.withLock { make = factory }
     }
 
     /// 先起的那一个的 `start` 返回时叫一声（在它自己的任务里叫，别在里面等）。`begin` 之前登记。
@@ -198,12 +203,22 @@ final class EarlySource: ProjectionSource, @unchecked Sendable {
         guard let run else { return try await source.start(prefer: prefer, env: env) }
         // 先起的那一个已经被喊停了：不接，也不新起。
         if alreadyStopped { throw CancellationError() }
-        guard Self.fits(format, prefer) else {
+        let fits = Self.fits(format, prefer)
+        let adjust =
+            !fits && basis == .guess && prefer.videoCodec == format.videoCodec && prefer.fps == format.fps
+            ? (source as? SizedSource)?.initialScreenAdjustment : nil
+        guard fits || adjust != nil else {
             return try await startOver(run, reason: "format", wanted: prefer, env: env)
         }
         if let failure = await run.startFailure() {
             if await earlyRunEndedForGood(run, how: "failed") { return AsyncStream { $0.finish() } }
             return try await startOver(run, reason: "failed", error: failure, wanted: prefer, env: env)
+        }
+        if let adjust {
+            guard !isStopped, !Task.isCancelled else { throw CancellationError() }
+            guard await adjust(prefer) else {
+                return try await startOver(run, reason: "format", wanted: prefer, env: env)
+            }
         }
         let attachedAt = clock.now()
         let (number, clock, notes) = (self.number, self.clock, self.notes)
@@ -229,7 +244,7 @@ final class EarlySource: ProjectionSource, @unchecked Sendable {
                 "dropped": "\(dropped.video)", "droppedAudio": "\(dropped.audio)",
             ])
         // 带不带声音和先起用的不一样：让它跟一下。跟不了就照旧出，画面那一路是一样的。
-        if format != prefer { _ = await source.reformat(to: prefer) }
+        if fits, format != prefer { _ = await source.reformat(to: prefer) }
         await source.inject(.keyframeRequest)
         return AsyncStream(unfolding: { await run.next() })
     }
@@ -251,7 +266,8 @@ final class EarlySource: ProjectionSource, @unchecked Sendable {
         ]
         if let error { fields.append(.init("error", ErrorDigest.of(error))) }
         notes?.record(DiagnosticNote(topic: "cast.source.attach", fields: fields))
-        let fresh = make()
+        let factory = lock.withLock { make }
+        let fresh = factory()
         let (listener, stoppedMeanwhile) = lock.withLock {
             () -> ((@Sendable (SourceActivity) -> Void)?, Bool) in
             if !stopped {

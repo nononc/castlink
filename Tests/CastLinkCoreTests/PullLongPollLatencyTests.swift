@@ -103,14 +103,12 @@ final class PullPrefetchLatencyTests: XCTestCase {
         var peers: [DiscoveredPeer] = []
         for await p in sink.discover(env: env) { peers.append(p) }
         let session = try await sink.connect(to: try XCTUnwrap(peers.first), env: env)
+        let picture = SyntheticH264.keyframe(
+            displayWidth: session.negotiated.width, displayHeight: session.negotiated.height)
 
         // 协商完成。等车机的第一个 0x72 打出去（它因时延还到不了手机）再出帧。
         try await waitUntil("车机发出第一个 0x72", timeoutSeconds: 10) { car.firstPullAt.time != nil }
-        try await session.send(
-            .video(
-                VideoFrame(
-                    codec: .h264, annexB: Data([0, 0, 0, 1, 0x65, 0x01]), ptsNanos: 0,
-                    keyframe: true)))
+        try await session.send(.video(VideoFrame(codec: .h264, annexB: picture, ptsNanos: 0, keyframe: true)))
         try await waitUntil("车机收到首帧", timeoutSeconds: 10) { car.firstFrameAt.time != nil }
         let pulled = try XCTUnwrap(car.firstPullAt.time)
         let arrived = try XCTUnwrap(car.firstFrameAt.time)

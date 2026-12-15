@@ -123,7 +123,7 @@ extension CastPresentation {
             metrics.append(.init(copy.sendBacklog, nil, ""))
         }
 
-        let flowing = stats?.audio.state == .playing && stats?.audio.lanes.contains(where: \.flowing) == true
+        let flowing = stats?.audio.sendingSignal == true
         let sound: String
         if let audio = stats?.audio, flowing, audio.lanes.count == 1, audio.microphone == nil {
             sound = copy.alongside(

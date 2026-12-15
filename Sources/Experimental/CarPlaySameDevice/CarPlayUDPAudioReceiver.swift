@@ -1,4 +1,5 @@
 import BinaryPlist
+import CarPlayLoopback
 import CarPlayScreenStream
 import CastLinkCore
 import CastLinkPorts
@@ -77,7 +78,17 @@ public final class CarPlayUDPAudioReceiver: Sendable {
         public var latePackets: Int = 0
         public var rejectedPackets: Int = 0
         public var decodedFrames: Int = 0
+        /// 采样帧按每声道计，和包数、车机播放进度都是不同的量。
+        public var decodedSamples: UInt64 = 0
+        public var emptyDecodes: Int = 0
+        public var reorderedPackets: Int = 0
+        /// 只对未压缩 PCM 可由上一包长度推得。戳有空档不等于证明网络丢包。
+        public var uncoveredSamples: UInt64 = 0
         public var suspendedPackets: Int = 0
+        /// 交编码器的块数、暂未产包的次数、编码产包数、实际写成的包数分别统计。
+        public var uplinkBlocks: Int = 0
+        public var uplinkBuffered: Int = 0
+        public var uplinkEncoded: Int = 0
         public var uplinkPackets: Int = 0
         public var uplinkErrors: Int = 0
     }
@@ -155,6 +166,12 @@ public final class CarPlayUDPAudioReceiver: Sendable {
     public let controlPort: UInt16
     /// 通话与 Siri 语音流留在手机本机，不外发给车机。
     public let forwardsToSink: Bool
+    /// 收包侧与控制口退役侧共用同一判断：仅这两类 PCM 会为了补一块短暂等候。
+    static func buffersPrompt(streamType: Int, audioType: String, format: CarPlayAudioFormat) -> Bool {
+        format.codec == .pcm
+            && ((streamType == 101 && audioType == "default") || (streamType == 100 && audioType == "alert"))
+    }
+
     /// 是否按标准 `"sr"`（浮点）+ `"timestampRawNs"` 格式上报 `/feedback`（默认 false）。
     public let usesStandardAudioFeedback: Bool
 
@@ -241,6 +258,10 @@ public final class CarPlayUDPAudioReceiver: Sendable {
     /// 向手机发送一块 16-bit 小端交错 PCM 车机麦克风音频（经编码 + `MicrophonePacketizer` 加密后经 UDP `dataSocket` 发往对端 `dataPort`）。
     /// 失败即丢不阻塞；`stop` 之后调用为空操作。
     public func sendMicrophone(_ pcmLE16: Data) async {
+        _ = await sendReportingDelivery(pcmLE16)
+    }
+
+    package func sendReportingDelivery(_ pcmLE16: Data) async -> MicrophoneDelivery {
         await state.sendMicrophone(pcmLE16)
     }
 
@@ -290,6 +311,18 @@ extension CarPlayUDPAudioReceiver {
         private var unwrappedTimestamp: UInt64 = 0
         private var renderedSampleTime: UInt32?
         private var renderedMonotonicNanos: Int64?
+        private var origin: AudioFrame.Origin
+        private var previousPCM: (end: UInt64, samples: UInt64)?
+
+        /// 只暂存一个越过恰好一包的 PCM 提示。时限和后续包都能取走它，先到的生效。
+        private struct Ahead {
+            let stamp: UInt64
+            let missing: UInt64
+            let payload: Data
+            let until: Instant
+            let timer: any CancelToken
+        }
+        private var ahead: Ahead?
         private var decodingSuspended = false
         private var suspendGeneration: UInt64 = 0
         private var started = false
@@ -323,6 +356,7 @@ extension CarPlayUDPAudioReceiver {
             self.forwardsToSink = forwardsToSink
             self.connectionID = connectionID
             self.format = format
+            origin = AudioFrame.Origin(CarPlayLoopbackSource.lane(forStreamType: Int64(streamType)))
             self.cipher = CarPlayAudioStream(sharedSecret: sharedSecret, connectionID: connectionID)
             self.decoder = decoder
             self.clock = clock
@@ -376,42 +410,49 @@ extension CarPlayUDPAudioReceiver {
             return stream
         }
 
-        func sendMicrophone(_ pcmLE16: Data) async {
-            guard !stopped else { return }
+        func sendMicrophone(_ pcmLE16: Data) async -> MicrophoneDelivery {
+            guard !stopped else { return .failed }
             guard let peer = uplinkPeer else {
                 noteUplinkNotReady(kind: "no_peer")
-                return
+                return .failed
             }
             guard let uplinkFormat, let encoder = uplinkEncoder, let packetizer = uplinkPacketizer else {
                 noteUplinkNotReady(kind: "not_ready")
-                return
+                return .failed
             }
             let frameBytes = uplinkFormat.channels * 2
             guard frameBytes > 0, !pcmLE16.isEmpty, pcmLE16.count % frameBytes == 0 else {
                 recordUplinkError(kind: "misaligned")
-                return
+                return .failed
             }
             let totalFrames = UInt32(pcmLE16.count / frameBytes)
             let payloads: [Data]
+            stats.uplinkBlocks += 1
             do {
                 payloads = try encoder.encode(pcmLE16)
             } catch {
                 recordUplinkError(kind: "encode_failed")
-                return
+                return .failed
             }
-            guard !payloads.isEmpty else { return }
+            guard !payloads.isEmpty else {
+                stats.uplinkBuffered += 1
+                return .buffered
+            }
+            stats.uplinkEncoded += payloads.count
             // Opus 编码器固定 20 ms/包（mFramesPerPacket = sampleRate / 50）：即使偶发某次攒包返 0、
             // 下一次连续吐出 2 包，每包时间戳步进仍恒为 sampleRate / 50，不按单次输入均摊折半。
             let perPacketFrames: UInt32 =
                 uplinkFormat.codec == .opus
                 ? UInt32(max(1, uplinkFormat.sampleRate / 50))
                 : max(1, totalFrames / UInt32(payloads.count))
+            var result = MicrophoneDelivery.written
             for payload in payloads {
-                guard !stopped else { return }
+                guard !stopped else { return .failed }
                 let wire: Data
                 do {
                     wire = try packetizer.seal(payload, frames: perPacketFrames)
                 } catch {
+                    result = .failed
                     recordUplinkError(kind: "seal_failed")
                     continue
                 }
@@ -429,9 +470,11 @@ extension CarPlayUDPAudioReceiver {
                             ])
                     }
                 } catch {
+                    result = .failed
                     recordUplinkError(kind: "send_failed")
                 }
             }
+            return result
         }
 
         func setDecodingSuspended(_ suspended: Bool, generation: UInt64? = nil) {
@@ -439,7 +482,12 @@ extension CarPlayUDPAudioReceiver {
                 guard generation >= suspendGeneration else { return }
                 suspendGeneration = generation
             }
+            guard decodingSuspended != suspended else { return }
             decodingSuspended = suspended
+            if suspended {
+                if takeAhead() != nil { stats.suspendedPackets += 1 }
+                breakContinuity()
+            }
         }
 
         func feedback(ntpTimestamp: UInt64) -> Feedback {
@@ -458,6 +506,8 @@ extension CarPlayUDPAudioReceiver {
 
         func stop() async {
             guard !stopped else { return }
+            // 正常流结束没有下一包触发放行。暂停时待发块已经作废，不会在这里复活。
+            releaseAhead()
             stopped = true
             let wasStarted = started
             let pendingRead = readTask
@@ -472,7 +522,7 @@ extension CarPlayUDPAudioReceiver {
             await pendingControl?.value
             continuation?.finish()
             continuation = nil
-            if wasStarted || stats.uplinkPackets > 0 || stats.uplinkErrors > 0 {
+            if wasStarted || stats.uplinkBlocks > 0 || stats.uplinkErrors > 0 {
                 var fields: [DiagnosticNote.Field] = [
                     DiagnosticNote.Field("stream", "\(streamType)"),
                     DiagnosticNote.Field("audioType", audioType),
@@ -485,15 +535,70 @@ extension CarPlayUDPAudioReceiver {
                 if stats.suspendedPackets > 0 {
                     fields.append(DiagnosticNote.Field("suspended", "\(stats.suspendedPackets)"))
                 }
-                if uplinkPeer != nil || stats.uplinkPackets > 0 || stats.uplinkErrors > 0 {
+                if uplinkPeer != nil || stats.uplinkErrors > 0 {
+                    fields.append(DiagnosticNote.Field("micBlocks", "\(stats.uplinkBlocks)"))
+                    fields.append(DiagnosticNote.Field("micBuffered", "\(stats.uplinkBuffered)"))
+                    fields.append(DiagnosticNote.Field("micEncoded", "\(stats.uplinkEncoded)"))
                     fields.append(DiagnosticNote.Field("micPackets", "\(stats.uplinkPackets)"))
                     fields.append(DiagnosticNote.Field("micErrors", "\(stats.uplinkErrors)"))
                 }
                 notes?.record(DiagnosticNote(topic: "carplay.udp_audio.stopped", fields: fields))
+                noteSamples()
             }
         }
 
+        private func noteSamples() {
+            guard let notes, stats.decodedFrames > 0 || stats.emptyDecodes > 0 else { return }
+            var fields: [DiagnosticNote.Field] = [
+                .init("stream", "\(streamType)"), .init("audioType", audioType),
+                .init("rate", "\(format.sampleRate)"), .init("decodedSamples", "\(stats.decodedSamples)"),
+                .init("decodedMs", "\(stats.decodedSamples * 1000 / UInt64(format.sampleRate))"),
+                .init("emptyDecodes", "\(stats.emptyDecodes)"),
+            ]
+            // 压缩解码器会攒包、一次吐多帧，不能用这一次的产量推下一包应该从哪开始。
+            if format.codec == .pcm {
+                fields.append(.init("uncoveredSamples", "\(stats.uncoveredSamples)"))
+                fields.append(.init("reordered", "\(stats.reorderedPackets)"))
+            }
+            notes.record(DiagnosticNote(topic: "carplay.udp_audio.samples", fields: fields))
+        }
+
         private func readLoop(_ incoming: AsyncStream<DatagramPacket>) async {
+            if CarPlayUDPAudioReceiver.buffersPrompt(
+                streamType: streamType, audioType: audioType, format: format),
+                decoder != nil, clock != nil
+            {
+                // 这条流共用一个结构化的到期接收端，不给每个包起任务。读循环结束时和它一起退出。
+                let (expired, signal) = AsyncStream<UInt64>.makeStream()
+                async let deadlines: Void = releaseExpired(expired)
+                await readPackets(incoming, signal: signal)
+                signal.finish()
+                await deadlines
+            } else {
+                await readPackets(incoming, signal: nil)
+            }
+            releaseAhead()
+            continuation?.finish()
+        }
+
+        private func releaseExpired(_ expired: AsyncStream<UInt64>) async {
+            for await stamp in expired where ahead?.stamp == stamp { releaseAhead() }
+        }
+
+        private func takeAhead() -> Ahead? {
+            guard let waiting = ahead else { return nil }
+            ahead = nil
+            waiting.timer.cancel()
+            return waiting
+        }
+
+        private func releaseAhead() {
+            if let waiting = takeAhead() { decode(waiting.payload, at: waiting.stamp) }
+        }
+
+        private func readPackets(
+            _ incoming: AsyncStream<DatagramPacket>, signal: AsyncStream<UInt64>.Continuation?
+        ) async {
             for await datagram in incoming {
                 if stopped || Task.isCancelled { return }
                 let admitted: Bool
@@ -514,8 +619,23 @@ extension CarPlayUDPAudioReceiver {
                     continue
                 }
                 stats.packets += 1
+                let arrival = clock?.now()
                 if let last = lastTimestamp {
                     let delta = Int32(bitPattern: packet.timestamp &- last)
+                    if let waiting = ahead, let arrival {
+                        // 到期信号可能还排在 actor 外面，到达时已经过期的不能再插进来。
+                        if arrival >= waiting.until || delta > 0 {
+                            releaseAhead()
+                        } else if packet.timestamp == UInt32(truncatingIfNeeded: waiting.missing),
+                            packet.samples.count == waiting.payload.count
+                        {
+                            // 只补正好填满这个缺口的一包。反馈时钟已在较新包的位置，不倒拨。
+                            decode(packet.samples, at: waiting.missing)
+                            stats.reorderedPackets += 1
+                            releaseAhead()
+                            continue
+                        }
+                    }
                     if delta <= 0 {
                         stats.latePackets += 1
                         continue
@@ -526,50 +646,79 @@ extension CarPlayUDPAudioReceiver {
                 }
                 lastTimestamp = packet.timestamp
                 renderedSampleTime = packet.timestamp
-                renderedMonotonicNanos = clock?.now().nanos
+                renderedMonotonicNanos = arrival?.nanos
 
                 if decodingSuspended {
                     stats.suspendedPackets += 1
                     continue
                 }
-                guard let decoder else { continue }
-                let pcm: Data
-                do {
-                    pcm = try decoder.decode(packet.samples)
-                } catch ProtocolError.malformed {
-                    recordRejection(kind: "payload_malformed")
-                    continue
-                } catch {
-                    recordRejection(kind: "decode_failed")
+                if let signal, let clock, let arrival, let previous = previousPCM, previous.samples > 0,
+                    unwrappedTimestamp == previous.end + previous.samples,
+                    UInt64(packet.samples.count) == previous.samples * UInt64(2 * format.channels)
+                {
+                    // 仅两侧都是相同长度、正好缺一块时等，不拖首包和顺序包。
+                    // 最多等一个块时长的 1/4，且不超过 5 ms。这是本机上限，不是车机时延。
+                    let wait = TimeSpan(
+                        nanos: min(
+                            5_000_000, Int64(previous.samples) * 250_000_000 / Int64(format.sampleRate)))
+                    let stamp = unwrappedTimestamp
+                    let timer = clock.schedule(after: wait) { signal.yield(stamp) }
+                    ahead = Ahead(
+                        stamp: stamp, missing: previous.end, payload: packet.samples,
+                        until: arrival.adding(wait), timer: timer)
                     continue
                 }
-                guard !pcm.isEmpty else { continue }
-                stats.decodedFrames += 1
-                if stats.decodedFrames == 1 {
-                    notes?.note(
-                        "carplay.udp_audio.first_frame",
-                        [
-                            "stream": "\(streamType)",
-                            "audioType": audioType,
-                            "bytes": "\(pcm.count)",
-                            "sampleTime": "\(packet.timestamp)",
-                        ])
-                }
-                let rate = UInt64(format.sampleRate)
-                let seconds = unwrappedTimestamp / rate
-                let remainder = unwrappedTimestamp % rate
-                let nanos =
-                    seconds &* 1_000_000_000 &+ (remainder * 1_000_000_000 / rate)
-                let ptsNanos = Int64(min(nanos, UInt64(Int64.max)))
-                continuation?.yield(
-                    AudioFrame(
-                        encoding: .pcm,
-                        payload: pcm,
-                        ptsNanos: ptsNanos,
-                        sampleRate: format.sampleRate,
-                        channels: format.channels))
+                decode(packet.samples, at: unwrappedTimestamp)
             }
-            continuation?.finish()
+        }
+
+        private func breakContinuity() {
+            previousPCM = nil
+            origin = AudioFrame.Origin(origin.lane)
+        }
+
+        private func decode(_ samples: Data, at stamp: UInt64) {
+            guard let decoder else { return }
+            let pcm: Data
+            do {
+                pcm = try decoder.decode(samples)
+            } catch ProtocolError.malformed {
+                breakContinuity()
+                return recordRejection(kind: "payload_malformed")
+            } catch {
+                breakContinuity()
+                return recordRejection(kind: "decode_failed")
+            }
+            guard !pcm.isEmpty else {
+                stats.emptyDecodes += 1
+                if format.codec == .pcm { breakContinuity() }
+                return
+            }
+            let count = UInt64(pcm.count / (2 * format.channels))
+            if format.codec == .pcm {
+                if let previousPCM, stamp > previousPCM.end {
+                    stats.uncoveredSamples += stamp - previousPCM.end
+                    origin = AudioFrame.Origin(origin.lane)
+                }
+                previousPCM = (stamp + count, count)
+            }
+            stats.decodedSamples += count
+            stats.decodedFrames += 1
+            if stats.decodedFrames == 1 {
+                notes?.note(
+                    "carplay.udp_audio.first_frame",
+                    [
+                        "stream": "\(streamType)", "audioType": audioType, "bytes": "\(pcm.count)",
+                        "sampleTime": "\(UInt32(truncatingIfNeeded: stamp))",
+                    ])
+            }
+            let rate = UInt64(format.sampleRate)
+            let nanos = (stamp / rate) &* 1_000_000_000 &+ (stamp % rate * 1_000_000_000 / rate)
+            var frame = AudioFrame(
+                encoding: .pcm, payload: pcm, ptsNanos: Int64(clamping: nanos),
+                sampleRate: format.sampleRate, channels: format.channels)
+            frame.origin = origin
+            continuation?.yield(frame)
         }
 
         private func recordRejection(kind: String) {

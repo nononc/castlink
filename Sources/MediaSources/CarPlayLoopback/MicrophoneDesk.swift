@@ -28,8 +28,10 @@ actor MicrophoneDesk {
         /// 要等这一通的声音连接坐下才送得出去（内置的那条路）。坐下之前这条线不算数：不告诉听的人「要」，
         /// 交来的也不往它身上送——不然车那头一开录，头几块没处送。
         var needsOutlet = false
-        /// 送一块出去。返回交出去了没有（内置的那条路上，手机还没把声音连接连上来时没处送）。
-        let send: @Sendable (Data) async -> Bool
+        /// 只有明确要求输入的 Siri 流才给。仅比较前后两条线，绝不写入诊断。
+        var siriStreamID: UInt64?
+        /// 送一块出去。下一级只收下、编码器攒包和实际写出是三件不同的事。
+        let send: @Sendable (Data) async -> MicrophoneDelivery
     }
 
     /// 一条线的四个数：交出去的、排着被挤掉的、对不上（采样率、块长）没收的、没处送的。
@@ -46,23 +48,28 @@ actor MicrophoneDesk {
         var tally = Tally()
     }
 
-    /// 交来的一块，和交的人说的采样率。
-    private struct Chunk: Sendable {
-        let sampleRate: Int
-        let pcm: Data
-    }
-
     /// 等着送的那个短队，和叫醒送声音那个任务的把手。锁里只动数组、换把手——叫醒在锁外做。
     private final class Backlog: @unchecked Sendable {
         private let lock = NSLock()
-        private var chunks: [Chunk] = []
+        private var chunks: [MicrophoneAudio] = []
         private var overflowed = 0
         private var wake: AsyncStream<Void>.Continuation?
+        private var destination: Int?
+
+        /// 在告诉上层之前同步切换目的地。旧线排着的块不转交给新线，即使格式相同。
+        func target(_ id: Int?) {
+            lock.withLock {
+                guard destination != id else { return }
+                destination = id
+                chunks.removeAll()
+                overflowed = 0
+            }
+        }
 
         /// 排进去。返回叫醒用的把手（没开工是 nil：这一块不排，直接丢）。
-        func push(_ chunk: Chunk, limit: Int) -> AsyncStream<Void>.Continuation? {
+        func push(_ chunk: MicrophoneAudio, limit: Int) -> AsyncStream<Void>.Continuation? {
             lock.withLock {
-                guard let wake else { return nil }
+                guard let wake, destination != nil else { return nil }
                 chunks.append(chunk)
                 if chunks.count > limit {
                     chunks.removeFirst()
@@ -80,6 +87,7 @@ actor MicrophoneDesk {
         /// 收工：排着的丢掉，把手交还（调用方在锁外把它收掉）。
         func close() -> AsyncStream<Void>.Continuation? {
             lock.withLock {
+                destination = nil
                 chunks.removeAll()
                 overflowed = 0
                 defer { wake = nil }
@@ -88,7 +96,7 @@ actor MicrophoneDesk {
         }
 
         /// 取最旧的一块，连同上次取过之后被挤掉了几块。
-        func take() -> (chunk: Chunk, overflowed: Int)? {
+        func take() -> (chunk: MicrophoneAudio, overflowed: Int)? {
             lock.withLock {
                 guard !chunks.isEmpty else { return nil }
                 defer { overflowed = 0 }
@@ -101,16 +109,16 @@ actor MicrophoneDesk {
     /// 一个在听的人：把账上的值换成他要的样子再告诉他，换出来和上一次说的一样就不再说一遍（同一路照原样再
     /// SETUP 一次、或者只是 PCM 换成了 Opus 而他只关心采样率，他不该以为要重开）。只在账本里用。
     private final class Hearer: @unchecked Sendable {
-        private let say: (CarPlayMicrophoneFormat?) -> Void
+        private let say: (CarPlayMicrophoneFormat?, MicrophoneRequest?) -> Void
         let finish: () -> Void
 
         init<Value: Sendable & Equatable>(
             _ continuation: AsyncStream<Value>.Continuation,
-            convert: @escaping @Sendable (CarPlayMicrophoneFormat?) -> Value
+            convert: @escaping @Sendable (CarPlayMicrophoneFormat?, MicrophoneRequest?) -> Value
         ) {
             var last: Value?
-            say = { format in
-                let value = convert(format)
+            say = { format, request in
+                let value = convert(format, request)
                 guard value != last else { return }
                 last = value
                 continuation.yield(value)
@@ -118,7 +126,7 @@ actor MicrophoneDesk {
             finish = { continuation.finish() }
         }
 
-        func hear(_ format: CarPlayMicrophoneFormat?) { say(format) }
+        func hear(_ format: CarPlayMicrophoneFormat?, _ request: MicrophoneRequest?) { say(format, request) }
     }
 
     private var entries: [Entry] = []
@@ -126,6 +134,9 @@ actor MicrophoneDesk {
     private var listeners: [Int: Hearer] = [:]
     private var lastListener = 0
     private var notes: (any DiagnosticNotes)?
+    private var clock: (any TimeSource)?
+    private var request: MicrophoneRequest?
+    private var invocation: (line: Int, at: Instant)?
     /// 喊停之后到下一次开工之前：来记的不收。
     private var working = false
     /// 比这一通早的通话已经被顶掉了：它们名下再来记的不收（旧通话的控制连接可能还在处理顶掉之前收到的
@@ -138,6 +149,7 @@ actor MicrophoneDesk {
     private nonisolated let backlog = Backlog()
 
     deinit {
+        request?.withdrawn?.fire()
         pump?.cancel()
         backlog.close()?.finish()
         for listener in listeners.values { listener.finish() }
@@ -146,8 +158,9 @@ actor MicrophoneDesk {
     // MARK: 开工、收工
 
     /// 接收端起来了：之后来记的线收，交来的声音有人送。
-    func begin(notes: (any DiagnosticNotes)?) {
+    func begin(notes: (any DiagnosticNotes)?, clock: (any TimeSource)? = nil) {
         self.notes = notes
+        self.clock = clock
         working = true
         guard pump == nil else { return }
         let (wake, wakeUp) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
@@ -163,6 +176,7 @@ actor MicrophoneDesk {
     /// 喊停：线都收掉（听的人收到「不要」），之后来记的不收，排着的声音丢掉，送声音的任务走完。
     func stop() async {
         working = false
+        clock = nil
         oldestLiveCall = 0
         release(where: { _ in true }, why: "stopped")
         outlets.removeAll()
@@ -174,10 +188,26 @@ actor MicrophoneDesk {
 
     // MARK: 记账
 
+    /// 按下只标记当前在要的那条线，本身不发要求。只认紧接着的一次 SETUP，时限和事件队列相同。
+    func userInvokedSiri() {
+        guard let clock, let current = entries.last(where: counts), current.line.siriStreamID != nil else {
+            return
+        }
+        invocation = (current.id, clock.now())
+    }
+
     /// 记上一条线。同一通、同一类型原来的那条换掉。
     func open(_ line: Line) {
         guard working, line.call >= oldestLiveCall else { return }
         let (call, type) = (line.call, line.streamType)
+        var renewedAt: Instant?
+        if let invocation, let current = entries.last(where: counts), current.id == invocation.line,
+            current.line.call == call, current.line.streamType == type,
+            let previous = current.line.siriStreamID, let next = line.siriStreamID, previous != next,
+            let now = clock?.now(), now <= invocation.at.adding(EventBox.pendingLifetime)
+        {
+            renewedAt = invocation.at
+        }
         release(where: { $0.call == call && $0.streamType == type }, why: "replaced", quiet: true)
         lastID += 1
         entries.append(Entry(id: lastID, line: line))
@@ -188,7 +218,7 @@ actor MicrophoneDesk {
                 "rate": "\(line.format.sampleRate)", "codec": line.format.opus ? "opus" : "pcm",
                 "path": line.path,
             ])
-        announce()
+        announce(renewedAt: renewedAt)
     }
 
     /// 手机要了、我们送不了：只记一笔为什么。
@@ -255,6 +285,16 @@ actor MicrophoneDesk {
     nonisolated func demands<Value: Sendable & Equatable>(
         as convert: @escaping @Sendable (CarPlayMicrophoneFormat?) -> Value
     ) -> AsyncStream<Value> {
+        subscribe { format, _ in convert(format) }
+    }
+
+    nonisolated func requests() -> AsyncStream<MicrophoneRequest?> {
+        subscribe { _, request in request }
+    }
+
+    private nonisolated func subscribe<Value: Sendable & Equatable>(
+        _ convert: @escaping @Sendable (CarPlayMicrophoneFormat?, MicrophoneRequest?) -> Value
+    ) -> AsyncStream<Value> {
         let (stream, continuation) = AsyncStream<Value>.makeStream()
         let hearer = Hearer(continuation, convert: convert)
         let registration = Task { [weak self] () -> Int? in
@@ -276,7 +316,7 @@ actor MicrophoneDesk {
     private func listen(_ hearer: Hearer) -> Int {
         lastListener += 1
         listeners[lastListener] = hearer
-        hearer.hear(demand)
+        hearer.hear(demand, request)
         return lastListener
     }
 
@@ -284,16 +324,28 @@ actor MicrophoneDesk {
         listeners[id] = nil
     }
 
-    private func announce() {
-        let now = demand
-        for listener in listeners.values { listener.hear(now) }
+    private func announce(renewedAt: Instant? = nil) {
+        let active = entries.last(where: counts)
+        backlog.target(active?.id)
+        if invocation?.line != active?.id { invocation = nil }
+        let format = active?.line.format
+        if request?.sampleRate != format?.sampleRate {
+            request?.withdrawn?.fire()
+            request = format.map { MicrophoneRequest(sampleRate: $0.sampleRate) }
+            request?.withdrawn = OneShotSignal()
+        }
+        if let renewedAt, let active {
+            // 语音操作和采样率是两个独立条件。即使这一条换了速率，也要把这次动作交给编排器判断。
+            request?.renewal = (active.id, renewedAt)
+        }
+        for listener in listeners.values { listener.hear(format, request) }
     }
 
     // MARK: 送声音
 
     /// 交一块麦克风的声音。不等：排进短队就返回。
-    nonisolated func deliver(_ pcm: Data, sampleRate: Int) {
-        backlog.push(Chunk(sampleRate: sampleRate, pcm: pcm), limit: Self.backlogLimit)?.yield()
+    nonisolated func deliver(_ audio: MicrophoneAudio) {
+        backlog.push(audio, limit: Self.backlogLimit)?.yield()
     }
 
     /// 把排着的送出去。没有线在要的丢掉；采样率、块长和算数的那条线对不上的不收。
@@ -302,17 +354,21 @@ actor MicrophoneDesk {
     /// 好等到「排着的都处理完了」。
     func drain() async {
         while let (chunk, overflowed) = backlog.take() {
-            guard let index = entries.lastIndex(where: counts) else { continue }
+            guard let index = entries.lastIndex(where: counts), chunk.receipt?.withdrawn?.isFired != true
+            else {
+                continue
+            }
             let (id, line) = (entries[index].id, entries[index].line)
             entries[index].tally.dropped += overflowed
             guard chunk.sampleRate == line.format.sampleRate, chunk.pcm.count == line.format.chunkBytes else {
                 entries[index].tally.refused += 1
                 continue
             }
-            let handed = await line.send(chunk.pcm)
-            // 送的工夫里这条线可能已经收掉了：还在才记数。
-            guard let still = entries.firstIndex(where: { $0.id == id }) else { continue }
-            if handed { entries[still].tally.sent += 1 } else { entries[still].tally.lost += 1 }
+            let result = await line.send(chunk.pcm)
+            // 发送时可能已经换线，旧结果不能点亮新线。「sent」仍只数交给下一级的块，非写出的包数。
+            guard let still = entries.lastIndex(where: counts), entries[still].id == id else { continue }
+            chunk.receipt?.report(result)
+            if result == .failed { entries[still].tally.lost += 1 } else { entries[still].tally.sent += 1 }
         }
     }
 

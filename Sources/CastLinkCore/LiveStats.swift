@@ -1,3 +1,4 @@
+import CastLinkPorts
 import Foundation
 
 /// 一条会话此刻还没发出去的有多少。接收端哪一种说得准就给哪一种。
@@ -67,21 +68,97 @@ public struct SinkLiveStats: Sendable, Equatable {
     }
 }
 
+/// 上行能观察到哪一步。「已写出」也仅指本地写成功，不能推断手机已收到或语音已识别。
+public enum MicrophoneDelivery: Sendable, Equatable {
+    case received
+    case handedOff
+    case buffered
+    case written
+    case failed
+}
+
 /// 接收端那头的麦克风此刻有没有在往内容源送（车载界面里用语音助手、打电话时才会开）。
 public enum MicrophoneUplink: Sendable, Equatable {
     case off
+    /// 已请求，最近一秒还没有完整样本。
     case on(sampleRate: Int)
+    /// 本次要求尚未撤回，但录音流已经无样本结束。
+    case noData
+    case receiving(sampleRate: Int, level: PCMLoudness, delivery: MicrophoneDelivery)
     /// 没在送，而且这台接收端明说它没有麦克风（亿连车机握手里报的 `supportMic` 是假，
     /// `SinkSession.receiverHasMicrophone == false`）：内容源要也不请它录。界面据此说一句「车机报没有麦克风」，
     /// 不写成「麦克风关闭」——那像是随时能开。
     case receiverHasNone
 }
 
-/// 转麦克风的那个任务把「开着没有」写在这里，编排器被问到时从这里读。任务不在编排器里跑，所以用锁。
+/// 每次录音单独计量。接收、交出与异步出口的回报各有时刻；只在读数时看最近一秒，不留声音。
 final class MicrophoneUplinkBoard: @unchecked Sendable {
+    private struct Recording {
+        let id: Int
+        let rate: Int
+        var levels = PCMActivity()
+        var handedOff: Instant?
+        var outcome: (at: Instant, result: MicrophoneDelivery)?
+
+        func reading(at now: Instant) -> MicrophoneUplink {
+            guard let level = levels.peak(at: now) else { return .on(sampleRate: rate) }
+            let delivery: MicrophoneDelivery
+            if let outcome, now < outcome.at.adding(PCMActivity.window) {
+                delivery = outcome.result
+            } else if let handedOff, now < handedOff.adding(PCMActivity.window) {
+                delivery = .handedOff
+            } else {
+                delivery = .received
+            }
+            return .receiving(sampleRate: rate, level: level, delivery: delivery)
+        }
+    }
+
+    let clock: any TimeSource
     private let lock = NSLock()
     private var state = MicrophoneUplink.off
+    private var recording: Recording?
+    private var nextID = 0
 
-    var current: MicrophoneUplink { lock.withLock { state } }
-    func set(_ next: MicrophoneUplink) { lock.withLock { state = next } }
+    init(clock: any TimeSource) { self.clock = clock }
+
+    var current: MicrophoneUplink {
+        let now = clock.now()
+        return lock.withLock { recording?.reading(at: now) ?? state }
+    }
+
+    func set(_ next: MicrophoneUplink) {
+        lock.withLock {
+            recording = nil
+            state = next
+        }
+    }
+
+    func begin(_ request: MicrophoneRequest) -> MicrophoneReceipt {
+        let id = lock.withLock {
+            nextID += 1
+            recording = Recording(id: nextID, rate: request.sampleRate)
+            return nextID
+        }
+        return MicrophoneReceipt(withdrawn: request.withdrawn) { [weak self] result in
+            self?.report(result, for: id)
+        }
+    }
+
+    func received(_ level: PCMLoudness) {
+        let now = clock.now()
+        lock.withLock { recording?.levels.record(level, at: now) }
+    }
+
+    private func report(_ result: MicrophoneDelivery, for id: Int) {
+        let now = clock.now()
+        lock.withLock {
+            guard recording?.id == id else { return }
+            if result == .handedOff {
+                recording?.handedOff = now
+            } else {
+                recording?.outcome = (now, result)
+            }
+        }
+    }
 }

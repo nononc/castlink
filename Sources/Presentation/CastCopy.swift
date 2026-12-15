@@ -885,7 +885,7 @@ public struct CastCopy: Sendable, Equatable {
     public var sendBacklog: String { pick("发送积压", "Queued") }
     public var millisecondsUnit: String { pick("毫秒", "ms") }
     public var carAudio: String { pick("车机声音", "Car Audio") }
-    public var audioTransmitting: String { pick("传输中", "Playing") }
+    public var audioTransmitting: String { pick("传输中", "Sending") }
     /// 旁白里两样之间的停顿。
     public var spokenPause: String { pick("，", ", ") }
     /// 屏上那一句给旁白念的样子：「 · 」换成停顿，单位的缩写和斜杠写全，拿不到的「—」说「暂无」。
@@ -931,10 +931,30 @@ public struct CastCopy: Sendable, Equatable {
         }
     }
     public func kilohertz(_ value: String) -> String { "\(value) kHz" }
-    public var liveFlowing: String { pick("有声", "playing") }
-    public var liveSilent: String { pick("无声", "silent") }
+    public var liveFlowing: String { pick("有信号", "signal") }
+    public var liveSilent: String { pick("静音", "silent") }
+    var liveNoData: String { pick("无数据", "no data") }
+    var liveData: String { pick("有数据", "data received") }
+    func liveLevel(_ level: PCMLoudness, sourceOnly: Bool = false) -> String {
+        switch level {
+        case .zero: return liveSilent
+        case .faint: return pick("电平低", "low level")
+        case .audible: return sourceOnly ? pick("源有信号", "source signal") : liveFlowing
+        }
+    }
     public func liveMicrophone(_ kilohertz: String) -> String {
         pick("麦克风 \(kilohertz) kHz", "mic \(kilohertz) kHz")
+    }
+    var liveMicrophoneWaiting: String { pick("等待数据", "waiting for data") }
+    var liveMicrophoneEmpty: String { pick("麦克风无数据，本次请求已结束", "no mic data, request ended") }
+    func liveMicrophoneDelivery(_ delivery: MicrophoneDelivery) -> String {
+        switch delivery {
+        case .received: return pick("已收到数据", "data received")
+        case .handedOff: return pick("已交给转发端", "handed off")
+        case .buffered: return pick("编码缓冲中", "buffering")
+        case .written: return pick("已写出", "written")
+        case .failed: return pick("转发失败", "forwarding failed")
+        }
     }
     public var liveMicrophoneOff: String { pick("麦克风关闭", "mic off") }
     /// 转车机麦克风的那一项开着、而这台车机在握手里明说它没有麦克风：不请它录，这里说一句。

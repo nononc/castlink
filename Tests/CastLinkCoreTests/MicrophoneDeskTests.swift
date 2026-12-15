@@ -7,6 +7,12 @@ import XCTest
 
 @testable import CarPlayLoopback
 
+private extension MicrophoneDesk {
+    nonisolated func deliver(_ pcm: Data, sampleRate: Int) {
+        deliver(MicrophoneAudio(sampleRate: sampleRate, pcm: pcm))
+    }
+}
+
 /// 手机向车要麦克风的声音那本账（`MicrophoneDesk`）、「这一条 SETUP 是不是在要」的认法（`CarPlayMicrophoneAsk`），
 /// 和内置那条路上怎么封包送回手机（`BuiltInMicrophone`）。接收端整条走下来的在
 /// `CarPlayMicrophoneScenarioTests`。
@@ -24,7 +30,7 @@ final class MicrophoneDeskTests: XCTestCase {
         ) -> MicrophoneDesk.Line {
             MicrophoneDesk.Line(
                 call: call, streamType: type, format: CarPlayMicrophoneFormat(sampleRate: rate, opus: opus),
-                path: "outside", send: { [self] in await take($0) })
+                path: "outside", send: { [self] in await take($0) ? .written : .failed })
         }
 
         private func take(_ pcm: Data) async -> Bool {
@@ -138,9 +144,11 @@ final class MicrophoneDeskTests: XCTestCase {
         }
         for type in [101, 102, 110, 0] { XCTAssertNil(ask(type: type), "流 \(type) 不算") }
 
-        // 口：有没有 `input` 不要紧，要紧的是有一个能发过去的口。
+        // 旧请求可以省略 input，但明确拒绝或无法确认时，有口也不能开。
         XCTAssertEqual(ask(fields: ["dataPort": .integer(1)])?.peerPort, 1, "不带 input、带口：算")
         XCTAssertEqual(ask(fields: ["dataPort": .integer(65535)])?.peerPort, 65535)
+        XCTAssertNil(ask(fields: ["input": .bool(false), "dataPort": .integer(6002)]), "明确不要输入优先于端口")
+        XCTAssertNil(ask(fields: ["input": .string("false"), "dataPort": .integer(6002)]))
         XCTAssertNil(ask(fields: ["input": .bool(true)]), "说了要、没给口：没处发，不算")
         XCTAssertNil(ask(fields: ["input": .bool(true), "dataPort": .integer(0)]))
         XCTAssertNil(ask(fields: ["input": .bool(true), "dataPort": .integer(65536)]))
@@ -222,7 +230,7 @@ final class MicrophoneDeskTests: XCTestCase {
         await desk.stop()
     }
 
-    /// 换一种听法（只听采样率——编排器要的就是这个）：换出来和上一次一样的不重复给。同一路从 PCM 换成
+    /// 换一种听法（只听采样率）：换出来和上一次一样的不重复给。同一路从 PCM 换成
     /// Opus、采样率没变，这样听的人听不到第二遍；照原样听的人听得到。
     func testAListenerOnlyHearsWhatChangesInTheShapeItAskedFor() async throws {
         let desk = MicrophoneDesk()
@@ -238,6 +246,67 @@ final class MicrophoneDeskTests: XCTestCase {
         try await waitUntil("照原样听的：每一次变化") { whole.trace == ["-", "16000", "16000opus", "24000opus", "-"] }
         try await waitUntil("只听采样率的：采样率变了才有") { ratesOnly.trace == ["-", "16000", "24000", "-"] }
         await desk.stop()
+    }
+
+    func testOnlyTheNextDistinctSiriSetupOnTheSameLiveLineCanRenewADemand() async throws {
+        let desk = MicrophoneDesk()
+        let clock = VirtualClock()
+        await desk.begin(notes: nil, clock: clock)
+        let requests = Listener(desk.requests()) { $0.map { $0.renewal == nil ? "要" : "再要" } ?? "-" }
+        let formats = Listener(desk.demands())
+        try await waitUntil("两个订阅都已登记") { requests.trace == ["-"] && formats.trace == ["-"] }
+        func setup(_ id: UInt64?) async {
+            var line = Outlet().line()
+            line.siriStreamID = id
+            await desk.open(line)
+        }
+        await desk.userInvokedSiri()  // 尚未有要求。
+        await setup(11)
+        await setup(12)  // 只有流号变了。
+        await desk.userInvokedSiri()
+        await setup(12)  // 这次是同一条。不能把这次按键留给后续自动换流。
+        await setup(13)
+        await desk.userInvokedSiri()
+        clock.advance(by: .milliseconds(3001))
+        await setup(14)
+        await desk.userInvokedSiri()
+        await setup(nil)
+        await setup(15)
+        await desk.userInvokedSiri()
+        await setup(16)
+        await setup(17)
+        await desk.userInvokedSiri()
+        await desk.close(call: 1, types: [100], why: "teardown")
+        await setup(18)
+        await setup(19)
+        await desk.stop()
+        try await waitUntil("两次撤回均已处理") {
+            requests.trace.filter { $0 == "-" }.count == 3 && formats.trace.filter { $0 == "-" }.count == 3
+        }
+        XCTAssertEqual(requests.trace, ["-", "要", "再要", "-", "要", "-"])
+        XCTAssertEqual(formats.trace, ["-", "16000", "-", "16000", "-"])
+    }
+
+    func testExplicitSiriRenewalSurvivesARateChangeButDoesNotAuthorizeTheNextChange() async throws {
+        let desk = MicrophoneDesk()
+        await desk.begin(notes: nil, clock: VirtualClock())
+        let requests = Listener(desk.requests()) { request in
+            guard let request else { return "-" }
+            return "\(request.sampleRate)" + (request.renewal == nil ? "" : "+")
+        }
+        try await waitUntil("已订阅") { requests.trace == ["-"] }
+        var first = Outlet().line(rate: 24000)
+        first.siriStreamID = 1
+        await desk.open(first)
+        await desk.userInvokedSiri()
+        var second = Outlet().line(rate: 16000)
+        second.siriStreamID = 2
+        await desk.open(second)
+        first.siriStreamID = 3
+        await desk.open(first)
+        await desk.stop()
+        try await waitUntil("最后收到撤回") { requests.trace.count == 5 }
+        XCTAssertEqual(requests.trace, ["-", "24000", "16000+", "24000", "-"])
     }
 
     /// 内置的那条路上的线要等这一通的声音连接坐下才算数：坐下之前不告诉听的人、交来的不往它身上送；
@@ -444,6 +513,32 @@ final class MicrophoneDeskTests: XCTestCase {
             microphoneNotes(notes, with: ["state", "sent", "dropped", "refused", "lost"]),
             ["state=wanted", "state=released sent=5 dropped=5 refused=0 lost=0"])
         await desk.stop()
+    }
+
+    /// 旧出口的第一块在途时撤回/换线；它后面排着的块即使同样是 16 kHz，也不能给下一次要求。
+    func testQueuedMicrophoneAudioDoesNotCrossReleaseOrSameRateReplacement() async throws {
+        for release in [true, false] {
+            let desk = MicrophoneDesk()
+            await desk.begin(notes: nil)
+            let old = Outlet()
+            let next = Outlet()
+            old.hold()
+            defer { old.release() }
+            await desk.open(old.line())
+            desk.deliver(Self.chunk(1), sampleRate: 16000)
+            try await waitUntil("第一块正在交给旧出口") { old.sendsEntered == 1 }
+            desk.deliver(Self.chunk(2), sampleRate: 16000)
+            if release {
+                await desk.close(call: 1, types: [100], why: "teardown")
+                desk.deliver(Self.chunk(3), sampleRate: 16000)
+            }
+            await desk.open(next.line())
+            desk.deliver(Self.chunk(4), sampleRate: 16000)
+            old.release()
+            try await waitUntil("新出口已收到它自己的第一块") { next.marks.last == 4 }
+            XCTAssertEqual(next.marks, [4], "旧的和没有线时交来的都不能在新出口重放")
+            await desk.stop()
+        }
     }
 
     /// 没有线在要的时候交来的丢掉，不留到下一次有人要；那条路说「没处送」的另记一个数。

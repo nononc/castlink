@@ -33,7 +33,7 @@ enum ScriptedFrames {
     /// 不带参数集的关键帧：只有一个 IDR 片。CarPlay 开流时先单独发参数集、头一个关键帧不自带（89/89 读到；
     /// 按个数推：后来的关键帧自己也不带，不是直接读到的）；遇到不带参数集的关键帧时，得有人把参数集补到它前面（补齐之后 `read(_:)` 才认）。
     static func bareKeyframe(_ sequence: Int) -> Data {
-        SyntheticH264.startCode + Data([0x65]) + marker(sequence)
+        SyntheticH264.startCode + SyntheticH264.idrHeader + marker(sequence)
     }
 
     /// 从收到的访问单元里读回帧号。读不出（结构不对、校验不过）返回 nil——内容被破坏了。
@@ -47,7 +47,8 @@ enum ScriptedFrames {
             types.append(type)
             if type == 5 || type == 1 {
                 guard picture == nil else { return nil }
-                picture = Data(unit.dropFirst())
+                if type == 5, !unit.starts(with: SyntheticH264.idrHeader) { return nil }
+                picture = Data(unit.dropFirst(type == 5 ? SyntheticH264.idrHeader.count : 1))
             }
         }
         guard let body = picture, body.count == 4 + checkLength else { return nil }

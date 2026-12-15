@@ -13,7 +13,7 @@
 # round-N.out，过了的不留。退出码：有失败为 1。
 #
 # 几点规矩：
-# - 跑的是测试可执行文件的**副本**（连同它的 .so 拷到输出目录），所以跑的过程中可以接着改代码、重新构建。
+# - 跑的是测试可执行文件的**副本**（连同它的 .so 和资源包拷到输出目录），所以跑的过程中可以接着改代码、重新构建。
 # - 整个过程带 `nice -n 19`：该脚本为长时间高负载复现任务，降低优先级以避免抢占日常门禁与构建资源。
 #   测试进程和空转进程同一个优先级，在这几个核上照样互相抢。
 # - 空转进程（`yes`）由本脚本起、退出时收掉；被信号打断也收。
@@ -38,6 +38,11 @@ if [ ! -x "$products/$target-test-runner" ]; then
 fi
 mkdir -p "$out/bin"
 cp "$products/$target-test-runner" "$products/$target.so" "$out/bin/" || exit 2
+# Bundle.module 从测试副本旁边取资源（包括 CarPlay 主屏图标），缺包时会直接退出。
+for bundle in "$products"/CastLink_*.bundle; do
+    [ -d "$bundle" ] || continue
+    cp -R "$bundle" "$out/bin/" || exit 2
+done
 runner="$out/bin/$target-test-runner"
 : > "$out/summary.txt"
 

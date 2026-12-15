@@ -50,7 +50,6 @@ private enum DNSSDText {
         pointer.map { String(cString: $0) }
     }
 
-    static func isLoopback(_ address: String) -> Bool { address.hasPrefix("127.") || address == "::1" }
 }
 
 /// dnssd 各个调用里的「哪块网卡」。
@@ -113,8 +112,7 @@ private final class BrowseSession: @unchecked Sendable {
         var resolved = false
         var port: UInt16 = 0
         var txt: [String: String] = [:]
-        var addresses: [String] = []
-        var announced: ServiceInstance?
+        var addresses = DNSSDAddresses()
         var settling = false
         /// 这一次浏览里它是第几个冒出来的名字（从 1 数）。记录里拿它认是哪一台——不记名字。
         let ordinal: Int
@@ -167,7 +165,8 @@ private final class BrowseSession: @unchecked Sendable {
     /// 从「网络上有了这台车机」到「它进了列表」有四步，哪一步慢以前读不出来（实车上见过：车连上手机热点到
     /// 车机出现在列表里隔了 52 秒）：`heard` 系统的浏览答复里出现了这个名字；`resolved`
     /// 解析出了它的主机名和端口；`addressed` 查到了它的头一个地址；`reported` 报给了上面（之后才进列表）。
-    /// `gone` 它下线了。只记第几台和毫秒数，不记名字、主机名、地址。
+    /// `resolved` 后还没到 `addressed`、或又报 `address_lost`，都在等地址；`gone` 才是服务下线了。
+    /// 只记第几台和毫秒数，不记名字、主机名、地址。
     private func noteStage(_ stage: String, _ entry: Entry) {
         guard let notes else { return }
         if stage != "gone" {
@@ -268,13 +267,15 @@ private final class BrowseSession: @unchecked Sendable {
             startResolve(entry)
         } else if let entry = entries[name] {
             entry.interfaces.remove(interface)
-            guard entry.interfaces.isEmpty else { return }
+            if !entry.interfaces.isEmpty {
+                entry.addresses.removeInterface(interface)
+                publish(entry)
+                return
+            }
             release(entry)
             entries[name] = nil
             noteStage("gone", entry)
-            if entry.announced != nil {
-                continuation.yield(.disappeared(ServiceInstanceID(name: name, type: self.type)))
-            }
+            if let gone = entry.addresses.withdraw() { continuation.yield(gone) }
         }
     }
 
@@ -318,7 +319,7 @@ private final class BrowseSession: @unchecked Sendable {
 
     private func resolved(_ entry: Entry, fullName: String, host: String, port: UInt16, txt: [String: String])
     {
-        guard !stopped, !entry.resolved else { return }
+        guard !stopped, entries[entry.name] === entry, !entry.resolved else { return }
         entry.resolved = true
         entry.port = port
         entry.txt = txt
@@ -369,7 +370,7 @@ private final class BrowseSession: @unchecked Sendable {
     }
 
     private static let addressReply: DNSServiceGetAddrInfoReply = {
-        _, flags, _, error, _, address, _, context in
+        _, flags, interface, error, _, address, _, context in
         guard let context else { return }
         guard error == 0 else {
             let entry = Unmanaged<Entry>.fromOpaque(context).takeUnretainedValue()
@@ -382,17 +383,16 @@ private final class BrowseSession: @unchecked Sendable {
         else { return }
         let literal = String(decoding: buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
         let entry = Unmanaged<Entry>.fromOpaque(context).takeUnretainedValue()
-        entry.session.addressed(entry, literal, added: flags & DNSServiceFlags(kDNSServiceFlagsAdd) != 0)
+        entry.session.addressed(
+            entry, literal, on: interface, added: flags & DNSServiceFlags(kDNSServiceFlagsAdd) != 0)
     }
 
-    private func addressed(_ entry: Entry, _ literal: String, added: Bool) {
-        guard !stopped else { return }
+    private func addressed(_ entry: Entry, _ literal: String, on interface: UInt32, added: Bool) {
+        guard !stopped, entries[entry.name] === entry else { return }
+        entry.addresses.record(literal, on: interface, added: added)
         if added {
-            if !entry.addresses.contains(literal) { entry.addresses.append(literal) }
             entry.addressRetry.reset()
             noteStage("addressed", entry)
-        } else {
-            entry.addresses.removeAll { $0 == literal }
         }
         publish(entry)
     }
@@ -405,7 +405,7 @@ private final class BrowseSession: @unchecked Sendable {
     }
 
     private func txtChanged(_ entry: Entry, _ txt: [String: String]) {
-        guard !stopped else { return }
+        guard !stopped, entries[entry.name] === entry else { return }
         entry.txt = txt
         publish(entry)
     }
@@ -416,8 +416,10 @@ private final class BrowseSession: @unchecked Sendable {
 
     /// 有地址了才算「出现」；之后内容有变才发「更新」。
     private func publish(_ entry: Entry) {
-        guard entry.resolved, !entry.addresses.isEmpty else { return }
-        guard entry.announced == nil else { return emit(entry) }
+        guard entry.resolved else { return }
+        // 已报出的地址一旦失效就撤回，不等 PTR 也消失。第一次出现仍然等地址合并。
+        if entry.addresses.isAnnounced { return emit(entry) }
+        guard !entry.addresses.isEmpty else { return }
         guard !entry.settling else { return }
         entry.settling = true
         queue.asyncAfter(deadline: .now() + .milliseconds(Self.settleMillis)) { [self] in
@@ -428,18 +430,13 @@ private final class BrowseSession: @unchecked Sendable {
     }
 
     private func emit(_ entry: Entry) {
-        guard entry.resolved, !entry.addresses.isEmpty else { return }
-        // 回环地址排到最后：服务在本机时它排在最前，而从别的设备连不上它。
-        let ordered =
-            entry.addresses.filter { !DNSSDText.isLoopback($0) }
-            + entry.addresses.filter(DNSSDText.isLoopback)
-        let instance = ServiceInstance(
-            id: ServiceInstanceID(name: entry.name, type: type), addresses: ordered, port: entry.port,
-            txt: entry.txt)
-        guard instance != entry.announced else { return }
-        if entry.announced == nil { noteStage("reported", entry) }
-        continuation.yield(entry.announced == nil ? .appeared(instance) : .updated(instance))
-        entry.announced = instance
+        guard !stopped, entries[entry.name] === entry, entry.resolved,
+            let event = entry.addresses.event(
+                id: ServiceInstanceID(name: entry.name, type: type), port: entry.port, txt: entry.txt)
+        else { return }
+        if case .appeared = event { noteStage("reported", entry) }
+        if case .disappeared = event { noteStage("address_lost", entry) }
+        continuation.yield(event)
     }
 }
 

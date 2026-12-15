@@ -636,6 +636,24 @@ final class MediaChannelTests: XCTestCase {
         await channel.close()
     }
 
+    /// 在读循环里验过连接之后，跨到媒体队列这一步也可能越过换口。
+    func testCreditIsCheckedAgainAtTheQueueWhenTheReaderArrivesLate() async {
+        let channel = MediaChannel(prefetch: 0, holdNanos: 0)
+        await channel.attach(RecordingTransport(), link: 1, keyframeSink: {})
+        await channel.detach(link: 1)
+        await channel.grantCredit(link: 1)
+        let detached = await channel.creditSnapshot
+        XCTAssertEqual(detached, 0, "放下了的口不再收信用")
+        await channel.attach(RecordingTransport(), link: 2, keyframeSink: {})
+        await channel.grantCredit(link: 1)
+        let stale = await channel.creditSnapshot
+        XCTAssertEqual(stale, 0)
+        await channel.grantCredit(link: 2)
+        let current = await channel.creditSnapshot
+        XCTAssertEqual(current, 1)
+        await channel.close()
+    }
+
     /// 旧连接的读循环收尾得晚（车机切走又马上切回来）：那时已经换上新的一条了，「第 1 条没了」不能把
     /// 第 2 条放下。同一条、或者没说是第几条的，照常放下。
     func testALateDetachOfAnOlderLinkLeavesTheNewOneAttached() async throws {

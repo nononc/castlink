@@ -5465,6 +5465,37 @@ final class BluetoothOneTapCastScenarioTests: XCTestCase {
         await controller.stopCasting()
     }
 
+    /// 有存量热点、正在先问车机有没有更新时，只有本来就要找的那一台可以提前走局域网。
+    func testOnlyTheCarWhoseSavedHotspotIsBeingRefreshedCanAutoConnectDuringTheFetch() async throws {
+        let other = DiscoveredPeer(
+            id: "192.168.43.2:10930", name: "另一台", sinkID: Self.car.sinkID, identity: "HU-OTHER")
+        let store = InMemoryKeyValueStore()
+        RememberedCars(store: store).used(other, at: Date(timeIntervalSince1970: 1_700_000_000))
+        let rig = Rig(flow: true, store: store, autoAsks: true, listsCars: true)
+        defer { rig.monitor.stop() }
+        try await usedTheCarOnceThenWentHome(rig)
+        rig.clock.advance(by: CastController.idleLongEnoughToRearm)
+        rig.heard.set(true)
+        let before = rig.starts.count
+        let controller = rig.controller
+        await controller.castToLastReceiverJoiningItsHotspot()
+        try await waitUntil("先经蓝牙取最新热点") { rig.bluetooth.asks == 1 }
+        rig.phone.join("Car-AP")
+        rig.phoneArrivesOnTheCarWiFi()
+        await controller.refreshLocalAddresses()
+        rig.sink.appear(other)
+        try await waitUntil("另一台用过的车先报到") { await controller.snapshot.receivers.rows.count == 1 }
+        XCTAssertEqual(rig.starts.count, before, "别的车不能抢走这一回")
+        rig.sink.appear(Self.car)
+        try await waitUntil("目标也报到了") { await controller.snapshot.receivers.rows.count == 2 }
+        let started = rig.notes.notes(about: "cast.start").dropFirst(before)
+        XCTAssertEqual(started.map { $0["peer"] }, [Self.car.id])
+        XCTAssertEqual(started.map { $0["by"] }, ["auto"], "目标本身可立即直连")
+        rig.bluetooth.ends(.callsOff)
+        try await waitUntil("蓝牙已收尾") { rig.bluetooth.answered == 1 }
+        await controller.stopCasting()
+    }
+
     /// 蓝牙里听不到的时候，「等它收了场才回来」的那个口子接着也不先问：当场拿存着的去连。
     func testWithNoCarHeardTheSavedHotspotIsUsedAtOnceEvenWhenTheWaitingAskIsWired() async throws {
         let rig = Rig(flow: true, autoAsks: true)

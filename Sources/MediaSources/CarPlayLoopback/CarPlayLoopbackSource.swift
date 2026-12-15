@@ -17,7 +17,7 @@ import RTSPMessage
 /// 连接按「通话」组织（`CallDesk`）：一条控制连接验证通过才成为当前通话；没打通的、来探测的连接不占位置，
 /// 手机重拨照样接。手机走了（连接都断了）帧流不结束——车机那头还连着——手机回来接着出画面，从参数集和
 /// 关键帧开始；同一通电话里手机只停画面再重新起（锁屏）也一样。帧流只在 `stop()` 时结束。
-public final class CarPlayLoopbackSource: ProjectionSource, @unchecked Sendable {
+public final class CarPlayLoopbackSource: InitialScreenAdjustable, @unchecked Sendable {
     public let id = SourceID("carplay.loopback")
     public let capabilities: SourceCapabilities
 
@@ -93,11 +93,14 @@ public final class CarPlayLoopbackSource: ProjectionSource, @unchecked Sendable 
     /// 事件通道。不标 `private`：整条链路上「哪一通的通道由谁来摘」的接线，用例要直接摆布它才钉得住
     /// （`CarPlayEventChannelCallWiringTests`）。
     let events: EventBox
-    private var formatStorage: NegotiatedFormat = .hd1080p30
-    private var format: NegotiatedFormat {
-        get { lock.withLock { formatStorage } }
-        set { lock.withLock { formatStorage = newValue } }
+    private struct Screen: Sendable {
+        let format: NegotiatedFormat
+        let display: CarPlayDisplayDeclaration
     }
+    private var screen: Screen
+    /// 在第一条控制连接获准时冻结；断开也不解冻，同一趟重拨仍是这块屏。
+    private var screenFixed = true
+    private var format: NegotiatedFormat { lock.withLock { screen.format } }
 
     /// - Parameter authSetup: 配件认证这一步（`POST /auth-setup`，验证前或验证后均支持；我们自己的真机记录里均在验证之后发）交给外面做。给了：把手机
     ///   发来的请求体原样交给它、把它返回的原样回给手机；手机没做完这一步就来 SETUP，或者它抛了错，这条控制
@@ -156,6 +159,7 @@ public final class CarPlayLoopbackSource: ProjectionSource, @unchecked Sendable 
         self.media = media
         self.peerAdmission = peerAdmission
         self.display = display
+        screen = Screen(format: .hd1080p30, display: display)
         self.videoBackpressureEnabled = videoBackpressureEnabled
         self.videoBackpressureMaxPause = videoBackpressureMaxPause
         self.videoBackpressureCooldown = videoBackpressureCooldown
@@ -246,8 +250,35 @@ public final class CarPlayLoopbackSource: ProjectionSource, @unchecked Sendable 
         for connection in connections { await connection.close() }
     }
 
-    private func controlArrived() {
-        lock.withLock { controlConnections += 1 }
+    /// 先起只开了监听、还没有手机接进来时，可以把估的画布换成实际协商的那一块。
+    /// 与控制连接取快照共用一把锁：SETUP、/info、触控和收到的画面绝不会各用一半。
+    public func adjustInitialScreen(to format: NegotiatedFormat, display size: SourceDisplay) -> Bool {
+        let pixels = CarPlayReceiverInfo.sanitizedDisplaySize(width: format.width, height: format.height)
+        guard pixels == (format.width, format.height), format.width <= capabilities.maxWidth,
+            format.height <= capabilities.maxHeight
+        else { return false }
+        return lock.withLock {
+            guard running, stopping == nil, !screenFixed, screen.format.videoCodec == format.videoCodec,
+                screen.format.fps == format.fps
+            else { return false }
+            var declaration = display
+            declaration.widthPhysicalMM = size.physicalWidthMM
+            declaration.heightPhysicalMM = size.physicalHeightMM
+            declaration.cornerMasks = declaration.cornerMasks || size.cornerMasks
+            screen = Screen(format: format, display: declaration)
+            screenFixed = true
+            return true
+        }
+    }
+
+    private func controlArrived(counted: Bool) -> Screen {
+        lock.withLock {
+            if counted {
+                controlConnections += 1
+                screenFixed = true
+            }
+            return screen
+        }
     }
 
     private func controlLeft() {
@@ -388,7 +419,10 @@ public final class CarPlayLoopbackSource: ProjectionSource, @unchecked Sendable 
             lock.withLock { starting = nil }
             started.fire()
         }
-        format = prefer
+        lock.withLock {
+            screen = Screen(format: prefer, display: display)
+            screenFixed = false
+        }
         var opened: [any TransportListener] = []
         // 配的端口被别人占着的那几个口（退到了系统分配的端口上）。
         var moved: [String] = []
@@ -426,7 +460,7 @@ public final class CarPlayLoopbackSource: ProjectionSource, @unchecked Sendable 
         let desk = CallDesk()
         let board = MediaBoard()
         let microphone = self.microphone
-        await microphone.begin(notes: env.notes)
+        await microphone.begin(notes: env.notes, clock: env.clock)
         let events = self.events
         // 上一次 `stop()` 关掉的事件通道，这一次启动重新放行。
         await events.open()
@@ -436,7 +470,7 @@ public final class CarPlayLoopbackSource: ProjectionSource, @unchecked Sendable 
             accessoryID: accessoryID, accessoryLTSK: accessoryLTSK, accessoryLTPK: accessoryLTPK,
             paired: paired, setupPIN: setupPIN, deviceID: deviceID,
             deviceName: deviceName, audioEnabled: capabilities.providesAudio, authSetup: authSetup,
-            media: media, display: display, notes: env.notes, clock: env.clock,
+            media: media, notes: env.notes, clock: env.clock,
             mainAudioSaid: { [weak self] audio, call in await self?.phoneSaid(audio, call: call) })
 
         let reporter = Reporter(
@@ -488,12 +522,12 @@ public final class CarPlayLoopbackSource: ProjectionSource, @unchecked Sendable 
                 let admitted = desk.admitControl(transport)
                 // 在册的才算数（喊停之后来的不在册，下面的任务把它关掉就完）；先记上再起任务，任务走到头时减。
                 let counted = admitted.ticket != nil
-                if counted { self.controlArrived() }
+                let screen = self.controlArrived(counted: counted)
                 handlers.run {
                     await Self.runControl(
                         transport, admitted: admitted, desk: desk, board: board, microphone: microphone,
                         events: events, settings: settings, reporter: reporter, continuation: continuation,
-                        currentFormat: { self.format })
+                        screen: screen)
                     if counted { self.controlLeft() }
                 }
             }
@@ -579,7 +613,7 @@ public final class CarPlayLoopbackSource: ProjectionSource, @unchecked Sendable 
     /// 听。手机在流 100 的 SETUP 里要（见 `CarPlayMicrophoneAsk`），TEARDOWN、这一通结束、被新的一通顶掉、喊停
     /// 时不要。手机要的是 PCM 还是 Opus 这里不说——编码是送出去那一头的事，交来的总是 PCM。
     public func microphoneRequests() -> AsyncStream<MicrophoneRequest?> {
-        microphone.demands(as: { format in format.map { MicrophoneRequest(sampleRate: $0.sampleRate) } })
+        microphone.requests()
     }
 
     /// 交一块麦克风的声音给手机：整 20 毫秒、单声道、16 位小端 PCM（`ProjectionSource` 的口子）。
@@ -588,7 +622,7 @@ public final class CarPlayLoopbackSource: ProjectionSource, @unchecked Sendable 
     /// 手机要的对不上，丢掉；排着没送出去的超过 4 块，丢最旧的——麦克风是实时的，不攒。丢了多少记在
     /// `carplay.receiver.microphone` 里（不记声音）。
     public func deliverMicrophoneAudio(_ audio: MicrophoneAudio) {
-        microphone.deliver(audio.pcm, sampleRate: audio.sampleRate)
+        microphone.deliver(audio)
     }
 
     /// 和 `microphoneRequests()` 是同一件事，多说一样：手机要的是不是 Opus。记录、用例用。
@@ -649,6 +683,7 @@ public final class CarPlayLoopbackSource: ProjectionSource, @unchecked Sendable 
             await sendHIDReport(uuid: CarPlayHID.knobUUID, report: CarPlayHID.knobNeutral)
         case .siri(let siri):
             // 经典 Siri 触发：requestSiri siriAction 2=按下 / 3=松开（不需要 enhancedSiri）。
+            if siri.action != .pushToTalkEnd { await microphone.userInvokedSiri() }
             switch siri.action {
             case .invoke:
                 await sendSiriRequest(2)
@@ -921,6 +956,18 @@ public final class CarPlayLoopbackSource: ProjectionSource, @unchecked Sendable 
 
     // MARK: - 控制面
 
+    /// 与 App 共用 AppIcon.svg 图稿（node App/Design/render.mjs --carplay-only）。
+    /// 只装载一次。三张各限 16 KiB，给控制通道单帧里的其余能力表和响应头留足空间。
+    private static let vehicleIcons: [(pixels: Int, png: Data)] = [60, 120, 180].compactMap { size in
+        guard
+            let url = Bundle.module.url(
+                forResource: "CastLink-\(size)", withExtension: "png", subdirectory: "VehicleButton"),
+            let data = try? Data(contentsOf: url), data.count <= 16 * 1024,
+            data.starts(with: [137, 80, 78, 71, 13, 10, 26, 10])
+        else { return nil }
+        return (size, data)
+    }
+
     /// 控制连接用得到的、整个接收端共用的参数。
     private struct ControlSettings: Sendable {
         let mediaPort: Int
@@ -936,7 +983,6 @@ public final class CarPlayLoopbackSource: ProjectionSource, @unchecked Sendable 
         let audioEnabled: Bool
         let authSetup: (@Sendable (Data) throws -> Data)?
         let media: CarPlayMediaHooks
-        let display: CarPlayDisplayDeclaration
         let notes: (any DiagnosticNotes)?
         let clock: any TimeSource
         /// 手机发来的 `modesChanged` 里说了主声音归谁：交给它（第二项是第几通电话）。
@@ -946,19 +992,31 @@ public final class CarPlayLoopbackSource: ProjectionSource, @unchecked Sendable 
     /// SETUP / TEARDOWN 的处理是同步回调，里面关不了连接、停不了通道、起不了任务：要做的先记在这里，
     /// 回调返回之后再做。
     private final class Pending: @unchecked Sendable {
+        enum MicrophoneClose: String { case replaced, withdrawn, teardown }
+
         struct Items {
             var closes: [any Transport] = []
             var retiredAudio: [MediaBoard.Retired] = []
             var retiredTiming: [any CarPlayTimingChannel] = []
             var newTiming: [any CarPlayTimingChannel] = []
             /// 新记上的声音通道：在册的号、通道、它出的帧标成哪一路。
-            var newAudio: [(id: Int, channel: any CarPlayAudioChannel, lane: AudioFrame.Lane)] = []
+            var newAudio:
+                [(
+                    id: Int, channel: any CarPlayAudioChannel, lane: AudioFrame.Lane,
+                    origin: AudioFrame.Origin
+                )] = []
             /// 麦克风那本账上要做的：这一通的这几个类型（nil 是全部）不要了；新记上的线；手机要了、送不了的。
-            var microphoneCloses: [(call: Int, types: [Int]?, why: String)] = []
+            var microphoneCloses: [(call: Int, types: [Int]?, why: MicrophoneClose)] = []
             var microphoneOpens: [MicrophoneDesk.Line] = []
             var microphoneUnsupported: [(call: Int, type: Int, why: String)] = []
             /// 手机发来的 `modesChanged` 里说的主声音归谁（按到的先后）。
             var mainAudio: [CarPlayModes.MainAudio] = []
+
+            /// 同一次读入可以有多条同类型的 SETUP 或紧接的 TEARDOWN。后面的撤回也要取消尚未生效的要求。
+            mutating func closeMicrophone(call: Int, types: [Int]?, why: MicrophoneClose) {
+                microphoneOpens.removeAll { $0.call == call && (types?.contains($0.streamType) ?? true) }
+                microphoneCloses.append((call, types, why))
+            }
         }
 
         private let lock = NSLock()
@@ -1094,7 +1152,7 @@ public final class CarPlayLoopbackSource: ProjectionSource, @unchecked Sendable 
     /// 流 100 上要是 Siri 的回答、通话的声音或系统提醒音（`audioType` 是 speechRecognition / telephony / alert），
     /// 标成「另一路」：它是人声或短提醒，该和音乐叠着响、放完把音量还回去，接收端对「另一路」就是这么办的；
     /// 标成主声音的话，亿连那边它会和流 102 的音乐抢同一个播放器。
-    static func lane(forStreamType type: Int64, audioType: String = "") -> AudioFrame.Lane {
+    package static func lane(forStreamType type: Int64, audioType: String = "") -> AudioFrame.Lane {
         switch type {
         case 101: return .alternate
         case 102: return .mainHigh
@@ -1105,11 +1163,17 @@ public final class CarPlayLoopbackSource: ProjectionSource, @unchecked Sendable 
     }
 
     /// 把换下来的声音通道、时钟通道停掉，并等搬声音的任务走完。
-    private static func retire(_ audio: [MediaBoard.Retired], _ timing: [any CarPlayTimingChannel]) async {
+    private static func retire(
+        _ audio: [MediaBoard.Retired], _ timing: [any CarPlayTimingChannel],
+        drainingOn board: MediaBoard? = nil
+    ) async {
         for item in audio {
-            item.pump?.cancel()
+            // 仅正常结束的短提示：先让通道交出等待乱序的末块，不等网络上的下一包。
+            // 其余一律先取消，特别是 SETUP 换线或停投；旧通道不得再出帧。
+            if item.drainingID == nil || board == nil || Task.isCancelled { item.pump?.cancel() }
             await item.channel.stop()
             await item.pump?.value
+            if let id = item.drainingID { board?.didDrain(id) }
         }
         for channel in timing { await channel.stop() }
     }
@@ -1131,9 +1195,11 @@ public final class CarPlayLoopbackSource: ProjectionSource, @unchecked Sendable 
             let reopened = opens.contains { line in
                 line.call == close.call && (close.types?.contains(line.streamType) ?? true)
             }
-            if !reopened { await microphone.close(call: close.call, types: close.types, why: close.why) }
+            if !reopened || close.why != .replaced {
+                await microphone.close(call: close.call, types: close.types, why: close.why.rawValue)
+            }
         }
-        await retire(items.retiredAudio, items.retiredTiming)
+        await retire(items.retiredAudio, items.retiredTiming, drainingOn: starting ? board : nil)
         guard starting else {
             await retire(
                 items.newAudio.map { MediaBoard.Retired(channel: $0.channel, pump: nil) }, items.newTiming)
@@ -1141,7 +1207,7 @@ public final class CarPlayLoopbackSource: ProjectionSource, @unchecked Sendable 
         }
         for channel in items.newTiming { await channel.start() }
         let (suspendGeneration, suspendNewAudio) = board.decodingSuspendState
-        for (id, channel, lane) in items.newAudio {
+        for (id, channel, lane, origin) in items.newAudio {
             if suspendNewAudio {
                 await channel.setDecodingSuspended(true, generation: suspendGeneration)
             }
@@ -1150,7 +1216,8 @@ public final class CarPlayLoopbackSource: ProjectionSource, @unchecked Sendable 
             // 把它们分开放。通道自己标了什么不算，按 SETUP 里这一路的类型号来。
             let pump = Task {
                 for await frame in await channel.start() {
-                    let stamped = frame.onLane(lane)
+                    var stamped = frame.onLane(lane)
+                    if stamped.origin == nil { stamped.origin = origin }
                     guard board.ifCurrent(id, { continuation.yield(.audio(stamped)) }) else { break }
                 }
             }
@@ -1183,7 +1250,7 @@ public final class CarPlayLoopbackSource: ProjectionSource, @unchecked Sendable 
         _ transport: any Transport, admitted: (ticket: Int?, toClose: [any Transport]), desk: CallDesk,
         board: MediaBoard, microphone: MicrophoneDesk, events: EventBox, settings: ControlSettings,
         reporter: Reporter, continuation: AsyncStream<MediaFrame>.Continuation,
-        currentFormat: @escaping @Sendable () -> NegotiatedFormat
+        screen: Screen
     ) async {
         ReceiverInterleaving.at(.controlAdmitted)
         for other in admitted.toClose { await other.close() }
@@ -1242,15 +1309,15 @@ public final class CarPlayLoopbackSource: ProjectionSource, @unchecked Sendable 
                 // H.264 且超过 1080p（像素数 > 1920×1080）时加答应 h.264Level5.1。
                 // 构造时另给了一份的（试别的功能用），原样照答。
                 var wanted = ["viewAreas"]
-                let activeFormat = currentFormat()
+                let activeFormat = screen.format
                 if activeFormat.videoCodec == .h265 { wanted.insert("hevc", at: 0) }
                 if activeFormat.videoCodec == .h264, activeFormat.width * activeFormat.height > 1920 * 1080 {
                     wanted.append("h.264Level5.1")
                 }
-                if settings.display.cornerMasks {
+                if screen.display.cornerMasks {
                     wanted.append("cornerMasks")
                 }
-                if let given = settings.display.enabledFeatures { wanted = given }
+                if let given = screen.display.enabledFeatures { wanted = given }
                 // 手机在这一段里列了它提议的功能（真手机列十几项）：只答两边都有的。没列就照想答的答。
                 if case .array(let proposed)? = dict["features"] {
                     let offered = Set(
@@ -1292,6 +1359,15 @@ public final class CarPlayLoopbackSource: ProjectionSource, @unchecked Sendable 
                     ? CarPlayMicrophoneAsk(
                         streamType: Int(type), audioType: audioType, formatBits: ready.formatBits,
                         fields: stream) : nil
+                // 取消上行不以新下行通道能否建成为条件；格式错误、绑口失败也要服从撤回。
+                let withdrawn = fields["input"] != nil && fields["input"] != .bool(true)
+                if path == .audio, withdrawn, let call = desk.call(ofControl: ticket) {
+                    pending.change { $0.closeMicrophone(call: call.id, types: [Int(type)], why: .withdrawn) }
+                }
+                // 普通要求可以省略 input；要区分一次新的 Siri 操作则必须明确要输入，且能认出不同的流。
+                let siriStreamID =
+                    microphoneAsk != nil && audioType.lowercased() == "speechrecognition"
+                        && fields["input"] == .bool(true) && ready.connectionID != 0 ? sentID?.bits64 : nil
                 if path == .audio, let makeAudio = settings.media.makeAudio {
                     // 声音交给外面收：它的两个口写进应答。同一通里同一个类型再来一次，旧的换下来。
                     guard let call = desk.call(ofControl: ticket) else { continue }
@@ -1307,7 +1383,8 @@ public final class CarPlayLoopbackSource: ProjectionSource, @unchecked Sendable 
                             items.retiredAudio.append(contentsOf: placed.replaced)
                             if let id = placed.id {
                                 let lane = Self.lane(forStreamType: type, audioType: audioType)
-                                items.newAudio.append((id, channel, lane))
+                                let origin = AudioFrame.Origin(Self.lane(forStreamType: type))
+                                items.newAudio.append((id, channel, lane, origin))
                             } else {
                                 items.retiredAudio.append(MediaBoard.Retired(channel: channel, pump: nil))
                             }
@@ -1315,14 +1392,19 @@ public final class CarPlayLoopbackSource: ProjectionSource, @unchecked Sendable 
                         guard placed.id != nil else { continue }
                         // 麦克风：这一通这一类型原来在要的换掉；新的这一路要、通道也送得了，记上。
                         pending.change { items in
-                            items.microphoneCloses.append((call.id, [Int(type)], "replaced"))
-                            if let format = channel.microphone {
+                            guard !withdrawn else { return }
+                            items.closeMicrophone(call: call.id, types: [Int(type)], why: .replaced)
+                            if let format = channel.microphone, format == microphoneAsk?.format {
                                 items.microphoneOpens.append(
                                     MicrophoneDesk.Line(
                                         call: call.id, streamType: Int(type), format: format, path: "outside",
+                                        siriStreamID: siriStreamID,
                                         send: {
+                                            if let reporter = channel as? any CarPlayMicrophoneReporter {
+                                                return await reporter.sendReportingDelivery($0)
+                                            }
                                             await channel.sendMicrophone($0)
-                                            return true
+                                            return .handedOff
                                         }))
                             } else if microphoneAsk != nil {
                                 items.microphoneUnsupported.append((call.id, Int(type), "channel"))
@@ -1377,7 +1459,8 @@ public final class CarPlayLoopbackSource: ProjectionSource, @unchecked Sendable 
                     }
                     let connectionID = ready.connectionID
                     pending.change { items in
-                        items.microphoneCloses.append((call.id, [Int(type)], "replaced"))
+                        guard !withdrawn else { return }
+                        items.closeMicrophone(call: call.id, types: [Int(type)], why: .replaced)
                         guard let ask = microphoneAsk else { return }
                         guard !ask.format.opus else {
                             items.microphoneUnsupported.append((call.id, Int(type), "codec"))
@@ -1389,7 +1472,8 @@ public final class CarPlayLoopbackSource: ProjectionSource, @unchecked Sendable 
                         items.microphoneOpens.append(
                             MicrophoneDesk.Line(
                                 call: call.id, streamType: Int(type), format: ask.format, path: "builtin",
-                                needsOutlet: true, send: { await outlet.send($0) }))
+                                needsOutlet: true, siriStreamID: siriStreamID,
+                                send: { await outlet.send($0) ? .written : .failed }))
                     }
                 }
                 if path == .media {
@@ -1413,11 +1497,11 @@ public final class CarPlayLoopbackSource: ProjectionSource, @unchecked Sendable 
             // 完整 /info：按下游（车机）协商出的分辨率/帧率声明屏参，供 iPhone 按协商尺寸规划画布
             // （物理尺寸与缩放换算见 CarPlayDisplayDeclaration）；HID 设备 uuid 与 hidSendReport 对齐。
             info: {
-                let format = currentFormat()
-                let display = settings.display
+                let format = screen.format
+                let display = screen.display
                 // 开了角上遮罩就不报安全区（两样并存手机会拒绝这一通）。
                 let safeArea = display.declaresSafeArea && !display.cornerMasks
-                let config = CarPlayReceiverInfo.Config(
+                var config = CarPlayReceiverInfo.Config(
                     name: settings.deviceName, deviceID: settings.deviceID,
                     width: format.width, height: format.height, maxFPS: format.fps,
                     audioEnabled: settings.audioEnabled,
@@ -1425,6 +1509,7 @@ public final class CarPlayLoopbackSource: ProjectionSource, @unchecked Sendable 
                     widthPhysicalMM: display.widthPhysicalMM, safeArea: safeArea,
                     heightPhysicalMM: display.heightPhysicalMM, cornerMasks: display.cornerMasks,
                     physicalSizeEnabled: display.declaresPhysicalSize)
+                config.vehicleIcons = Self.vehicleIcons
                 // 这一通报给手机的屏是什么样，记一笔：手机按它定界面画多大（像素之外，毫米数最要紧）。
                 // 毫米数记真正写进应答的那两个整数（手机只认整数）。给的数和写进去的不是同一个时另记一项：
                 // 带小数、被取整了的记 askedMM / askedHeightMM；报不出去（不夹，宽按默认的报、高当没给）的记
@@ -1504,7 +1589,7 @@ public final class CarPlayLoopbackSource: ProjectionSource, @unchecked Sendable 
                     items.closes.append(contentsOf: toClose)
                     items.retiredAudio.append(contentsOf: retired ?? [])
                     // 停掉的这几路里在要麦克风的，不要了（不点名是全部；只停画面的话一路都点不到）。
-                    if let call { items.microphoneCloses.append((call.id, audioTypes, "teardown")) }
+                    if let call { items.closeMicrophone(call: call.id, types: audioTypes, why: .teardown) }
                 }
             },
             onTrace: { journal.served($0) })
@@ -1970,6 +2055,7 @@ public final class CarPlayLoopbackSource: ProjectionSource, @unchecked Sendable 
         default: encoding = .pcm
         }
         let lane = Self.lane(forStreamType: seat.stream.streamType, audioType: seat.stream.audioType)
+        let origin = AudioFrame.Origin(Self.lane(forStreamType: seat.stream.streamType))
         let stream = CarPlayAudioStream(sharedSecret: seat.secret, connectionID: seat.stream.connectionID)
         // RTP 的时刻只有 32 位（44.1 kHz 下 27 小时绕一圈）：按相邻两包的差往上累，绕回去的那一下不倒退。
         var lastTimestamp: UInt32?
@@ -1985,9 +2071,10 @@ public final class CarPlayLoopbackSource: ProjectionSource, @unchecked Sendable 
             }
             lastTimestamp = decoded.timestamp
             let ptsNanos = unwrapped / rate * 1_000_000_000 + unwrapped % rate * 1_000_000_000 / rate
-            let frame = AudioFrame(
+            var frame = AudioFrame(
                 encoding: encoding, payload: decoded.samples, ptsNanos: ptsNanos, sampleRate: sampleRate,
                 channels: channels, lane: lane)
+            frame.origin = origin
             guard desk.ifSeated(seat, on: .audio, { continuation.yield(.audio(frame)) }) else { break }
         }
         ReceiverInterleaving.at(.audioReadEnded)

@@ -84,7 +84,7 @@ final class HomeReadoutTests: XCTestCase {
     func testMultiLaneAudioAndMicrophoneNeverUseTheSingleLaneShortcut() {
         var value = sample(25, second: 1)
         let lane = LiveStats.AudioLane(
-            lane: .main, encoding: .pcm, sampleRate: 44_100, channels: 2, flowing: true)
+            lane: .main, encoding: .pcm, sampleRate: 44_100, channels: 2, flowing: true, level: .audible)
         let alternate = LiveStats.AudioLane(
             lane: .alternate, encoding: .pcm, sampleRate: 48_000, channels: 2, flowing: false)
         for (state, lanes) in [
@@ -405,7 +405,9 @@ final class HomeReadoutTests: XCTestCase {
             audio: .init(
                 state: .playing,
                 lanes: [
-                    .init(lane: .main, encoding: .pcm, sampleRate: 48_000, channels: 2, flowing: true)
+                    .init(
+                        lane: .main, encoding: .pcm, sampleRate: 48_000, channels: 2, flowing: true,
+                        level: .audible)
                 ]), viewers: 2)
         readout.receive(stats, at: 0)
         let card = ui.homeReadout(readout)
@@ -415,6 +417,7 @@ final class HomeReadoutTests: XCTestCase {
         XCTAssertEqual(card.audio, "传输中 · 48 kHz")
         XCTAssertEqual(card.viewers, ui.copy.liveViewers(2))
         let english = CastPresentation(copy: .english).homeReadout(readout)
+        XCTAssertEqual(english.audio, "Sending · 48 kHz")
         XCTAssertEqual(english.metrics.map(\.label), ["Sent", "Dropped", "Queued"])
     }
 }

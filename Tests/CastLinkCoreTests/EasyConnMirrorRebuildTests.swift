@@ -1396,6 +1396,245 @@ final class EasyConnMirrorRebuildTests: XCTestCase {
         var events: [String] { lock.withLock { lines } }
     }
 
+    /// 一次读取里有好几个完整包。第一包停在诊断处，后面两包已经在旧 reader 里；关旧连接不会撤回它们。
+    func testBufferedKeysAndSizeOnTheOldControlCannotChangeTheNewOne() async throws {
+        let rig = Rig(holdingAt: "easyconn.command.unhandled")
+        let session = try await connectAndShowThreeFrames(rig)
+        let old = try XCTUnwrap(rig.car.ctrl)
+        let hold = try XCTUnwrap(rig.hold)
+        let gaps = GapCount()
+        defer { hold.letGo(); gaps.remove() }
+        let events = session.inputEvents
+        let keys = Task {
+            var received: [InputEvent] = []
+            for await event in events {
+                if case .key = event { received.append(event) }
+            }
+            return received
+        }
+        let back = EasyConnFraming.control(0x20, Data([4, 0, 0, 0, 0, 0, 0, 0, 0x14, 4]))
+        let home = EasyConnFraming.control(0x20, Data([4, 0, 0, 0, 0, 0, 0, 0, 0x12, 4]))
+        let config = EasyConnCapture.encode(.init(width: 1280, height: 720))
+        try await old.transport.send(
+            EasyConnFraming.control(0x55) + back + EasyConnFraming.control(0x10, config))
+        try await waitUntil("旧口已经读到整批") { hold.isHolding }
+        let swapped = await rig.car.replaceControl()
+        XCTAssertTrue(swapped)
+        try await rig.car.ctrl?.transport.send(home)
+        try await rig.car.controlBeat()
+        let live = try XCTUnwrap(session as? EasyConnReverseSession)
+        let heard = live.lastHeardFromTheCarNanos
+        rig.advance(toMillis: 200)
+        XCTAssertTrue(hold.isHolding)
+        hold.letGo()
+        try await waitUntil("旧口剩下的包已经处理完") { gaps.visits(.channelEndJudged) == 1 }
+        XCTAssertEqual(live.lastHeardFromTheCarNanos, heard)
+        XCTAssertEqual([session.negotiated.width, session.negotiated.height], [1904, 672])
+        XCTAssertEqual(rig.count("easyconn.format.changed"), 0)
+        try await rig.car.reconfigure(width: 2348, height: 816)
+        XCTAssertEqual([session.negotiated.width, session.negotiated.height], [2336, 816])
+        await session.teardown()
+        let received = await keys.value
+        XCTAssertEqual(received, [.key(KeyEvent(.home))], "新口正常，旧口的返回键不能串过来")
+    }
+
+    func testAFormatReplyDelayedAcrossTheSwapCannotRevertThePublishedFormat() async throws {
+        let rig = Rig()
+        let session = try await connectAndShowThreeFrames(rig)
+        let gaps = GapOrder()
+        defer { gaps.remove() }
+        gaps.hold(.formatAnswering)
+        let config = EasyConnCapture.encode(.init(width: 1280, height: 720))
+        try await rig.car.ctrl?.transport.send(EasyConnFraming.control(0x10, config))
+        try await waitUntil("旧口修改了尺寸，尚未应答") { gaps.visits(.formatAnswering) == 1 }
+        XCTAssertEqual(session.negotiated.width, 1280)
+        let swapped = await rig.car.replaceControl()
+        XCTAssertTrue(swapped)
+        XCTAssertEqual(session.negotiated.width, 1904)
+        gaps.letGo(.formatAnswering)
+        try await waitUntil("旧口应答后退出") { gaps.visits(.channelEndJudged) == 1 }
+        var changes = session.formatChanges.makeAsyncIterator()
+        let latest = await changes.next()
+        XCTAssertEqual(latest, session.negotiated, "晚订阅也不能看见旧口的尺寸")
+        await session.teardown()
+    }
+
+    func testBufferedPullOnTheOldVideoCannotAcknowledgeTheNewConnectionsFirstPicture() async throws {
+        let rig = Rig(holdingAt: "easyconn.command.unhandled", prefetch: 1)
+        let session = try await connectAndShowThreeFrames(rig)
+        let live = try XCTUnwrap(session as? EasyConnReverseSession)
+        try await waitUntilThePullsAreHandled(session)
+        let old = try XCTUnwrap(rig.car.media)
+        let hold = try XCTUnwrap(rig.hold)
+        let gaps = GapCount()
+        defer { hold.letGo(); gaps.remove() }
+        try await old.transport.send(EasyConnFraming.control(0x55) + EasyConnFraming.control(0x72))
+        try await waitUntil("旧视频已经读到拉帧请求，尚未处理") { hold.isHolding }
+        let swapped = await rig.car.connectVideo()
+        XCTAssertTrue(swapped)
+        try await waitUntil("新口预发了第一幅，还没有人拉") {
+            await live.framesAheadOfTheCarsPulls == 1 && rig.count("easyconn.mirror.reopened") == 1
+        }
+        let before = try XCTUnwrap(session.pullStats?.pulls)
+        let heard = live.lastHeardFromTheCarNanos
+        rig.advance(toMillis: 200)
+        XCTAssertTrue(hold.isHolding)
+        hold.letGo()
+        try await waitUntil("旧读任务已处理完") { gaps.visits(.channelEndJudged) == 1 }
+        let ahead = await live.framesAheadOfTheCarsPulls
+        XCTAssertEqual(ahead, 1, "旧口的 0x72 不能抵掉新口的预发")
+        XCTAssertEqual(session.pullStats?.pulls, before)
+        XCTAssertEqual(live.lastHeardFromTheCarNanos, heard)
+        let shown = try await rig.car.pull("新口自己来拉")
+        XCTAssertEqual(shown, Self.picture)
+        try await waitUntilThePullsAreHandled(session)
+        try await waitUntil("只认新口的拉帧") { live.lastHeardFromTheCarNanos == rig.clock.now().nanos }
+        XCTAssertEqual(session.pullStats?.pulls, before + 1)
+        XCTAssertTrue(live.isWaitingForTheCarsPull)
+        await session.teardown()
+    }
+
+    func testOldControlEndingAfterTheNewDownDoesNotCancelTheNewFinger() async throws {
+        let rig = Rig()
+        let session = try await connectAndShowThreeFrames(rig)
+        let touches = Touches(session)
+        let order = GapOrder()
+        defer { order.remove() }
+        order.hold(.channelEndJudged)
+        await rig.car.ctrl?.transport.close()
+        try await waitUntil("旧口已判断开，释放手指之前") { order.visits(.channelEndJudged) == 1 }
+        let swapped = await rig.car.replaceControl()
+        XCTAssertTrue(swapped)
+        await rig.car.touch(2, slot: 2)
+        try await waitUntil("新口按下") { touches.events == ["按下#2"] }
+        order.letGo(.channelEndJudged)
+        try await waitUntil("旧口收尾完成") { rig.count("easyconn.mirror.closed") == 1 }
+        await rig.car.touch(1, slot: 2)
+        await rig.car.touch(2, slot: 3)
+        try await waitUntil("读到新口下一次按下") { touches.events.last == "按下#3" }
+        XCTAssertEqual(touches.events, ["按下#2", "抬起#2", "按下#3"])
+        await session.teardown()
+    }
+
+    func testTheCarOffscreenCannotOpenANewTouchOnTheSameControl() async throws {
+        let rig = Rig()
+        let session = try await connectAndShowThreeFrames(rig)
+        let touches = Touches(session)
+        await rig.car.touch(2)
+        try await rig.car.controlBeat()
+        try await rig.car.report(.background)
+        await rig.car.touch(2, slot: 1)
+        await rig.car.touch(3, slot: 1)
+        await rig.car.touch(1, slot: 1)
+        try await rig.car.controlBeat()
+        try await rig.car.report(.foreground)
+        await rig.car.touch(2, slot: 2)
+        await rig.car.touch(1, slot: 2)
+        try await waitUntil("前台的正常抬起送到了") { touches.events.last == "抬起#2" }
+        XCTAssertEqual(touches.events, ["按下#0", "取消#0", "按下#2", "抬起#2"])
+        await session.teardown()
+    }
+
+    func testDelayedBackgroundCleanupCannotCancelATouchAfterTheMirrorReturned() async throws {
+        let rig = Rig()
+        let session = try await connectAndShowThreeFrames(rig)
+        let touches = Touches(session)
+        let order = GapOrder()
+        defer { order.remove() }
+        order.hold(.backgroundJudged)
+        let away = Task { try await rig.car.report(.background) }
+        try await waitUntil("离屏判断做完，后续工作尚未完成") { order.visits(.backgroundJudged) == 1 }
+        let opened = await rig.car.openMirror()
+        XCTAssertTrue(opened)
+        try await waitUntil("新连接已经接上") {
+            order.visits(.videoReading) >= 1 && rig.count("easyconn.foreground") == 1
+        }
+        await rig.car.touch(2, slot: 4)
+        try await waitUntil("新画面上按下") { touches.events == ["按下#4"] }
+        order.letGo(.backgroundJudged)
+        try await away.value
+        await rig.car.touch(1, slot: 4)
+        await rig.car.touch(2, slot: 5)
+        try await waitUntil("新画面上下一次按下") { touches.events.last == "按下#5" }
+        XCTAssertEqual(touches.events, ["按下#4", "抬起#4", "按下#5"])
+        await session.teardown()
+    }
+
+    func testAPullInTheBackgroundBeforeTheAsyncQueueClearCannotWriteAnOldDelta() async throws {
+        let rig = Rig()
+        let session = try await connectAndShowThreeFrames(rig)
+        let live = try XCTUnwrap(session as? EasyConnReverseSession)
+        let media = try XCTUnwrap(rig.car.media)
+        try await session.send(Self.delta())
+        let before = try XCTUnwrap(session.pullStats?.pulls)
+        let order = GapOrder()
+        defer { order.remove() }
+        order.hold(.backgroundJudged)
+        let away = Task { try await rig.car.report(.background) }
+        try await waitUntil("已判离屏，清队还没跨到媒体队列") { order.visits(.backgroundJudged) == 1 }
+        // 后一包是读任务的栅栏。仍欠车机这次拉帧的应答，但已在队里的旧增量不能再发。
+        try await media.transport.send(EasyConnFraming.control(0x72) + EasyConnFraming.control(0x56))
+        try await waitUntil("同一口上的拉帧已处理") { rig.count("easyconn.command.unhandled") == 1 }
+        try await waitUntil("写任务已经处理完唤醒") { await live.videoWritesAreSettled }
+        XCTAssertEqual(session.pullStats?.pulls, before, "离屏后不能再从旧队尾出一幅")
+        order.letGo(.backgroundJudged)
+        try await away.value
+        try await rig.car.report(.foreground)
+        try await session.send(Self.keyframe())
+        let next = try await withTimeout("回前台由新关键帧还这次拉帧", seconds: 10) {
+            await media.reader.readPulledFrame()
+        }
+        XCTAssertEqual(next, Self.picture)
+        await session.teardown()
+    }
+
+    func testAnAdmittedIDRDiscardedOnBackgroundCannotBecomeTheNextConnectionsPrimer() async throws {
+        let rig = Rig()
+        let session = try await connectAndShowThreeFrames(rig)
+        let order = GapOrder()
+        defer { order.remove() }
+        order.hold(.videoAdmitted)
+        let pending = SyntheticH264.keyframe(
+            displayWidth: 1904, displayHeight: 672, payload: Data([0x88, 0x91]))
+        let old = Task {
+            try await session.send(
+                .video(VideoFrame(codec: .h264, annexB: pending, ptsNanos: 1, keyframe: true)))
+        }
+        try await waitUntil("离屏前的关键帧过闸，尚未存入垫帧缓存") { order.visits(.videoAdmitted) == 1 }
+        try await rig.car.report(.background)
+        order.letGo(.videoAdmitted)
+        try await old.value
+        try await rig.car.report(.foreground)
+        let swapped = await rig.car.connectVideo()
+        XCTAssertTrue(swapped)
+        try await waitUntil("控制连接保留，视频连接换了") { rig.count("easyconn.mirror.reopened") >= 1 }
+        let first = try await rig.car.pull("垫帧只能来自离屏前有效的那一幅")
+        XCTAssertEqual(first, Self.picture)
+        await session.teardown()
+    }
+
+    func testTheFrameAdmittedBeforeBackgroundCannotQueueBehindTheFreshIDR() async throws {
+        let rig = Rig()
+        let session = try await connectAndShowThreeFrames(rig)
+        let order = GapOrder()
+        defer { order.remove() }
+        order.hold(.videoAdmitted)
+        let old = Task { try await session.send(Self.delta()) }
+        try await waitUntil("离屏前的增量已经过闸、还没入队") { order.visits(.videoAdmitted) == 1 }
+        try await rig.car.report(.background)
+        try await rig.car.report(.foreground)
+        try await session.send(Self.keyframe())
+        order.letGo(.videoAdmitted)
+        try await old.value
+        let new = Data([0, 0, 0, 1, 0x41, 0x9A, 0x37])
+        try await session.send(.video(VideoFrame(codec: .h264, annexB: new, ptsNanos: 1, keyframe: false)))
+        let first = try await rig.car.pull("回前台的新关键帧")
+        let second = try await rig.car.pull("新画面只能接新一轮的增量")
+        XCTAssertEqual(first, Self.picture)
+        XCTAssertEqual(second, new)
+        await session.teardown()
+    }
+
     /// 手指按着屏的时候车机换了一条控制口（旧的那条它没先关）：那根手指在手机那头放开（取消）。原来不放——
     /// 旧口读到头时已经不是当前这一条，收尾什么都不动——手机上那根手指就一直按着，直到同一个编号再按一次。
     /// 新口上这根手指接着来的移动、抬起不往上送（它已经放开了）；重新按下算新的一次。

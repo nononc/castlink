@@ -67,4 +67,24 @@ final class PromptPCMTests: XCTestCase {
             XCTAssertNil(converter.convert(bad, to: 48000, channels: 1))
         }
     }
+
+    func testInterleavedSourcesKeepTheirOwnFractionalSamplesUntilTheirStreamIsReplaced() throws {
+        let prompt = AudioFrame.Origin(.alternate)
+        let alert = AudioFrame.Origin(.main)
+        func input(_ source: AudioFrame.Origin, samples: Int, mark: UInt8) -> AudioFrame {
+            var piece = frame(Data(repeating: mark, count: 2 * samples), 44100, 1)
+            piece.origin = source
+            return piece.onLane(.alternate)
+        }
+        var a = PromptPCM()
+        var b = PromptPCM()
+        let first = try XCTUnwrap(a.convert(input(alert, samples: 73, mark: 9), to: 48000, channels: 1))
+        let other = try XCTUnwrap(b.convert(input(prompt, samples: 147, mark: 7), to: 48000, channels: 1))
+        let last = try XCTUnwrap(a.convert(input(alert, samples: 74, mark: 9), to: 48000, channels: 1))
+        XCTAssertEqual(first.payload + last.payload, Data(repeating: 9, count: 160 * 2))
+        XCTAssertEqual(other.payload, Data(repeating: 7, count: 160 * 2))
+        let next = try XCTUnwrap(
+            a.convert(input(AudioFrame.Origin(.main), samples: 73, mark: 12), to: 48000, channels: 1))
+        XCTAssertEqual(next.payload, Data(repeating: 12, count: first.payload.count))
+    }
 }

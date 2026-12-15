@@ -23,9 +23,17 @@ final class JoiningTheHotspotStartsAtTheCarsFormatTests: XCTestCase {
     private static let likely = NegotiatedFormat(
         width: 1920, height: 1080, fps: 30, videoCodec: .h264, hasAudio: false)
 
+    private final class Requests: @unchecked Sendable {
+        private let lock = NSLock()
+        private var requests: [SourceRequest] = []
+        func append(_ request: SourceRequest) { lock.withLock { requests.append(request) } }
+        var all: [SourceRequest] { lock.withLock { requests } }
+    }
+
     private struct Rig {
         let link = VirtualConnectivityMonitor(initial: .up)
         let world: World
+        let requests = Requests()
         let sink = HeldSink(announcing: JoiningTheHotspotStartsAtTheCarsFormatTests.car)
         let addresses = VirtualLocalAddresses([JoiningTheHotspotStartsAtTheCarsFormatTests.onTheCarsNetwork])
         let controller: CastController
@@ -36,7 +44,12 @@ final class JoiningTheHotspotStartsAtTheCarsFormatTests: XCTestCase {
             var environment = CastEnvironment(
                 runtime: world.runtime, sinks: [sink],
                 sources: [
-                    SourceOption(id: TestScreenSource.sourceID, makeFor: { _ in captures.makeSource() })
+                    SourceOption(
+                        id: TestScreenSource.sourceID,
+                        makeFor: { [requests] request in
+                            requests.append(request)
+                            return captures.makeSource()
+                        })
                 ],
                 store: world.store, localAddresses: addresses)
             environment.carListProtocols = [HeldSink.sinkID]
@@ -121,6 +134,47 @@ final class JoiningTheHotspotStartsAtTheCarsFormatTests: XCTestCase {
         let sized = try XCTUnwrap(rig.notes("cast.interface.size").last { $0["n"] == "2" })
         XCTAssertNotEqual(sized["choice"], "default", "照这台车配的屏幕 DPI")
         XCTAssertEqual(sized["pixels"], "1280x720")
+        rig.addresses.set([Self.onTheCarsNetwork])
+        await rig.controller.refreshLocalAddresses()
+        rig.link.set(.up)
+        rig.sink.comeOnline()
+        try await waitUntil("定位到这台车，接上先起的那个") { rig.notes("cast.source.attach").count == 1 }
+        XCTAssertTrue(rig.notes("ble.cast.unapplied").isEmpty, "带上了这台车的 DPI，不能说没用")
+        await rig.controller.stopCasting()
+    }
+
+    func testRestartAfterLocatingUsesTheEndpointAndKeepsTheCastsChoices() async throws {
+        let rig = Rig()
+        try await rig.usedTheCarThenLeftIt()
+        await rig.controller.setInterfaceSize(.dotsPerInch(160), for: Self.car)
+        await rig.controller.castToLastReceiverJoiningItsHotspot()
+        try await waitUntil("第二次按这台车上回的格式起来") { rig.notes("cast.source.early").count == 1 }
+        let early = try XCTUnwrap(rig.requests.all.last)
+        XCTAssertTrue(early.joinsWiFiFirst)
+        XCTAssertNil(early.receiverEndpoint)
+        let initialSize = try XCTUnwrap(rig.notes("cast.interface.size").last { $0["n"] == "2" })
+        var settings = await rig.controller.snapshot.settings
+        settings.sendsAudio.toggle()
+        await rig.controller.updateSettings(settings)
+        await rig.controller.setInterfaceSize(.dotsPerInch(180), for: Self.car)
+        rig.sink.setFormat(Self.likely)
+        rig.addresses.set([Self.onTheCarsNetwork])
+        await rig.controller.refreshLocalAddresses()
+        rig.link.set(.up)
+        rig.sink.comeOnline()
+        try await waitUntil("这次换了布局，第二个源也启动了") {
+            rig.requests.all.count == 3 && rig.world.captures.latestSource?.isStarted == true
+        }
+        let restarted = try XCTUnwrap(rig.requests.all.last)
+        XCTAssertFalse(restarted.joinsWiFiFirst, "已找到车，不能再要求先入网")
+        XCTAssertEqual(restarted.receiverEndpoint, Self.car.id)
+        XCTAssertEqual(restarted.receiverKey, ReceiverInterfaceSize.key(for: Self.car))
+        XCTAssertTrue(restarted.wifiForThisCast == early.wifiForThisCast)
+        XCTAssertEqual(restarted.carriesAudio, early.carriesAudio)
+        XCTAssertEqual(restarted.receiverHasMicrophone, early.receiverHasMicrophone)
+        XCTAssertEqual(rig.notes("cast.interface.size").last?["choice"], initialSize["choice"])
+        XCTAssertTrue(rig.notes("ble.cast.unapplied").isEmpty, "中途改的留给下次，不是投屏用错了车")
+        XCTAssertEqual(rig.notes("cast.start").count, 2)
         await rig.controller.stopCasting()
     }
 

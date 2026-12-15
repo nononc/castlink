@@ -41,11 +41,16 @@ public enum EasyConnMirrorVideo {
         }
     }
 
-    /// 关键帧整理不成车机要的样子：照发（和以前一样），但车机不会认——它丢掉这一帧、接着拿下一帧当
-    /// 第一帧，屏幕一直是黑的。报出来是为了让调用方记一笔。
+    /// 关键帧整理不成可用于恢复的样子。保留规整结果供检查，不能把它作为解码起点。
     public enum KeyframeProblem: Equatable, Sendable {
         /// 帧里没有序列参数集，以前也没见过可以补的。
         case noParameterSets
+        /// 读到了 SPS 的编号，却不能从这个单元本身读出编码尺寸。
+        case unreadableSPS
+        /// 有 SPS 但没有 PPS，车端仅检查尺寸可能误放行。
+        case missingPPS
+        /// 读不出完整的引用链，或 IDR → PPS → SPS 编号对不上。
+        case parameterMismatch
         /// 档次（`profile_idc`）车机不认：它按基线档的布局去读，读出来的尺寸是错的。
         case unsupportedProfile(Int)
     }
@@ -109,11 +114,11 @@ public enum EasyConnMirrorVideo {
     ///
     /// - 车机把一条视频连接上的第一帧固定跳过 5 个字节当序列参数集读，读不对就丢掉、接着拿下一帧当
     ///   第一帧——参数集不在最前面的关键帧，在车机那里等于没有。所以参数集挪到最前面（序列的在前、
-    ///   图像的在后，其余单元先后不变）。
+    ///   图像的在后，IDR 实际引用的序列参数集在最前，其余单元先后不变）。
     /// - 关键帧自己没带参数集（有的源只在开头单独交一次参数集，之后的关键帧不带）：用以前见过的补上。
     ///   不补的话，车机重建解码器之后（切走再回来、只重建画面、重连）拿到的第一帧它不认，一直黑屏。
     ///   没有可补的：帧照原样，报 `noParameterSets`。
-    /// - 档次车机不认的：帧照常整理，报 `unsupportedProfile`。
+    /// - 只见过参数集不够，还要逐片核对引用。档次车机不认的：帧照常整理，报 `unsupportedProfile`。
     ///
     /// 参数集本来就在最前面的关键帧，整理前后一字节不差。只有参数集、没有画面的帧（源单独交的那些）
     /// 各单元照原来的先后，参数集记下，并标出 `parameterSetsOnly`——发不发由调用方定（亿连宿不发，见
@@ -165,6 +170,26 @@ public enum EasyConnMirrorVideo {
         var known = remembered ?? ParameterSets(sequence: [], picture: [])
         if !sequence.isEmpty { known.sequence = sequence.map { Data(annexB[$0]) } }
         if !picture.isEmpty { known.picture = picture.map { Data(annexB[$0]) } }
+        var referenceProblem: KeyframeProblem?
+        if keyframe, firstPictureIsIDR == true, !known.sequence.isEmpty {
+            if known.picture.isEmpty {
+                referenceProblem = .missingPPS
+            } else if let id = H264IDRReferences.requiredSequenceID(
+                for: rest.lazy.map { annexB[$0] }, pictures: known.picture),
+                let index = known.sequence.lastIndex(where: { H264IDRReferences.sequenceID(of: $0) == id })
+            {
+                if index != 0 {
+                    let active = known.sequence.remove(at: index)
+                    // 车机首帧检查取第一份，解码器按同一编号的最后一份起解。只挪新定义到
+                    // 最前面会让旧定义反过来覆盖它；删掉冲突的旧值，其他编号仍可供后续帧引用。
+                    known.sequence.removeAll { $0 != active && H264IDRReferences.sequenceID(of: $0) == id }
+                    known.sequence.insert(active, at: 0)
+                    alreadyWire = false
+                }
+            } else {
+                referenceProblem = .parameterMismatch
+            }
+        }
         let parameterSets = known.sequence.isEmpty && known.picture.isEmpty ? nil : known
         func result(_ frame: Data, problem: KeyframeProblem? = nil) -> Prepared {
             Prepared(
@@ -193,7 +218,7 @@ public enum EasyConnMirrorVideo {
         }
         let profile = lead.count > 1 ? Int(lead[lead.startIndex + 1]) : -1
         let problem: KeyframeProblem? =
-            acceptedProfiles.contains(profile) ? nil : .unsupportedProfile(profile)
+            acceptedProfiles.contains(profile) ? referenceProblem : .unsupportedProfile(profile)
         // 序列参数集、图像参数集、其余单元（先后不变）。本来就是这个次序、两种参数集又都是这一帧自己带的
         // （不用拿以前记下的来补），出来的和进去的一字节不差。
         let ownsItsSets =
@@ -201,10 +226,6 @@ public enum EasyConnMirrorVideo {
         if alreadyWire, ownsItsSets, kept == sequence + picture + rest {
             return result(annexB, problem: problem)
         }
-        return result(
-            joined(
-                (sequence.isEmpty ? known.sequence : here(sequence))
-                    + (picture.isEmpty ? known.picture : here(picture)) + here(rest)),
-            problem: problem)
+        return result(joined(known.sequence + known.picture + here(rest)), problem: problem)
     }
 }

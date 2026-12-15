@@ -1,5 +1,6 @@
 import CastLinkCore
 import CastLinkPorts
+import EasyConnSink
 import Foundation
 import Simulation
 import XCTest
@@ -775,6 +776,27 @@ final class SessionDecoratorsTests: XCTestCase {
         let floor = try await TailoredSink(inner: fast, maxFrameRate: 0, sourceProvidesAudio: false)
             .connect(to: peer, env: env)
         XCTAssertEqual(floor.negotiated.fps, 1)
+    }
+
+    func testEasyConnStartsWithItsLastStreamPixelsOrAnAlignedTentativeSize() throws {
+        let sink = EasyConnReverseSink()
+        let source = SourceCapabilities(
+            codecs: [.h264], maxWidth: 3840, maxHeight: 2160, maxFPS: 60, providesAudio: true)
+        let settings = CastSettings(resolution: .hd720, maxFrameRate: 30)
+        for (pixels, expected): ((Int, Int)?, [Int]) in [
+            (nil, [2016, 752]), ((1904, 672), [1904, 672]), ((2336, 816), [2336, 816]),
+            ((1908, 672), [2016, 752]), ((0, 0), [2016, 752]), ((4000, 800), [2016, 752]),
+        ] {
+            let format = try XCTUnwrap(
+                CastPipeline.likelyFormat(of: sink, with: source, by: settings, startingAt: pixels))
+            XCTAssertEqual([format.width, format.height], expected)
+            XCTAssertEqual(format.fps, 30)
+        }
+        let smaller = SourceCapabilities(
+            codecs: [.h264], maxWidth: 1280, maxHeight: 720, maxFPS: 30, providesAudio: false)
+        let bounded = try XCTUnwrap(
+            CastPipeline.likelyFormat(of: sink, with: smaller, by: settings, startingAt: (2336, 816)))
+        XCTAssertEqual([bounded.width, bounded.height], [1280, 720])
     }
 
     /// 还没连上接收端时估它多半会谈成的格式：接收端的能力按设置收紧之后，和内容源的能力取交集。

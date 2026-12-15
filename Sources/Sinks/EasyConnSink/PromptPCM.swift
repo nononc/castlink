@@ -5,6 +5,7 @@ import Foundation
 /// 两句播报挨得很近，车机上一句的裸 PCM 可能还在播放器队列里。此时只换手机这边的样本，
 /// 不换车机正在使用的音轨。只用于已声明的 TTS；同格式、音乐都不经过这里。
 struct PromptPCM {
+    private var origin: AudioFrame.Origin?
     private var inputRate = 0
     private var inputChannels = 0
     // 一个输入采样跨 outputRate 个刻度，一个输出采样跨 inputRate 个。余数跨包保留，
@@ -20,8 +21,9 @@ struct PromptPCM {
             frame.payload.count <= EasyConnFraming.maxPayload,
             frame.payload.count.isMultiple(of: 2 * frame.channels)
         else { return nil }
-        if inputRate != frame.sampleRate || inputChannels != frame.channels {
+        if origin !== frame.origin || inputRate != frame.sampleRate || inputChannels != frame.channels {
             self = PromptPCM()
+            origin = frame.origin
             inputRate = frame.sampleRate
             inputChannels = frame.channels
         }
@@ -74,8 +76,10 @@ struct PromptPCM {
                 }
             }
         }
-        return AudioFrame(
+        var outputFrame = AudioFrame(
             encoding: .pcm, payload: output, ptsNanos: frame.ptsNanos, sampleRate: rate, channels: channels,
             lane: frame.lane)
+        outputFrame.origin = frame.origin
+        return outputFrame
     }
 }

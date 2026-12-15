@@ -8,14 +8,14 @@ import Foundation
 ///
 /// - **边界不并、不越过**：按下、抬起、取消，和不是触摸的事件（按键、要关键帧、昼夜）都是边界，一条不丢、
 ///   先后不变。移动只在两个边界之间并，所以上一次按下的移动并不到下一次按下里。
-/// - **两个边界之间每根手指只留一条**（最新的那一下），位置照这根手指头一次出现的先后。
+/// - 两个边界之间每根手指通常只留一条（最新的那一下），位置照这根手指头一次出现的先后。
 /// - **并不改意思**：一根手指按下之后拖出去又回到原地，只留最新的话送进去的是「原地按下、原地抬起」——
 ///   点了一下。所以内容源还不知道它离开过原地的时候，留的是这一段里**离按下的地方最远**的那一下；之后的最新
 ///   位置排在它后面另算一条（「补位置」的）。离得最远的那一条送走了、或者被边界封在了前面，这根手指从此
 ///   只留最新。
-/// - **抬起、取消前面最多一条移动一根手指**：边界来的时候，那几条「补位置」的不排在它前面——是抬起、取消的
-///   这根手指自己的，不要了（抬起自己带着最后的位置）；别的手指的，挪到边界后面（它们还按着，位置晚一步到
-///   不改意思）。
+/// - 正常抬起时，明显折返的这一根最多多留一个实际收到的回程末点。只读最后一次按住位置的接收端
+///   也能落到手指离开的地方。取消、换布局、同槽重新按下不补；另一根仍按着的手指的补位让抬手先走。
+///   按键等非触摸边界不挪动前面的移动。
 ///
 /// **「离开过原地」照画面的像素量**（`picture` 给了的时候）：离按下的地方横竖各自量，超过 `homeSlackPixels`
 /// 才算。和内容源自己那一头一个口径——车载界面那条通道的手指账（`TouchContactTable.homeSlack`）量的也是这
@@ -29,19 +29,37 @@ struct InputBacklog {
     static let homeSlackPixels = 8
 
     /// 内容源此刻照多大的画面出（它拿这个尺寸把归一化坐标换成像素）。不知道为 nil：照 `homeSlack` 量。
-    var picture: (width: Int, height: Int)?
+    var picture: (width: Int, height: Int)? {
+        didSet {
+            guard oldValue?.width != picture?.width || oldValue?.height != picture?.height else { return }
+            layout &+= 1
+            // 抬手可能已经排进去了，不能只在排抬手时核对布局。只取消尚未送出的补位，不改边界。
+            queue.removeAll { $0.returningFrom != nil }
+            open = queue.lastIndex { $0.move == nil }.map { $0 + 1 } ?? 0
+        }
+    }
+    private var layout = 0
 
     private struct Queued {
         var event: InputEvent
         /// 是一下移动的话：哪根手指的、它第几次按下的。
         var move: (finger: Int, press: Int)?
-        /// 「补位置」的那一条：排在同一根手指那条离得最远的移动后面，只为把最新的位置送到。
-        var followsUp = false
+        /// 「补位置」的那一条从哪里折返。抬手入队时，最远那一下可能已被取走。
+        var returningFrom: NormalizedPoint?
+
+        /// 实际排队的是新采样。它替换掉的一条或两条的等待时间只用于诊断。
+        mutating func replaceMove(with touch: TouchEvent, alsoReplacing other: InputEvent? = nil) {
+            var next = touch
+            if case .touch(let old) = event { next.timing?.replaces(old.timing, in: .input) }
+            if case .touch(let extra)? = other { next.timing?.replaces(extra.timing, in: .input) }
+            event = .touch(next)
+        }
     }
 
     private struct Press {
         let serial: Int
         let origin: NormalizedPoint
+        let layout: Int
         /// 它离开过原地这件事内容源知道了（要知道了）：带着它的那条移动送走了，或者被边界封在了前面。
         var shown = false
     }
@@ -68,20 +86,20 @@ struct InputBacklog {
         }
         // 没见过它按下（按下发生在这条队列之前），或者它离开过原地内容源已经知道：只留最新。
         guard let press, !press.shown else {
-            queue[latest].event = event
+            queue[latest].replaceMove(with: touch)
             return
         }
         let held = distance(of: queue[kept].event, from: press.origin)
         if distance(touch.point, press.origin) >= held {
             // 最新的这一下也是最远的：一条就够。
-            queue[kept].event = event
-            if latest != kept { queue.remove(at: latest) }
+            let other = latest != kept ? queue.remove(at: latest).event : nil
+            queue[kept].replaceMove(with: touch, alsoReplacing: other)
         } else if held <= slack {
-            queue[kept].event = event
+            queue[kept].replaceMove(with: touch)
         } else if latest != kept {
-            queue[latest].event = event
-        } else {
-            queue.append(Queued(event: event, move: (finger, press.serial), followsUp: true))
+            queue[latest].replaceMove(with: touch)
+        } else if case .touch(let peak) = queue[kept].event {
+            queue.append(Queued(event: event, move: (finger, press.serial), returningFrom: peak.point))
         }
     }
 
@@ -94,22 +112,33 @@ struct InputBacklog {
         return item.event
     }
 
+    /// 不从 UP 造移动。只保留同一轮实际报过、离最远点超过去抖范围、且与抬手位置吻合的末点。
+    private func endsAtReturn(_ item: Queued, before lift: TouchEvent) -> Bool {
+        guard lift.phase == .ended, let move = item.move, move.finger == lift.pointerID,
+            let press = presses[move.finger], press.serial == move.press, press.layout == layout,
+            let peak = item.returningFrom
+        else { return false }
+        return distance(of: item.event, from: peak) > slack
+            && distance(of: item.event, from: lift.point) <= slack
+    }
+
     private mutating func addBoundary(_ event: InputEvent) {
-        // 同一个槽又按下（漏报了上一次的抬起）也结束上一轮。旧位置不能补到新按下后面。
-        var boundaryFinger: Int?
-        if case .touch(let touch) = event { boundaryFinger = touch.pointerID }
         var later: [Queued] = []
-        for index in queue.indices[open...].reversed() where queue[index].followsUp {
-            var item = queue.remove(at: index)
-            item.followsUp = false
-            if item.move?.finger != boundaryFinger { later.insert(item, at: 0) }
+        if case .touch(let boundary) = event {
+            for index in queue.indices[open...].reversed() where queue[index].returningFrom != nil {
+                if endsAtReturn(queue[index], before: boundary) { continue }
+                // 别的手指还按着：它的补位让到后面，但仍是补位。断线接连取消两指时，
+                // 第二根的补位也要丢，不能作为普通移动夹在两个取消之间。
+                let item = queue.remove(at: index)
+                if item.move?.finger != boundary.pointerID { later.insert(item, at: 0) }
+            }
         }
         // 这一段里留下的移动从此改不掉：带着哪根手指离开过原地的，算内容源要知道了。
         for item in queue[open...] { show(item) }
         if case .touch(let touch) = event {
             if touch.phase == .began {
                 pressesSeen += 1
-                presses[touch.pointerID] = Press(serial: pressesSeen, origin: touch.point)
+                presses[touch.pointerID] = Press(serial: pressesSeen, origin: touch.point, layout: layout)
             } else {
                 presses[touch.pointerID] = nil
             }

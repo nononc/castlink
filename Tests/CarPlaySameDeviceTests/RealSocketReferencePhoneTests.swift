@@ -152,6 +152,13 @@ final class RealSocketReferencePhoneTests: XCTestCase {
         XCTAssertNotNil(infoDict["displays"])
         XCTAssertNotNil(infoDict["audioLatencies"])
         XCTAssertNotNil(infoDict["hidDevices"])
+        // 同机源发给手机的原始 plist，另外用 Foundation 读取。桌面车机按钮不是手机 AppIcon 自动生成的。
+        let systemInfo = try XCTUnwrap(
+            PropertyListSerialization.propertyList(from: infoResp.body, format: nil) as? [String: Any])
+        XCTAssertEqual(systemInfo["oemIconLabel"] as? String, "CastLink")
+        XCTAssertEqual(systemInfo["oemIconVisible"] as? Bool, true)
+        let icons = systemInfo["oemIcons"] as? [[String: Any]]
+        XCTAssertEqual(icons?.compactMap { $0["imageData"] as? Data }.count, 3)
 
         // 4. POST /auth-setup（MFiSAP v1：真实 X25519 + AES-128-CTR 解密验签）。
         try await phone.performAuthSetup(expectedCertificate: signer.certificateData) {

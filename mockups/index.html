@@ -83,7 +83,7 @@
   /* 一段里没有平常的断行点（空格写成不断行的空格，汉字之间不断：keep-all），所以折行先落在两段之间；整段比这一格还宽时
      才在段里硬断（上面的 overflow-wrap） */
   .stats dd .part { word-break: keep-all; }
-  /* 值里的一段带颜色层次（= LiveStatsLines.Tone）：好的（有声）绿、要留意的（丢帧大于 0）橙，略加粗 */
+  /* 值里的一段带颜色层次（= LiveStatsLines.Tone）：好的（有信号）绿、要留意的（丢帧大于 0）橙，略加粗 */
   .stats dd .tone-good { color: var(--green); font-weight: 600; }
   .stats dd .tone-warning { color: var(--orange); font-weight: 600; }
   .preview .cp { display: block; width: 100%; height: 100%; object-fit: contain; pointer-events: none; }
@@ -2206,8 +2206,10 @@ const COPY_V2 = {
         label: '实时状态', video: '画面', transport: '传输', audio: '声音',
         fps: (n) => `${n} 帧/秒`, sent: (n) => `已发送 ${n} 帧`, dropped: (n) => `丢帧 ${n}`,
         backlogMs: (n) => `积压 ${n} 毫秒`, backlogKB: (n) => `积压 ${n} KB`, viewers: (n) => `浏览器 ${n}`,
-        lanes: ['第一路', '第二路', '第三路'], khz: (n) => `${n} kHz`, flowing: '有声', silent: '无声',
-        mic: (n) => `麦克风 ${n} kHz`, micOff: '麦克风关闭',
+        lanes: ['第一路', '第二路', '第三路'], khz: (n) => `${n} kHz`, noData: '无数据', data: '有数据', sourceSignal: '源有信号',
+        level: { zero: '静音', faint: '电平低', audible: '有信号' },
+        mic: (n) => `麦克风 ${n} kHz`, micOff: '麦克风关闭', micWaiting: '等待数据', micEmpty: '麦克风无数据，本次请求已结束',
+        delivery: { received: '已收到数据', handedOff: '已交给转发端', buffered: '编码缓冲中', written: '已写出', failed: '转发失败' },
         // 转车机麦克风的那一项开着、而车机在握手里明说它没有麦克风（= CastCopy.liveMicrophoneNone）：不请它录，这里说一句
         micNone: '车机报告无麦克风',
         footer: '每秒更新。「丢帧」为未送达车机的帧数；「积压」为尚未发出的数据：毫秒表示最早一帧已等待的时间，KB 表示数据量。',
@@ -2478,7 +2480,7 @@ const COPY_V2 = {
         get: 'Get hotspot', join: 'Join hotspot', find: 'Find car', connect: 'Connect', wait: 'Wait for video',
         trouble: 'Can’t find a car', status: 'Connection Status', sourceRate: 'Source', sendRate: 'Sending', rateUnit: 'fps',
         sent: 'Sent', dropped: 'Dropped', frameUnit: 'frames', queued: 'Queued', timeUnit: 'ms',
-        audio: 'Car Audio', playing: 'Playing', connected: 'Casting', viaWiFi: 'Wi‑Fi direct', viaBLE: 'Via Bluetooth',
+        audio: 'Car Audio', playing: 'Sending', connected: 'Casting', viaWiFi: 'Wi‑Fi direct', viaBLE: 'Via Bluetooth',
         duringJoin: 'Settings for other cars are available while connecting.', reconnecting: 'Connection lost. Reconnecting.', waiting: 'Waiting to resume',
         elapsed: (n) => `Waiting ${n} s`, limit: (n) => `Up to ${n} s`,
       },
@@ -2519,8 +2521,10 @@ const COPY_V2 = {
         label: 'Live status', video: 'Video', transport: 'Sending', audio: 'Audio',
         fps: (n) => `${n} fps`, sent: (n) => (String(n) === '1' ? '1 frame sent' : `${n} frames sent`), dropped: (n) => `${n} dropped`,
         backlogMs: (n) => `${n} ms queued`, backlogKB: (n) => `${n} KB queued`, viewers: (n) => `${n} watching`,
-        lanes: ['Lane 1', 'Lane 2', 'Lane 3'], khz: (n) => `${n} kHz`, flowing: 'playing', silent: 'silent',
-        mic: (n) => `mic ${n} kHz`, micOff: 'mic off', micNone: 'car reports no mic',
+        lanes: ['Lane 1', 'Lane 2', 'Lane 3'], khz: (n) => `${n} kHz`, noData: 'no data', data: 'data received', sourceSignal: 'source signal',
+        level: { zero: 'silent', faint: 'low level', audible: 'signal' },
+        mic: (n) => `mic ${n} kHz`, micOff: 'mic off', micNone: 'car reports no mic', micWaiting: 'waiting for data', micEmpty: 'no mic data, request ended',
+        delivery: { received: 'data received', handedOff: 'handed off', buffered: 'buffering', written: 'written', failed: 'forwarding failed' },
         footer: 'Updated every second. Dropped frames never reached the car. Queued is what hasn’t been sent yet: in ms, how long the oldest frame has waited; in KB, how much data.',
       },
       protocolExplanation: 'EasyConn: the projection app on the car (default). CL: another projection app for cars, not yet verified with a real car, without audio. Browser: open an address in the car’s or a computer’s browser to watch.',
@@ -3478,7 +3482,7 @@ class Proto {
       // （1 MiB），原型里它的积压也照毫秒编，就不给线
       backlogClearsAtMs: sink === 'easyconn.reverse' ? 500 : null,
     };
-    const lanes = ss.audio === 'playing' ? [{ lane: 0, khz: 48, flowing: true }] : [];
+    const lanes = ss.audio === 'playing' ? [{ lane: 0, khz: 48, flowing: true, level: w.statsLevel ?? 'audible' }] : [];
     return { video: f ? { bps: t.bitsPerSecond, fps: t.framesPerSecond, width: f.width, height: f.height } : null, transport,
       audio: { state: ss.audio, lanes, microphone: w.statsMic ?? null }, viewers: sink === 'browser.receiver' ? w.viewers : null };
   }
@@ -6042,6 +6046,20 @@ function previewStageB(app, L) {
     `style="width:${bw}px;height:${bh}px;margin:${-bh / 2}px 0 0 ${-bw / 2}px;padding:${back ? top : 0}px ${side}px ${bottom}px ${side + lead}px;${rot ? `transform:rotate(${rot}deg);` : ''}">` +
     `${portrait && !back ? statusBar(app) : ''}${bar}${body}${portrait ? `<div class="pstage-foot">${modes}${rotate}</div>` : ''}</div></div>`;
 }
+// 和 LiveStatsLines 一样，样本电平与交付结果各说各的。数值型 statsMic 只有请求的采样率。
+function laneSignalB(T, lane, state) {
+  if (!lane.flowing) return T.noData;
+  if (lane.level === 'audible' && state !== 'playing') return T.sourceSignal;
+  return T.level[lane.level] ?? T.data;
+}
+function micPartsB(T, mic) {
+  if (mic == null) return [];
+  if (mic === 'off') return [T.micOff];
+  if (mic === 'none') return [T.micNone];
+  if (mic === 'noData') return [T.micEmpty];
+  if (typeof mic === 'number') return [`${T.mic(mic)} ${T.micWaiting}`];
+  return [`${T.mic(mic.khz)} ${T.level[mic.level]}`, T.delivery[mic.delivery]];
+}
 /// 连接诊断和旧版原型里的完整三行读数。
 /// 行数和位置不随内容变，数字等宽，拿不到的写「—」不写 0。「丢」是没送到车机的幅数（我们这头扔的），「积压」是还没发出去的
 /// （亿连给最旧一幅等了多久，车机浏览器给字节数）：走 TCP，看不到网络丢包，不叫丢包率、不叫延迟。这些数只给人看，不拿来判断任何事
@@ -6050,18 +6068,19 @@ function liveStatsB(app, L, x, inner = false) {
   if (!ss || !x.peer || !samePeer(ss.peer, x.peer)) return '';
   const T = L.b.stats, live = app.liveStats(), v = live?.video, tr = live?.transport, au = live?.audio;
   // 尺寸那一行状态里已经有，这里不重复
-  // = LiveStatsLines.Part：值按「 · 」分成几段，各带一个颜色层次。有声 = 好的（绿），丢帧大于 0 = 要留意的
+  // = LiveStatsLines.Part：值按「 · 」分成几段，各带一个颜色层次。正在传输且有信号 = 好的（绿），丢帧大于 0 = 要留意的
   // （橙），积压到了接收端清队线的一半也是要留意的（= LiveStatsLines.backlogIsHigh），别的是平常的字。拼起来的字和原来一样
   const P = (text, tone = 'plain') => ({ text, tone }), SEP = ' · ';
   const video = v ? [P(bitrateText(v.bps)), P(T.fps(Math.round(v.fps)))] : [P(DASH)];
   const transport = tr
     ? [P(T.sent(grouped(tr.framesSent))), P(T.dropped(grouped(tr.framesDropped)), tr.framesDropped > 0 ? 'warning' : 'plain'), P(T.backlogMs(tr.backlogMs), tr.backlogClearsAtMs && tr.backlogMs * 2 >= tr.backlogClearsAtMs ? 'warning' : 'plain'), ...(live.viewers != null ? [P(T.viewers(live.viewers))] : [])]
     : [P(DASH)];
-  const mic = au?.microphone == null ? [] : [P(au.microphone === 'off' ? T.micOff : au.microphone === 'none' ? T.micNone : T.mic(au.microphone))];
-  // 只有一路时不写「第一路」，写成「48 kHz · 有声」；两路以上各带各的名字（路和路之间是「 · 」，一路之内用空格）
+  const mic = micPartsB(T, au?.microphone).map(t => P(t, t === T.micEmpty || t === T.delivery.failed ? 'warning' : 'plain'));
+  const only = au?.lanes[0], good = au?.state === 'playing' && only?.flowing && only.level === 'audible';
+  // 只有一路时不写「第一路」；两路以上各带各的名字。
   const audio = !au ? [P(DASH)]
-    : au.lanes.length === 1 ? [P(T.khz(au.lanes[0].khz)), au.lanes[0].flowing ? P(T.flowing, 'good') : P(T.silent), ...mic]
-    : au.lanes.length ? [...au.lanes.map((l) => P(`${T.lanes[l.lane]} ${T.khz(l.khz)} ${l.flowing ? T.flowing : T.silent}`)), ...mic]
+    : au.lanes.length === 1 ? [P(T.khz(only.khz)), P(laneSignalB(T, only, au.state), good ? 'good' : 'plain'), ...mic]
+    : au.lanes.length ? [...au.lanes.map((l) => P(`${T.lanes[l.lane]} ${T.khz(l.khz)} ${laneSignalB(T, l, au.state)}`)), ...mic]
     : [P(L.audioStates[au.state]), ...mic];
   const line = (k, title, parts) => {
     const value = parts.map((part) => part.text).join(SEP);
@@ -6092,11 +6111,11 @@ function homeReadoutB(app, L) {
     const text = Number.isFinite(value) ? `${grouped(Math.round(value))}<em>${esc(unit)}</em>` : DASH;
     return `<div${warning ? ' class="warning"' : ''}><b>${text}</b><span>${esc(label)}</span></div>`;
   }).join('');
-  const flowing = audio?.lanes.some((lane) => lane.flowing);
-  const sound = !audio ? D.waiting : flowing ? L.alongside(D.playing, T.khz(audio.lanes[0].khz)) : L.audioStates[audio.state];
+  const flowing = audio?.state === 'playing' && audio.lanes.some(l => l.flowing && l.level === 'audible');
+  const sound = !audio ? D.waiting : flowing && audio.microphone == null ? L.alongside(D.playing, T.khz(audio.lanes[0].khz))
+    : audio.lanes.length ? `${T.khz(audio.lanes[0].khz)} · ${laneSignalB(T, audio.lanes[0], audio.state)}` : L.audioStates[audio.state];
   const wave = flowing ? `<span class="audio-wave" aria-hidden="true">${[8, 15, 20, 11, 16, 6].map((h) => `<i style="height:${h}px"></i>`).join('')}</span>` : '';
-  const more = [viewers != null ? T.viewers(viewers) : null,
-    audio?.microphone === 'off' ? T.micOff : audio?.microphone === 'none' ? T.micNone : audio?.microphone != null ? T.mic(audio.microphone) : null].filter(Boolean);
+  const more = [viewers != null ? T.viewers(viewers) : null, ...micPartsB(T, audio?.microphone)].filter(Boolean);
   return `<section class="group connection-status"><div class="deck-section">${esc(D.status)}` +
     `<button data-act="open-diagnostics">${esc(L.hist.diagnostics)}${ICON.chev()}</button></div>` +
     `<div class="list"><div class="deck-metrics">${columns}</div>` +

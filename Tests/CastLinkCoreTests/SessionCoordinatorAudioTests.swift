@@ -22,6 +22,7 @@ final class SessionCoordinatorAudioTests: XCTestCase {
             codecs: [.h264], maxWidth: 4096, maxHeight: 4096, maxFPS: 60, providesAudio: true)
         private let lock = NSLock()
         private var continuation: AsyncStream<MediaFrame>.Continuation?
+        private var keyframe = Data()
         private var starts = 0
         private var holds: [Bool] = []
         private var reclaimListeners: [AsyncStream<Void>.Continuation] = []
@@ -31,9 +32,11 @@ final class SessionCoordinatorAudioTests: XCTestCase {
         var receiverHolds: [Bool] { lock.withLock { holds } }
 
         func start(prefer: NegotiatedFormat, env: RuntimeEnv) async throws -> AsyncStream<MediaFrame> {
-            AsyncStream { made in
+            let picture = SyntheticH264.keyframe(displayWidth: prefer.width, displayHeight: prefer.height)
+            return AsyncStream { made in
                 lock.withLock {
                     continuation = made
+                    keyframe = picture
                     starts += 1
                 }
             }
@@ -64,9 +67,10 @@ final class SessionCoordinatorAudioTests: XCTestCase {
 
         /// 一帧画面（关键帧）；最后一个字节是它的记号。
         func emitKeyframe(mark: UInt8) {
+            let (lead, target) = lock.withLock { (keyframe, continuation) }
             let frame = VideoFrame(
-                codec: .h264, annexB: Data([0, 0, 0, 1, 0x65, 0x88, mark]), ptsNanos: 0, keyframe: true)
-            _ = lock.withLock { continuation }?.yield(.video(frame))
+                codec: .h264, annexB: lead + Data([mark]), ptsNanos: 0, keyframe: true)
+            target?.yield(.video(frame))
         }
 
         func inject(_ event: InputEvent) async {}

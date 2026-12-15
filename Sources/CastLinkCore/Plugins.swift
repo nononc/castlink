@@ -145,6 +145,13 @@ extension ProjectionSource {
     public func audioReclaims() async -> AsyncStream<Void> { AsyncStream { $0.finish() } }
 }
 
+/// 可以先准备网络、在第一次向手机声明画布之前再定尺寸的源。像素与物理尺寸必须一起生效。
+/// 只在用估值先起时尝试一次。已接入手机或不能保证同步更新就答 false，由上层照原来的办法重启。
+/// 不表示支持投屏中途的 `reformat`。
+public protocol InitialScreenAdjustable: ProjectionSource {
+    func adjustInitialScreen(to format: NegotiatedFormat, display: SourceDisplay) async -> Bool
+}
+
 /// 上层给内容源的显示设定：对端（手机）据此决定按多大的画布画界面。
 public struct SourceDisplay: Sendable, Equatable {
     /// 报给对端的屏幕物理宽度（毫米，可以带小数）。

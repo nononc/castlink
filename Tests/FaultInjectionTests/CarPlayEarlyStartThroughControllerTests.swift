@@ -85,14 +85,14 @@ final class CarPlayEarlyStartThroughControllerTests: XCTestCase {
         let controller: CastController
         let phone: ScriptedCarPlayPhone
 
-        init() {
+        init(width: Int = 1908, height: Int = 672, link: VirtualConnectivityMonitor? = nil) {
             let car = VirtualEasyConnCar(
-                inviteEndpoint: TransportEndpoint(host: "192.168.43.77", port: 10930), width: 1908,
-                height: 672,
+                inviteEndpoint: TransportEndpoint(host: "192.168.43.77", port: 10930), width: width,
+                height: height,
                 pullCount: 1_000_000, enforceFirstFrameCheck: true, reconnectable: true)
             let env = RuntimeEnv(
-                clock: clock, random: DeterministicRandom(), fabric: wire, serviceBrowser: directory,
-                notes: notes)
+                clock: clock, random: DeterministicRandom(), fabric: wire, connectivity: link,
+                serviceBrowser: directory, notes: notes)
             car.start(env: env)
             let identities = CarPlayIdentities()
             let source = SourceOption(id: SourceID("carplay.loopback")) {
@@ -101,10 +101,12 @@ final class CarPlayEarlyStartThroughControllerTests: XCTestCase {
                     accessoryLTPK: identities.accessoryLTPK,
                     knownControllers: [identities.controllerID: identities.controllerLTPK])
             }
-            let sink = GatedConnectSink(EasyConnReverseSink(inviteCooldown: nil))
+            let actual = EasyConnReverseSink(inviteCooldown: nil)
+            let sink = GatedConnectSink(actual)
+            let target: any ProjectionSink = if link == nil { sink } else { actual }
             controller = CastController(
                 CastEnvironment(
-                    runtime: env, sinks: [sink], sources: [source], store: InMemoryKeyValueStore(),
+                    runtime: env, sinks: [target], sources: [source], store: InMemoryKeyValueStore(),
                     reconnect: ReconnectPolicy(maxReconnects: 4, backoff: .milliseconds(0))))
             self.car = car
             self.sink = sink
@@ -163,6 +165,62 @@ final class CarPlayEarlyStartThroughControllerTests: XCTestCase {
                 throw error
             }
         }
+    }
+
+    /// 无历史、无网：先把监听开起来。车机报出布局时，脚本手机还没问过这块屏，不用重开监听。
+    func testGuessCanBeCorrectedBeforeThePhoneConnectsForBothFordLayouts() async throws {
+        for (width, height, streamWidth) in [(1908, 672, 1904), (2348, 816, 2336)] {
+            let link = VirtualConnectivityMonitor(initial: .down)
+            let rig = Rig(width: width, height: height, link: link)
+            let row = try await rig.discoverTheCar()
+            await rig.controller.setInterfaceSize(.dotsPerInch(160), for: row.peer)
+            await rig.controller.cast(to: row)
+            try await waitUntil("无网，先起的接收端已经听上") {
+                guard case .waitingForLink? = await rig.controller.snapshot.session?.phase else {
+                    return false
+                }
+                return rig.listening() == 1
+            }
+            XCTAssertEqual(rig.notes.notes(about: "cast.source.early").first?["basis"], "guess")
+            link.set(.up)
+            try await waitUntil("真亿连宿已经谈好尺寸、内容源已接上") {
+                guard case .starting? = await rig.controller.snapshot.session?.phase else { return false }
+                return rig.notes.notes(about: "cast.source.attach").count == 1
+            }
+            let call = try await rig.phone.callAtTheAnnouncedSize()
+            XCTAssertEqual([call.width, call.height], [streamWidth, height])
+            XCTAssertEqual(rig.listening(), 1, "还没承诺尺寸，不必先停再起")
+            XCTAssertEqual(rig.notes.notes(about: "cast.source.attach").first?["outcome"], "joined")
+            XCTAssertEqual(
+                rig.notes.notes(about: "cast.interface.size").last?["pixels"], "\(streamWidth)x\(height)")
+            try await call.sendFrame()
+            try await rig.shown(atLeast: 1, "首幅按这台车实际要的尺寸")
+            let rejected = await rig.car.mirror.rejectedFrames
+            XCTAssertEqual(rejected, 0)
+            await rig.controller.stopCasting()
+            await rig.phone.shutdown()
+        }
+    }
+
+    func testGuessCannotChangeAfterThePhoneHasAlreadySeenTheDisplay() async throws {
+        let link = VirtualConnectivityMonitor(initial: .down)
+        let rig = Rig(link: link)
+        let row = try await rig.discoverTheCar()
+        await rig.controller.cast(to: row)
+        try await waitUntil("无网，先起的接收端已经听上") { rig.listening() == 1 }
+        let first = try await rig.phone.callAtTheAnnouncedSize()
+        XCTAssertNotEqual(first.width, 1904)
+        try await first.sendFrame()
+        link.set(.up)
+        try await waitUntil("已承诺旧尺寸：必须按真实协商重起") { rig.listening() == 2 }
+        XCTAssertEqual(rig.notes.notes(about: "cast.source.attach").first?["reason"], "format")
+        await first.hangUp()
+        let again = try await rig.phone.callAtTheAnnouncedSize()
+        XCTAssertEqual([again.width, again.height], [1904, 672])
+        try await again.sendFrame()
+        try await rig.shown(atLeast: 1, "换尺寸后新的一通电话")
+        await rig.controller.stopCasting()
+        await rig.phone.shutdown()
     }
 
     /// 车机那一头的连接正卡着（没放行）时点停止：这次连接被取消、当场收手，停止返回——不等放行。

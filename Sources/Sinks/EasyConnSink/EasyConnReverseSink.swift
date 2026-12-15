@@ -8,9 +8,25 @@ import Foundation
 ///
 /// 把握说明：本文件里讲的「车机」行为（时序、超时、怎么应答），依据是测试台上的一版接收端和一台实车——
 /// 有的是量到、见到的，有的是推出来的；别的车机、别的版本可能不一样。已知没在实车上验过的地方单独写明。
-public struct EasyConnReverseSink: ProjectionSink, AudioLeftToPhoneAware, Sendable {
+public struct EasyConnReverseSink: ProjectionSink, AudioLeftToPhoneAware, InitialStreamSizing, Sendable {
     public let id = SinkID("easyconn.reverse")
     public let capabilities: SinkCapabilities
+
+    /// 能力里的 2016×756 不是车机指定的尺寸。历史只认该车真正出过的宏块对齐像素；
+    /// 没有历史时按协商用的同一个规则规整估值，最终仍以这一次的 0x10 为准。
+    public func tentativeStreamSize(
+        estimate: NegotiatedFormat, previous: (width: Int, height: Int)?
+    ) -> (width: Int, height: Int) {
+        if let previous, previous.width <= EasyConnCapture.maximumStreamDimension,
+            previous.height <= EasyConnCapture.maximumStreamDimension,
+            EasyConnCapture.streamSize(requestedWidth: previous.width, requestedHeight: previous.height)
+                == previous
+        {
+            return previous
+        }
+        return EasyConnCapture.streamSize(requestedWidth: estimate.width, requestedHeight: estimate.height)
+    }
+
     /// 车机收不到告别就握着旧会话：它要自己数满约 10 秒才放手，这期间新的邀请只应答、不执行。
     /// 正常收场时车机当场放手、不到半秒即可连回。所以手机网络即将短断前，请上层先让会话正常收场
     /// （构造时可关掉供调试对照）。
@@ -61,11 +77,10 @@ public struct EasyConnReverseSink: ProjectionSink, AudioLeftToPhoneAware, Sendab
     private var acquiresBluetoothAudio: Bool
     /// 每次开投现读（见 `init`）。
     private let asksForMicrophoneEvenIfTheCarSaysNone: @Sendable () -> Bool
-    /// 请车机录麦克风后若在此时限内未收到第一包 `0x10060` 音频，本端主动发 `0x20100` 结束本次录音请求，
-    /// 避免在无声音回传时长期悬着未配对的开始录音命令。
+    /// 入队后在此时限内未得到完整 PCM 样本就结束请求。开录已发出的，另发 `0x20100` 叫停。
     private let microphoneFirstPacketTimeout: TimeSpan?
 
-    /// 请车机录麦克风后等待第一包声音的默认上限：2.5 秒。
+    /// 等待首个完整样本的默认上限：2.5 秒。
     public static let defaultMicrophoneFirstPacketTimeout = TimeSpan.milliseconds(2500)
 
     /// 握手总时限的默认值：12 秒。
@@ -252,7 +267,7 @@ public struct EasyConnReverseSink: ProjectionSink, AudioLeftToPhoneAware, Sendab
         // 车机在握手里明说它没有麦克风（`0x10010` 的 `supportMic` 是假）时，还请不请它录（`0x200F0`）。默认不请；
         // **每次开投现读**（实验开关 `siriCarMic` 或测试对照会打开，见 `EasyConnReverseSession.startMicrophone`）。
         asksForMicrophoneEvenIfTheCarSaysNone: @autoclosure @escaping @Sendable () -> Bool = false,
-        // 请车机录麦克风后等待第一包 `0x10060` 声音的时限；超时未收到任何声音包即主动发 `0x20100` 叫停。
+        // 从请求入队起算，等待 `0x10060` 给出第一个完整 PCM 样本的时限。
         // nil 关闭超时保险（仅供测试）。
         microphoneFirstPacketTimeout: TimeSpan? = EasyConnReverseSink.defaultMicrophoneFirstPacketTimeout
     ) {
@@ -1220,6 +1235,7 @@ actor MediaChannel {
     private struct Queued: Sendable {
         let data: Data
         let keyframe: Bool
+        var timing: TouchTiming.Picture?
     }
 
     private var core: MediaRecoveryQueue<Queued>
@@ -1263,9 +1279,12 @@ actor MediaChannel {
     private var writerGaveUp = false
     /// 换尺寸、原口暂停重开都换代（由会话给）。在缺口之前放行、晚到的帧不再收。
     private var formatEpoch = 0
+    /// 会话判离屏到异步清队之间，写任务可能正在处理下一次拉帧。取出画面前同步核对。
+    private var currentFormatEpoch: (@Sendable () -> Int)?
     /// 到了、还没答的拉帧请求各是什么时刻到的（按先后）。提前发出去的帧对应的请求不进这里。
     private var waitingPulls: [Int64] = []
     private let counters: PullCounters?
+    private let touchTiming: TouchTiming?
     /// 整队清空之后向源要过几次关键帧。
     private var clears = 0
     private var reportedLosses = QueueLosses()
@@ -1337,11 +1356,13 @@ actor MediaChannel {
     init(
         maxDepth: Int = 8, maximumFrameAge: TimeSpan? = nil, prefetch: Int = 1,
         holdNanos: UInt64 = 80_000_000, now: @escaping @Sendable () -> Int64 = { 0 },
-        counters: PullCounters? = nil, onFallingBehind: (@Sendable (FallingBehind) -> Void)? = nil,
+        counters: PullCounters? = nil, touchTiming: TouchTiming? = nil,
+        onFallingBehind: (@Sendable (FallingBehind) -> Void)? = nil,
         onBackpressure: (@Sendable (Bool) -> Void)? = nil
     ) {
         core = MediaRecoveryQueue(maxDepth: maxDepth, maximumFrameAge: maximumFrameAge)
         self.counters = counters
+        self.touchTiming = touchTiming
         self.onFallingBehind = onFallingBehind
         self.onBackpressure = onBackpressure
         self.now = now
@@ -1354,6 +1375,7 @@ actor MediaChannel {
     /// - Parameter link: 这是会话里的第几条视频连接（车机应用从后台回来时会换一条新的）。
     func attach(
         _ transport: any Transport, link: Int = 0, keyframeSink: @escaping @Sendable () -> Void,
+        currentFormatEpoch: (@Sendable () -> Int)? = nil,
         flow: (@Sendable (_ carOwesPull: Bool, _ since: Int64) -> Void)? = nil,
         stamp: @escaping @Sendable () -> Int64 = { 0 }
     ) async {
@@ -1362,6 +1384,7 @@ actor MediaChannel {
         self.transport = transport
         self.link = link
         self.keyframeSink = keyframeSink
+        self.currentFormatEpoch = currentFormatEpoch
         self.flow = flow
         self.stamp = stamp
         startWriter(on: transport)
@@ -1379,7 +1402,7 @@ actor MediaChannel {
     /// 不去。积压由队列自己管（队深、滞留多久，见 `MediaRecoveryQueue`）。
     ///
     /// - Parameter formatEpoch: 这一帧是按第几个画面尺寸放行的（见 `discardQueued`）。
-    func enqueue(_ data: Data, keyframe: Bool, formatEpoch epoch: Int = 0) async {
+    func enqueue(_ data: Data, keyframe: Bool, formatEpoch epoch: Int = 0, arrivedAt: Int64? = nil) async {
         // 放行之后、入队之前接收端换了尺寸：这一帧是旧尺寸的，和清掉的那些一样不要。
         guard epoch >= formatEpoch else { return }
         if epoch > formatEpoch { discardQueued(startingFormatEpoch: epoch) }
@@ -1389,7 +1412,10 @@ actor MediaChannel {
         let at = now()
         if let last = lastPictureFromSourceAt { counters?.sourceGap(at - last) }
         lastPictureFromSourceAt = at
-        if core.enqueue(Queued(data: data, keyframe: keyframe), keyframe: keyframe, nowNanos: at) {
+        let timing = arrivedAt.flatMap { touchTiming?.picture(arrivedAt: $0) }
+        if core.enqueue(
+            Queued(data: data, keyframe: keyframe, timing: timing), keyframe: keyframe, nowNanos: at)
+        {
             askForKeyframe()
         }
         reportLossesIfChanged()
@@ -1423,8 +1449,11 @@ actor MediaChannel {
     }
 
     /// 车机发来一个 0x72：加一点信用并尝试推送；仍无帧则起保活超时。
-    func grantCredit() async {
+    /// 来自读循环时必须带上是哪一条连接。跨到这个 actor 之前可能已经换过口、清过信用。
+    func grantCredit(link source: Int? = nil) async {
+        if let source, source != link || transport == nil { return }
         let arrived = stamp()
+        touchTiming?.pulled(at: arrived)
         cameBackForMore()
         if credit < 0 {
             // 它要的这一帧我们已经提前发过了：没让它等。
@@ -1478,6 +1507,7 @@ actor MediaChannel {
     ///   收尾得晚（车机切走又马上切回来时会碰到），不能把新接上的那条放下。不给就是放下当前这条。
     func detach(link closed: Int? = nil) {
         if let closed, closed < link { return }
+        touchTiming?.interrupt()
         stopWriter()
         cancelLiveness()
         transport = nil
@@ -1581,6 +1611,9 @@ actor MediaChannel {
             let began = now()
             sendBeganAt = began
             let sent = (try? await transport.send(unit.data)) != nil
+            if sent, number == writerNumber, let timing = unit.timing {
+                touchTiming?.wrote(timing, at: stamp())
+            }
             // 给人看的「已发送」数的是写成了的：这一下返回了才记，写失败的记进「没送到」。这条会话的账，
             // 换没换连接都记（旧连接上卡着的那一幅后来写成、写失败，也各算各的）。
             if unit.picture {
@@ -1613,8 +1646,11 @@ actor MediaChannel {
     /// 那次拉取也算成「车机在空等」，白起一个保活定时器。
     ///
     /// - Returns: 要写的字节，和它是不是一幅画面（空帧不是）。
-    private func nextWireUnit() -> (data: Data, picture: Bool)? {
+    private func nextWireUnit() -> (data: Data, picture: Bool, timing: TouchTiming.Picture?)? {
         if credit > -prefetch {
+            if core.depth > 0, let epoch = currentFormatEpoch?(), epoch > formatEpoch {
+                discardQueued(startingFormatEpoch: epoch)
+            }
             let before = core.stats.keyframeRequests
             let frame = core.dequeue(nowNanos: now())
             if core.stats.keyframeRequests > before { askForKeyframe() }
@@ -1629,7 +1665,7 @@ actor MediaChannel {
                 onTheWay.append((frame.data.count, frame.keyframe, now()))
                 countAnswer(empty: false)
                 // 线级封帧：4 字节长度前缀 + 裸 Annex-B 帧体（车机先读长度再读帧体）。
-                return (EasyConnFraming.pullFrame(frame.data), true)
+                return (EasyConnFraming.pullFrame(frame.data), true, frame.timing)
             }
         }
         guard emptyFrameDue else { return nil }
@@ -1639,7 +1675,7 @@ actor MediaChannel {
         onTheWay.append((0, false, now()))
         countAnswer(empty: true)
         // 空帧：4 字节长度前缀为 0、无帧体——车机读到长度 0 后短暂等待（约 30 ms）再拉下一帧。
-        return (EasyConnFraming.le(0), false)
+        return (EasyConnFraming.le(0), false, nil)
     }
 
     /// 要发出去的这个单元答的是最早到的那个还没答的拉帧请求：记它等了多久。没有在等的请求
@@ -2220,8 +2256,6 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
     private struct FormatUpdate {
         /// 这条会话的第一次配置（握手的一部分）。
         let first: Bool
-        /// 会话中途再来的配置：此前的格式。
-        let previous: NegotiatedFormat?
         /// 画面尺寸变了的话，新尺寸是第几个。
         let resizedEpoch: Int?
     }
@@ -2233,7 +2267,8 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
     /// 放开」各是一步，互不穿插。不这样的话，按旧视图换算好的一次移动可能排在「放开」后面才送到，
     /// 上层会以为那根手指又按下了，而它之后的抬起已经被我们吞掉——手指就一直按着。
     /// 持着它往 `inputEvents` 里送东西是有意的：这把锁没有任何取消回调会拿（`inputEvents` 没有
-    /// 退订回调），不会出现「握着任务状态锁的人等这把锁」。拿锁的次序：先它，后 `negotiationLock`。
+    /// 退订回调），不会出现「握着任务状态锁的人等这把锁」。先拿它，再拿 `lifecycle` 或 `negotiationLock`；
+    /// 发输入之前一定已放开后两把锁。换控制连接和离屏时的手指释放也在这个次序里。
     private let touchDelivery = NSLock()
     /// 还按着的手指（槽位 → 最后的位置）。`touchDelivery` 保护。
     private var heldTouches: [Int: NormalizedPoint] = [:]
@@ -2274,26 +2309,32 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
     private func deliverTouch(
         _ touch: EasyConnTouch.Event, addingViewOffset: Bool, control: Int? = nil
     ) -> TouchTally.Outcome {
-        touchDelivery.withLock {
+        // 以本机收到触控为起点，不用可选的车机时间戳。队列换算和转发都算在回注出队之前。
+        let timing = touchTiming?.received()
+        return touchDelivery.withLock {
             var outcome = TouchTally.Outcome.orphan
-            if control.map({ $0 >= touchControlGeneration }) ?? true {
-                outcome = deliverTouchLocked(touch, addingViewOffset: addingViewOffset)
+            if (control == nil || control == ctrlGeneration), !lifecycle.withLock({ carIsAway }) {
+                outcome = deliverTouchLocked(touch, addingViewOffset: addingViewOffset, timing: timing)
             }
             touchTally.count(outcome, slot: touch.slot)
             return outcome
         }
     }
 
-    /// 触控认第几条控制口上来的（见 `deliverTouch`）。`touchDelivery` 保护。
-    private var touchControlGeneration = 0
+    /// 触点、取消和控制口系统键共用一个有序出口。持有 `touchDelivery`，不持有生命周期锁。
+    private func sendInputLocked(_ event: InputEvent) {
+        inputContinuation.yield(event)
+    }
 
     /// 调用方须持 `touchDelivery`。返回这一下怎么了（送上去了、还是为什么没送），给触控的总账用。
-    private func deliverTouchLocked(_ touch: EasyConnTouch.Event, addingViewOffset: Bool)
+    private func deliverTouchLocked(
+        _ touch: EasyConnTouch.Event, addingViewOffset: Bool, timing: TouchTiming.Sample?
+    )
         -> TouchTally.Outcome
     {
         let space = touchSpace
         guard
-            case .touch(let event)? = EasyConnTouch.inputEvent(
+            case .touch(var event)? = EasyConnTouch.inputEvent(
                 from: touch, captureWidth: space.width, captureHeight: space.height,
                 offsetX: addingViewOffset ? space.offsetX : 0,
                 offsetY: addingViewOffset ? space.offsetY : 0)
@@ -2320,12 +2361,14 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
             heldTouches[event.pointerID] = nil
             outcome = .up
         }
-        inputContinuation.yield(.touch(event))
+        event.timing = timing
+        sendInputLocked(.touch(event))
         return outcome
     }
 
     /// 触控这一路的总账，由 `touchDelivery` 护着（见 `TouchTally`）。
     private var touchTally = TouchTally()
+    private let touchTiming: TouchTiming?
     /// 实体按键的总账，由 `lifecycle` 护着。
     private var buttonTally = ButtonTally()
 
@@ -2341,9 +2384,13 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
             kind = "touch"
         case .key(let code):
             let event = EasyConnTouch.keyInputEvent(code: code)
-            if let event { inputContinuation.yield(event) }
-            outcome = event == nil ? .unknownKey : .key
-            touchDelivery.withLock { touchTally.count(outcome, slot: nil) }
+            outcome = touchDelivery.withLock {
+                guard generation == ctrlGeneration else { return .orphan }
+                if let event { sendInputLocked(event) }
+                let result: TouchTally.Outcome = event == nil ? .unknownKey : .key
+                touchTally.count(result, slot: nil)
+                return result
+            }
             kind = "key"
         case nil:
             outcome = packet.body.count < EasyConnTouch.minimumControlBody ? .tooShort : .unknownType
@@ -2361,6 +2408,7 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
 
     /// 收场时记触控和实体按键的总账（各一笔；一下都没来过的不记）。不带坐标、不带键码。
     private func noteInputTotals() {
+        if let notes { touchTiming?.finish(to: notes, topic: "easyconn.touch") }
         let touches = touchDelivery.withLock { touchTally }
         if !touches.isEmpty { notes?.record(DiagnosticNote("easyconn.touch.totals", touches.noteFields)) }
         let buttons = lifecycle.withLock { buttonTally }
@@ -2371,9 +2419,10 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
     /// 这些手指按下时屏上是旧画面，之后报来的坐标是新布局的，接着往上送会跳一下。
     /// 车机那头它们还按着：直到抬起，它们的移动和抬起都不再往上送。调用方须持 `touchDelivery`。
     private func releaseHeldTouchesLocked() {
+        touchTiming?.interrupt()
         for (slot, point) in heldTouches.sorted(by: { $0.key < $1.key }) {
             releasedSlots.insert(slot)
-            inputContinuation.yield(.touch(TouchEvent(phase: .cancelled, point: point, pointerID: slot)))
+            sendInputLocked(.touch(TouchEvent(phase: .cancelled, point: point, pointerID: slot)))
         }
         heldTouches.removeAll()
     }
@@ -2392,18 +2441,27 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
         return EasyConnFirstFrameCheck.codedSizeReadFromStream(firstFrame: frame)
     }
 
-    /// 源交来的关键帧整理不成车机要的样子（见 `EasyConnMirrorVideo.prepare`）：同一种原因只记一笔，
-    /// 直到有一个整理得成的关键帧发出去。不向源要关键帧——再要一个也是同样的。
-    private func keyframeUnusable(_ problem: EasyConnMirrorVideo.KeyframeProblem) {
-        let first = negotiationLock.withLock { () -> Bool in
-            guard unusableKeyframeNoted != problem else { return false }
+    /// 不能独立起解的 IDR 和依赖它的增量都不要。一次缺口只索要一次新关键帧，重复的原因不刷屏。
+    private func keyframeUnusable(_ problem: EasyConnMirrorVideo.KeyframeProblem, epoch: Int) {
+        let request = negotiationLock.withLock { () -> Bool? in
+            guard negotiation?.epoch == epoch else { return nil }
+            negotiation?.awaitingKeyframe = true
+            guard unusableKeyframeNoted != problem else { return nil }
+            let first = unusableKeyframeNoted == nil
             unusableKeyframeNoted = problem
-            return true
+            return first
         }
-        guard first else { return }
+        guard let request else { return }
+        if request { inputContinuation.yield(.keyframeRequest) }
         switch problem {
         case .noParameterSets:
             notes?.note("easyconn.video.keyframe.unusable", ["reason": "noParameterSets"])
+        case .unreadableSPS:
+            notes?.note("easyconn.video.keyframe.unusable", ["reason": "unreadableSPS"])
+        case .missingPPS:
+            notes?.note("easyconn.video.keyframe.unusable", ["reason": "missingPPS"])
+        case .parameterMismatch:
+            notes?.note("easyconn.video.keyframe.unusable", ["reason": "parameterMismatch"])
         case .unsupportedProfile(let profile):
             notes?.note("easyconn.video.keyframe.unusable", ["reason": "profile", "profile": "\(profile)"])
         }
@@ -2454,14 +2512,14 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
     ///
     /// 车机拿应答给它的尺寸开解码器、校验首帧；编码尺寸对不上的画面它解不了（重连后尺寸变了而源还按
     /// 旧尺寸出，真接收端上实测是全程黑屏）。所以带参数集的帧先核对尺寸：对不上，这一帧和它后面的
-    /// 增量帧都不发，直到来一个对得上的。没有参数集的帧（和参数集残缺、读不出宽高的帧）判断不了尺寸，
-    /// 闸开着就放行。
+    /// 增量帧都不发，直到来一个对得上的。IDR 在进入此处之前已验证参数引用与尺寸可读性；
+    /// 连续播放时没带参数集的增量帧照旧放行。
     ///
     /// 另外，一条会话发出去的第一帧必须是关键帧：在那之前到的增量帧不发。它们是上一条会话断开前后源
     /// 攒下的（重连后尺寸变了的话还是旧尺寸的，而增量帧里没有尺寸可核对），车机反正解不了。
-    private func admitVideo(_ frame: Data, keyframe: Bool, epoch: Int) -> Admission? {
+    private func admitVideo(coded: (width: Int, height: Int)?, keyframe: Bool, epoch: Int) -> Admission? {
         let decision: AdmissionDecision
-        if let coded = Self.codedSize(ofWireFrame: frame) {
+        if let coded {
             // 触控换算只会在带参数集的帧上换视图；换视图和放开还按着的手指，对触控那一路要是一步。
             decision = touchDelivery.withLock {
                 let decision = decideAdmission(coded: coded, keyframe: keyframe, epoch: epoch)
@@ -2581,14 +2639,32 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
         var sampleRate: Int
         var carSampleRate: Int
         var startedAtNanos: Int64
+        /// 发令任务已把本次开录交给传输。此前的回包不可能是本次要求的声音。
+        var startDispatched = false
         var continuation: AsyncStream<Data>.Continuation
         /// 车机来的包怎么变成交上去的包。只有读业务口第一条的那一个任务会碰它。
         var shaper: MicrophoneShaper
-        /// 等待第一包 `0x10060` 音频的超时保险，收到首包或停录时取消。
+        /// 只在收到完整 PCM 样本或停录时取消，空回包和落单的半个采样都不算。
         var firstPacketTimer: CancelToken?
         /// 车机来了几包；上层没取走、被新的顶掉了几包。
         var packets = 0
         var dropped = 0
+        var bytes = 0
+        var firstPCMAt: Int64?
+        var lastPCMAt: Int64?
+        var longestGap: Int64 = 0
+        var samples = 0
+        var silent = 0
+        var faint = 0
+
+        mutating func received(_ count: Int, level: PCMLoudness, at now: Int64) {
+            if firstPCMAt == nil { firstPCMAt = now }
+            if let lastPCMAt { longestGap = max(longestGap, now - lastPCMAt) }
+            lastPCMAt = now
+            samples += count
+            if level == .zero { silent += count }
+            if level == .faint { faint += count }
+        }
     }
     /// 把车机来的一包变成交上去的一包：车机录的采样率和上层要的不一样的先换算（减半或者翻倍）；交上去的
     /// 每一包都从采样边界开始、字节数是偶数（车机来了奇数个字节的包，多出来的那半个采样留给下一包）。
@@ -2617,6 +2693,7 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
     }
     private var microphone: Microphone?
     private var nextMicrophoneID = 0
+    private var microphoneSwitchNotes = 0
     /// 叫停后车机仍持续发送 `0x10060` 音频包时，间隔这么久补发一次 `0x20100` 停录。
     static let unrequestedMicrophoneStopRetryInterval = TimeSpan.seconds(3)
     /// 叫停后车机仍持续送包时，最多补发这么多次 `0x20100` 停录。
@@ -2639,7 +2716,7 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
     /// 送进队列；发令的任务按号的次序发，后领号的先送到也要等前面的。（不握着锁往流里送东西，见
     /// `Tools/ci/audit-locks.py`。）
     private enum MicrophoneCommand {
-        case start(sampleRate: Int)
+        case start(id: Int, sampleRate: Int, requestedAt: Int64)
         case stop
     }
     private let microphoneCommands: AsyncStream<(number: Int, command: MicrophoneCommand)>.Continuation
@@ -2724,6 +2801,7 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
     /// 这一段等待已经过了「告知」的时刻：上层被告知「正在恢复画面」。
     private var mirrorRecovering = false
     /// 每接上一条新的控制口 / 视频口各加一。读循环凭它认出自己那条连接是不是已经被换掉了。
+    /// `ctrlGeneration` 写时同时持 `touchDelivery` 和 `lifecycle`；读时持任一把即可。
     private var ctrlGeneration = 0
     private var mediaGeneration = 0
     /// 画面是在第几条视频连接上开始（或重新开始）显示的。每次回到「车机在取画面」时记下。车机新连上
@@ -2912,11 +2990,12 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
         self.keyframeCache = keyframeCache
         self.parameterSetMemory = keyframeCache ?? KeyframeCache()
         pullCounters.reportProgress(now: now, to: notes)
+        touchTiming = notes == nil ? nil : clock.map { TouchTiming(clock: $0) }
         let pace = self.pace
         let videoPressure = self.videoPressure
         self.media = MediaChannel(
             maxDepth: maxDepth, maximumFrameAge: maximumFrameAge, prefetch: prefetch,
-            holdNanos: pullHoldNanos, now: now, counters: pullCounters,
+            holdNanos: pullHoldNanos, now: now, counters: pullCounters, touchTiming: touchTiming,
             onFallingBehind: { behind in
                 // 先记、再往上报：看到上层有了动作的人，记录里已经有这一笔。
                 notes?.note(
@@ -3057,14 +3136,10 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
         // 视频通道：车机在控制握手（0x70→0x71）后才连。
         let media = try await Self.firstConnection(of: mediaListener)
         mediaTransport = media
-        let continuation = inputContinuation
-        await self.media.attach(
-            media, keyframeSink: { continuation.yield(.keyframeRequest) },
-            flow: { [weak self] owes, since in self?.videoFlowChanged(carOwesPull: owes, since: since) },
-            stamp: { [weak self] in self?.clock?.now().nanos ?? 0 })
+        await attachVideo(media, generation: 0)
         tasks.append(
             Task {
-                await self.runMedia(media)
+                await self.runMedia(media, generation: 0)
                 await self.mirrorChannelClosed(control: false, generation: 0)
             })
 
@@ -3098,12 +3173,24 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
     /// 从 `channel` 收到了车机的一个包。`periodic`：它是这条通道上周期性的那一种（心跳、拉帧请求、
     /// 我们心跳的应答）。已经有通道静默过了「卡住」的门槛时当场评一次——只有「别的通道刚收到数据」
     /// 能让那条规则提前成立；别的时候等定时器。
-    private func noteInbound(_ channel: ChannelWatch.Channel, periodic: Bool = false) {
-        guard let clock else { return }
-        let now = clock.now().nanos
+    /// 读到不代表仍属于当前连接。先在改判活状态的同一把锁里验代；握手两口还没交给 keepListening 时是第 0 条。
+    @discardableResult
+    private func noteInbound(_ channel: ChannelWatch.Channel, periodic: Bool = false, generation: Int? = nil)
+        -> Bool
+    {
+        let now = clock?.now().nanos
+        var current = false
         var revival: (channel: ChannelWatch.Channel, quietNanos: Int64)?
         let outcome = lifecycle.withLock { () -> LivenessOutcome? in
-            guard !tornDown, !failed, watch != nil else { return nil }
+            guard !tornDown, !failed else { return nil }
+            if let generation {
+                let control = channel == .control
+                guard generation == (control ? ctrlGeneration : mediaGeneration),
+                    !established || (control ? ctrlAttached : mediaAttached)
+                else { return nil }
+            }
+            current = true
+            guard let now, watch != nil else { return nil }
             watch?.received(channel, at: now, periodic: periodic)
             revival = watch?.takeRevival()
             // 判活的闹钟早该响了还没轮到、这个包先到（睡过头了）：这一下不值得评。那只闹钟马上就到，重排、
@@ -3113,6 +3200,7 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
         }
         if let revival { noteRevival(revival) }
         if let outcome { act(on: outcome) }
+        return current
     }
 
     /// 该有数据的一条口安静了好一阵、自己又来了包（多半是断了一下网、等到了对面的那次重传）：哪条口、安静了
@@ -3454,8 +3542,9 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
     /// （进度条、时钟），每预先发一幅就把「卡住」的计时重来一遍，最多拖 `prefetch` 幅——一秒一幅是第 9 秒
     /// 才起嫌疑，两秒一幅是第 13 秒，拖过车机自己 10 秒的判死，它把整条会话拆掉，只重建画面就轮不到了。
     /// 每秒几十幅的画面上这几幅是一百多毫秒里发完的，看不出来；测试台量门槛时用的就是这种画面。
-    private func videoFlowChanged(carOwesPull owes: Bool, since: Int64) {
+    private func videoFlowChanged(link: Int, carOwesPull owes: Bool, since: Int64) {
         lifecycle.withLock {
+            guard link == mediaGeneration else { return }
             carOwesPull = owes
             guard mirrorPhase == .showing, mediaAttached else { return }
             if owes, watch?.isExpecting(.video) == true { return }
@@ -3606,7 +3695,9 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
         if step == .stale { return }
         // 视频口没了：放下这条连接，队里的帧不要了。控制口没了：车机再也发不来「抬起」，按着的手指放开。
         if control {
-            touchDelivery.withLock { releaseHeldTouchesLocked() }
+            touchDelivery.withLock {
+                if generation == ctrlGeneration { releaseHeldTouchesLocked() }
+            }
         } else if step != .fail {
             // 带上是第几条：这一会儿里车机要是已经连了条新的上来，放下的不能是新的那条。
             await media.detach(link: generation)
@@ -3767,28 +3858,30 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
     private func carRunStatusChanged(_ status: EasyConnCarStatus.RunStatus) async {
         switch status {
         case .background:
-            let (entered, timer, epoch) = lifecycle.withLock { () -> (Bool, (any CancelToken)?, Int?) in
-                guard !tornDown, !failed, mirrorPhase != .away else { return (false, nil, nil) }
-                mirrorPhase = .away
-                nudge = MirrorNudge()
-                carIsAway = true
-                awaySince = clock?.now()
-                // 车机不在投屏页面：控制口、视频口上不该有数据（哪怕连接还在）；业务口上的按宽限判。
-                watch?.expect(.control, since: nil)
-                watch?.expect(.video, since: nil)
-                // 在等它恢复画面的话，不用等了：它在后台，没有时限。
-                mirrorWaitEpoch += 1
-                mirrorRecovering = false
-                defer { mirrorTimer = nil }
-                return (true, mirrorTimer, invalidatePicturesLocked())
+            let (entered, timer, epoch) = touchDelivery.withLock {
+                let change = lifecycle.withLock { () -> (Bool, (any CancelToken)?, Int?) in
+                    guard !tornDown, !failed, mirrorPhase != .away else { return (false, nil, nil) }
+                    mirrorPhase = .away
+                    nudge = MirrorNudge()
+                    carIsAway = true
+                    awaySince = clock?.now()
+                    // 车机不在投屏页面：控制口、视频口上不该有数据（哪怕连接还在）；业务口上的按宽限判。
+                    watch?.expect(.control, since: nil)
+                    watch?.expect(.video, since: nil)
+                    // 在等它恢复画面的话，不用等了：它在后台，没有时限。
+                    mirrorWaitEpoch += 1
+                    mirrorRecovering = false
+                    defer { mirrorTimer = nil }
+                    return (true, mirrorTimer, invalidatePicturesLocked())
+                }
+                // 不等清帧才放开：等的工夫新口可能已经回来、又按下了同一个编号。
+                if change.0 { releaseHeldTouchesLocked() }
+                return change
             }
             Interleaving.at(.backgroundJudged)
             timer?.cancel()
             guard entered else { return }
             if let epoch { await media.discardQueued(startingFormatEpoch: epoch) }
-            // 车机的投屏页面不在屏上了（切到别的界面、弹出倒车影像）：按着的手指它不会再报「抬起」——有的
-            // 车机这时连控制口都不关——在上层那头放开。
-            touchDelivery.withLock { releaseHeldTouchesLocked() }
             notes?.note("easyconn.background")
             announcePresence()
         case .foreground:
@@ -3827,6 +3920,7 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
         negotiationLock.withLock {
             guard var current = negotiation else { return nil }
             if unlessAlreadyWaiting && (current.awaitingKeyframe || current.videoBlocked) { return nil }
+            touchTiming?.interrupt()
             current.epoch += 1
             current.awaitingKeyframe = true
             negotiation = current
@@ -3904,26 +3998,23 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
     /// ——这次要的尺寸可能和之前不一样，走的还是「会话中途改格式」那条路。
     private func adoptControl(_ transport: any Transport) async {
         guard admits(transport, port: 10711) else { return await transport.close() }
-        let (generation, old) = lifecycle.withLock { () -> (Int?, (any Transport)?) in
-            guard !tornDown, !failed else { return (nil, nil) }
-            ctrlGeneration += 1
-            ctrlAttached = true
-            readsEnded.remove("control")
-            // 新的控制口：之前见过的周期不作数；画面正在显示的话（旧连接的收尾还没轮到处理），从此刻起算。
-            watch?.reset(.control)
-            if mirrorPhase == .showing { watch?.expect(.control, since: clock?.now().nanos) }
-            defer { ctrlTransport = transport }
-            return (ctrlGeneration, ctrlTransport)
+        let (generation, old) = touchDelivery.withLock {
+            let swap = lifecycle.withLock { () -> (Int?, (any Transport)?) in
+                guard !tornDown, !failed else { return (nil, nil) }
+                ctrlGeneration += 1
+                ctrlAttached = true
+                readsEnded.remove("control")
+                // 新的控制口：之前见过的周期不作数；画面正在显示的话（旧连接的收尾还没轮到处理），从此刻起算。
+                watch?.reset(.control)
+                if mirrorPhase == .showing { watch?.expect(.control, since: clock?.now().nanos) }
+                defer { ctrlTransport = transport }
+                return (ctrlGeneration, ctrlTransport)
+            }
+            // 旧口还按着的手指不再有抬起。换代、取消与新口开始收输入之间不能插进旧口的键或配置。
+            if swap.0 != nil { releaseHeldTouchesLocked() }
+            return swap
         }
         guard let generation else { return await transport.close() }
-        // 旧的那条控制口上按着的手指，车机不会在新的这条上补「抬起」：在上层那头放开。旧口这时多半还没
-        // 读到头——等它读到头时已经不是当前这一条，那边的收尾什么都不动（见 `mirrorChannelClosed`），所以
-        // 得在这里放；不放的话那根手指在手机上一直按着，直到同一个编号再按一次。从这一刻起旧口上晚到的
-        // 触控也不再收。
-        touchDelivery.withLock {
-            touchControlGeneration = generation
-            releaseHeldTouchesLocked()
-        }
         Interleaving.at(.controlSwapped)
         await old?.close()
         // 被我们放开、还在等「抬起」的手指照旧记着：新的控制口上它们要是又来了移动或抬起（没有先
@@ -3935,6 +4026,18 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
             })
         Interleaving.at(.controlReading)
         await mirrorMayBeBack()
+    }
+
+    /// 首次握手和重开都要把读写连接的代次与画布的代次分别带到媒体队列。
+    private func attachVideo(_ transport: any Transport, generation: Int) async {
+        let continuation = inputContinuation
+        await media.attach(
+            transport, link: generation, keyframeSink: { continuation.yield(.keyframeRequest) },
+            currentFormatEpoch: { [weak self] in self?.negotiatedWithEpoch.epoch ?? .max },
+            flow: { [weak self] owes, since in
+                self?.videoFlowChanged(link: generation, carOwesPull: owes, since: since)
+            },
+            stamp: { [weak self] in self?.clock?.now().nanos ?? 0 })
     }
 
     /// 车机往视频口的监听上连了一条新的：换上它，从关键帧接着发。
@@ -3960,11 +4063,7 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
         await old?.close()
         await media.detach()
         Interleaving.at(.videoDetached)
-        let continuation = inputContinuation
-        await media.attach(
-            transport, link: generation, keyframeSink: { continuation.yield(.keyframeRequest) },
-            flow: { [weak self] owes, since in self?.videoFlowChanged(carOwesPull: owes, since: since) },
-            stamp: { [weak self] in self?.clock?.now().nanos ?? 0 })
+        await attachVideo(transport, generation: generation)
         // 换好了，这才算「视频口连着」。（视频口上的新连接是一条一条接的，这期间不会有更新的一条插进来。）
         // 换的这一会儿里会话收了尾、或者判了失败：这条连接已经归收尾处置（关掉，或者留着晚点关——留着的
         // 不许读写），不算连着，也不在它上面起读循环。上面那一下 `attach` 在通道关了之后本来就不作数。
@@ -3977,7 +4076,7 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
         guard stillLive else { return }
         track(
             Task {
-                await self.runMedia(transport)
+                await self.runMedia(transport, generation: generation)
                 await self.mirrorChannelClosed(control: false, generation: generation)
             })
         Interleaving.at(.videoReading)
@@ -4568,7 +4667,12 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
             // （见 `EasyConnMirrorVideo.prepare`）；长度前缀由 MediaChannel 的 pullFrame 加。参数集先记下——车机不在投屏页面时来的也记。
             let prepared = EasyConnMirrorVideo.prepare(
                 annexB: video.annexB, keyframe: video.keyframe, remembered: parameterSetMemory.parameterSets)
-            if prepared.parameterSets != nil { parameterSetMemory.parameterSets = prepared.parameterSets }
+            let idr = video.keyframe && prepared.firstPictureIsIDR == true
+            let coded = idr ? Self.codedSize(ofWireFrame: prepared.frame) : nil
+            let problem = prepared.problem ?? (idr && coded == nil ? .unreadableSPS : nil)
+            if problem == nil, let sets = prepared.parameterSets {
+                parameterSetMemory.parameterSets = sets
+            }
             noteStream(prepared)
             // 只有参数集、没有画面的单元不发：参数集已经记下，之后每个关键帧前面都会补上。源把它标成了
             // 关键帧，照着办的话——它会放开「等关键帧」的几道闸（后面的增量帧跟着过去，车机解不了）、顶掉
@@ -4583,8 +4687,6 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
                 })
             else { return }
             Interleaving.at(.videoAllowed)
-            // 整理不成车机要的样子的关键帧照发（和以前一样），但车机不会认：记一笔，黑屏时看得出原因。
-            if let problem = prepared.problem { keyframeUnusable(problem) }
             let frame = prepared.frame
             guard !frame.isEmpty else { return }
             // 单帧上限：不超过协商宽高对应的未压缩单帧上限（3 × 宽 × 高 / 2），超限帧接收端会出错，
@@ -4597,21 +4699,35 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
                 inputContinuation.yield(.keyframeRequest)
                 return
             }
+            // 在尺寸判断之前拦下：否则即使没有可用的 PPS，也会因 SPS 宽高匹配而切换触控、覆盖垫帧。
+            if idr, let problem {
+                keyframeUnusable(problem, epoch: epoch)
+                return
+            }
             // 尺寸对不上的画面一帧都不发（见 `admitVideo`）。
             // 只在规整时认不出画面单元、也没有参数集的占位流上沿用源标记。明确的非 IDR
             // 片即使被源标成关键帧，也不能用于开闸、垫帧或清队恢复。
             let keyframe = video.keyframe && (prepared.firstPictureIsIDR ?? (prepared.parameterSets == nil))
-            guard let admitted = admitVideo(frame, keyframe: keyframe, epoch: epoch) else { return }
+            guard
+                let admitted = admitVideo(
+                    coded: idr ? coded : Self.codedSize(ofWireFrame: frame), keyframe: keyframe, epoch: epoch)
+            else { return }
             Interleaving.at(.videoAdmitted)
             // R-C：缓存关键帧（连同它被放行时的协商尺寸）供重连立即重发。
             if keyframe {
-                keyframeCache?.store(
-                    frame, width: admitted.width, height: admitted.height, at: clock?.now().nanos ?? 0,
-                    shownTo: receiverIdentity)
-                if prepared.problem == nil { negotiationLock.withLock { unusableKeyframeNoted = nil } }
+                let receiver = receiverIdentity
+                let now = clock?.now().nanos ?? 0
+                negotiationLock.withLock {
+                    // 清队也让过闸的旧 IDR 作废，不能绕过入队检查从下一条连接的垫帧里冒出来。
+                    guard (negotiation?.epoch ?? 0) == admitted.epoch else { return }
+                    keyframeCache?.store(
+                        frame, width: admitted.width, height: admitted.height, at: now, shownTo: receiver)
+                    if prepared.problem == nil { unusableKeyframeNoted = nil }
+                }
             }
             // 入队即交给 MediaChannel 按信用主动推（可领先车机一帧），清队时它回调要关键帧。
-            await media.enqueue(frame, keyframe: keyframe, formatEpoch: admitted.epoch)
+            await media.enqueue(
+                frame, keyframe: keyframe, formatEpoch: admitted.epoch, arrivedAt: video.ptsNanos)
         case .audio(let audio):
             // 音频走业务通道，但交给独立的保序/实时发送器入队即返回：不让音频的网络写
             // 阻塞发帧循环里的视频（见 AudioSender）。首帧前它会发 AudioStart。
@@ -4774,7 +4890,7 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
                 ) : nil
             unrequestedMicrophone = UnrequestedMicrophone()
             let number = nextMicrophoneCommand
-            nextMicrophoneCommand += previous == nil ? 1 : 2
+            nextMicrophoneCommand += previous?.startDispatched == true ? 2 : 1
             return (true, id, previous, number, summary)
         }
         if let pendingUnrequested {
@@ -4793,10 +4909,12 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
         if let previous {
             previous.firstPacketTimer?.cancel()
             noteMicrophoneStopped(previous, why: "replaced")
-            microphoneCommands.yield((number, .stop))
-            number += 1
+            if previous.startDispatched {
+                microphoneCommands.yield((number, .stop))
+                number += 1
+            }
         }
-        microphoneCommands.yield((number, .start(sampleRate: carRate)))
+        microphoneCommands.yield((number, .start(id: micID, sampleRate: carRate, requestedAt: startedAt)))
         let carMicWord: String =
             switch carSupportMic {
             case true?: "yes"
@@ -4810,14 +4928,17 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
                 "state": "started", "rate": "\(sampleRate)", "carRate": "\(carRate)",
                 "carMic": carMicWord, "forced": forced ? "1" : "0",
             ])
-        // 首包超时保险：发出 0x200F0 后在时限内若未收到任何 0x10060 音频包，本端主动发 0x20100 结束本次录音请求，
-        // 避免无回传时长期悬着未配对的开始录音命令。
-        if let clock, let timeout = microphoneFirstPacketTimeout, timeout.nanos > 0 {
-            let timer = clock.schedule(after: timeout) { [weak self] in
+        // 换下旧请求、发令、记账也用时间。只挂剩下的那一段，不从挂表时刻重新算。
+        if let clock, let left = firstAudioRemaining(after: clock.now().nanos &- startedAt) {
+            guard left.nanos > 0 else {
+                microphoneTimedOutWithoutAudio(id: micID)
+                return stream
+            }
+            let timer = clock.schedule(after: left) { [weak self] in
                 self?.microphoneTimedOutWithoutAudio(id: micID)
             }
             let keepTimer = lifecycle.withLock { () -> Bool in
-                guard var current = microphone, current.id == micID, current.packets == 0 else {
+                guard var current = microphone, current.id == micID, current.firstPCMAt == nil else {
                     return false
                 }
                 current.firstPacketTimer = timer
@@ -4831,31 +4952,31 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
         return stream
     }
 
-    /// 首包超时未收到车机任何麦克风数据：主动发 `0x20100` 叫停车机并结束录音流。
+    /// 挂表、写开录和收首样本按同一个入队时刻计时。nil 是不限时，零是已到期。
+    private func firstAudioRemaining(after elapsed: Int64) -> TimeSpan? {
+        guard let limit = microphoneFirstPacketTimeout, limit.nanos > 0 else { return nil }
+        return TimeSpan(nanos: max(0, limit.nanos - max(0, elapsed)))
+    }
+
+    /// 只结束这一代尚未收到完整样本的请求。
     private func microphoneTimedOutWithoutAudio(id: Int) {
-        let nowNanos = clock?.now().nanos ?? 0
-        let timedOut = lifecycle.withLock { () -> (recording: Microphone, number: Int)? in
-            guard let current = microphone, current.id == id, current.packets == 0 else { return nil }
-            microphone = nil
-            unrequestedMicrophone.stoppedAtNanos = nowNanos
-            unrequestedMicrophone.stopRetries = 0
-            unrequestedMicrophone.lastStopRetryNanos = nil
-            defer { nextMicrophoneCommand += 1 }
-            return (current, nextMicrophoneCommand)
-        }
-        guard let timedOut else { return }
-        timedOut.recording.firstPacketTimer?.cancel()
-        microphoneCommands.yield((timedOut.number, .stop))
-        noteMicrophoneStopped(timedOut.recording, why: "no_audio")
+        finishMicrophone(expired: id)
     }
 
     /// 请车机停录。没在录时什么都不做。
     public func stopMicrophone() async {
-        // 「不在录了」和「领发令的号」同一把锁里定：排在它前面的开录一定先发。
+        finishMicrophone(expired: nil)
+    }
+
+    /// 与发令前的最后一次核对共用同一把锁。没交给传输的开录只作废，不凭空停掉车端自己的录音；
+    /// 已交出去的可能在途，必须把停止排在它后面，且不能在序号中留空。
+    private func finishMicrophone(expired id: Int?) {
         let nowNanos = clock?.now().nanos ?? 0
-        let stopping = lifecycle.withLock { () -> (recording: Microphone, number: Int)? in
+        let stopping = lifecycle.withLock { () -> (recording: Microphone, number: Int?)? in
             guard let recording = microphone else { return nil }
+            if let id, recording.id != id || recording.firstPCMAt != nil { return nil }
             microphone = nil
+            guard recording.startDispatched else { return (recording, nil) }
             unrequestedMicrophone.stoppedAtNanos = nowNanos
             unrequestedMicrophone.stopRetries = 0
             unrequestedMicrophone.lastStopRetryNanos = nil
@@ -4865,31 +4986,45 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
         guard let stopping else { return }
         stopping.recording.firstPacketTimer?.cancel()
         // 会话已经判了失败的，这一条排进去也不会发（发令的那头查）。
-        microphoneCommands.yield((stopping.number, .stop))
-        noteMicrophoneStopped(stopping.recording, why: "released")
+        if let number = stopping.number { microphoneCommands.yield((number, .stop)) }
+        noteMicrophoneStopped(stopping.recording, why: id == nil ? "released" : "no_audio")
     }
 
     /// 发令的任务一条一条发到这里。会话没了就不发了（连接可能正留着晚点关，不能往上写）。
     private func send(_ command: MicrophoneCommand) async {
         guard !Task.isCancelled, let biz = bizTransport else { return }
-        let live = lifecycle.withLock { () -> Bool in
-            guard !tornDown, !failed else { return false }
-            // 开录从开始写的这一刻起就算车机可能在录了：写到一半被打断的，也可能已经到了。
-            if case .start = command { carMayBeRecording = true }
-            return true
-        }
-        guard live else { return }
         switch command {
-        case .start(let sampleRate):
-            try? await biz.send(
-                EasyConnFraming.business(
-                    EasyConnMicUplink.startCommand,
-                    EasyConnMicUplink.encodeStartConfig(
-                        EasyConnMicUplink.StartConfig(sampleRate: sampleRate))))
+        case .start(let id, let sampleRate, let requestedAt):
+            let packet = EasyConnFraming.business(
+                EasyConnMicUplink.startCommand,
+                EasyConnMicUplink.encodeStartConfig(EasyConnMicUplink.StartConfig(sampleRate: sampleRate)))
+            let waited = max(0, (clock?.now().nanos ?? requestedAt) &- requestedAt)
+            if firstAudioRemaining(after: waited)?.nanos == 0 {
+                // 闹钟回调本身也可能在排队，超时的要求不能抢在它前面开录。
+                microphoneTimedOutWithoutAudio(id: id)
+                return
+            }
+            let live = lifecycle.withLock {
+                guard !tornDown, !failed, !stopRequested, microphone?.id == id else { return false }
+                // 开始写时就可能有回包，不能等 send 返回或 0x200F1。收尾也从此刻起负责停录。
+                microphone?.startDispatched = true
+                carMayBeRecording = true
+                return true
+            }
+            guard live else { return }
+            let written = (try? await biz.send(packet)) != nil
+            notes?.note(
+                "easyconn.mic.command",
+                [
+                    "cmd": "start", "result": written ? "written" : "failed",
+                    "queueMs": "\(waited / 1_000_000)",
+                ])
         case .stop:
+            guard lifecycle.withLock({ !tornDown && !failed }) else { return }
             let written =
                 (try? await biz.send(EasyConnFraming.business(EasyConnMicUplink.stopCommand))) != nil
             if written { lifecycle.withLock { carMayBeRecording = false } }
+            notes?.note("easyconn.mic.command", ["cmd": "stop", "result": written ? "written" : "failed"])
         }
     }
 
@@ -4904,6 +5039,21 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
                 "state": "stopped", "why": why, "rate": "\(ended.sampleRate)",
                 "packets": "\(ended.packets)", "dropped": "\(ended.dropped)", "ms": "\(durationMs)",
             ])
+        guard ended.packets > 0, let notes else { return }
+        // 只记原始字节数、整形后的时长和每块电平分档，不保存声音。全零也是有效的回流。
+        func millis(_ samples: Int) -> String { "\(samples * 1000 / ended.sampleRate)" }
+        var summary = DiagnosticNote(
+            "easyconn.mic.samples",
+            [
+                "bytes": "\(ended.bytes)", "pcmMs": millis(ended.samples),
+                "silentMs": millis(ended.silent), "faintMs": millis(ended.faint),
+                "signalMs": millis(ended.samples - ended.silent - ended.faint),
+                "maxGapMs": "\(ended.longestGap / 1_000_000)",
+            ])
+        if let first = ended.firstPCMAt {
+            summary.fields.append(.init("firstMs", "\(max(0, first - ended.startedAtNanos) / 1_000_000)"))
+        }
+        notes.record(summary)
     }
 
     /// 会话收尾：发令的任务停下、等它手上那一条发完或放手（之后连接要么关、要么交出去留着，都不能再有
@@ -5005,21 +5155,35 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
         }
     }
 
-    /// 车机来了一包麦克风声音。有一次 `startMicrophone` 在录就交给它（要抽样的先抽），返回 true；没有返回 false。
+    /// 有 `startMicrophone` 请求时本入口接管这包，丢弃的也只回执；没有请求才交给旧入口。
     private func deliverMicrophone(_ pcm: Data) -> Bool {
+        guard let active = lifecycle.withLock({ microphone }) else { return false }
+        let now = clock?.now().nanos ?? active.startedAtNanos
+        // 进程恢复时可能先跑业务口、再跑超时回调。不能让迟到的首包抢先撤掉闹钟，
+        // 也不能把早先剩下的半个采样和过期的另一半拼起来。
+        if active.firstPCMAt == nil, firstAudioRemaining(after: now &- active.startedAtNanos)?.nanos == 0 {
+            microphoneTimedOutWithoutAudio(id: active.id)
+            return true
+        }
+        // 旧包仍由业务口应答，但连半采样和滤波历史也不能带进新一次。
+        guard active.startDispatched else { return true }
+        let shaper = active.shaper
+        let shaped = shaper.shape(pcm)
+        let level = PCMLoudness.of(shaped)
         let recording = lifecycle.withLock {
-            () -> (AsyncStream<Data>.Continuation, MicrophoneShaper, CancelToken?)? in
-            guard var current = microphone else { return nil }
+            () -> (AsyncStream<Data>.Continuation, CancelToken?)? in
+            guard var current = microphone, current.shaper === shaper else { return nil }
             current.packets += 1
+            current.bytes += pcm.count
+            defer { microphone = current }
+            guard !shaped.isEmpty else { return nil }
+            current.received(shaped.count / 2, level: level, at: now)
             let timer = current.firstPacketTimer
             current.firstPacketTimer = nil
-            microphone = current
-            return (current.continuation, current.shaper, timer)
+            return (current.continuation, timer)
         }
-        guard let (continuation, shaper, timer) = recording else { return false }
+        guard let (continuation, timer) = recording else { return true }
         timer?.cancel()
-        let shaped = shaper.shape(pcm)
-        guard !shaped.isEmpty else { return true }
         if case .dropped = continuation.yield(shaped) {
             // 被顶掉的算在还在录的那一次头上（这一会儿里换了一次的话，不算到新的那一次上）。
             lifecycle.withLock {
@@ -5201,6 +5365,14 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
                 if let status = EasyConnCarStatus.runStatus(in: packet.body) {
                     await carRunStatusChanged(status)
                 }
+                if let event = EasyConnCarStatus.microphoneSwitch(in: packet.body) {
+                    let report = lifecycle.withLock {
+                        guard microphoneSwitchNotes < 8 else { return false }
+                        microphoneSwitchNotes += 1
+                        return true
+                    }
+                    if report { notes?.note("easyconn.mic.switch", ["event": event == .on ? "on" : "off"]) }
+                }
                 try? await biz.send(
                     EasyConnFraming.business(EasyConnCarStatus.replyCommand, extra: packet.extra))
             case EasyConnTouch.command:
@@ -5339,8 +5511,10 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
         let reader = ChannelReader(ctrl)
         var started = false
         while let packet = try? await reader.nextControl() {
-            noteInbound(.control, periodic: packet.command == 0x40)
-            heardControl(generation: generation)
+            let current = noteInbound(.control, periodic: packet.command == 0x40, generation: generation)
+            if current { heardControl(generation: generation) }
+            // 旧口还没关上的一瞬可以应答它自己的心跳，不让它动新口的状态。
+            guard current || packet.command == 0x40 else { continue }
             if packet.command == 0x10 {
                 guard let config = try? EasyConnCapture.parse(packet.body) else { continue }
                 // 应答宏块对齐的码流尺寸：车机拿它校验 iPhone 首帧的 SPS，不等就丢掉全部帧。
@@ -5361,18 +5535,20 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
                     width: view.width, height: view.height, offsetX: offset.x, offsetY: offset.y)
                 // 先就地落尺寸，再应答、再 resolve——保证本任务随后解析的触控用的是真实视图尺寸。
                 // （外面套着触控的次序锁：码流尺寸没变时视图当场换，还按着的手指要在同一步里放开。）
-                let change = touchDelivery.withLock { () -> FormatUpdate in
+                let change = touchDelivery.withLock { () -> FormatUpdate? in
+                    guard generation == ctrlGeneration else { return nil }
                     var viewSwitched = false
                     let change = negotiationLock.withLock { () -> FormatUpdate in
                         guard var current = negotiation else {
                             negotiation = Negotiation(format: format, touch: touch)
-                            return FormatUpdate(first: true, previous: nil, resizedEpoch: nil)
+                            return FormatUpdate(first: true, resizedEpoch: nil)
                         }
                         // 会话中途车机又发了一次配置。
                         let previous = current.format
                         let resized = previous.width != format.width || previous.height != format.height
                         current.format = format
                         if resized {
+                            touchTiming?.interrupt()
                             // 画面尺寸变了：从现在起旧尺寸的画面一帧都不再发；屏上在新尺寸的第一帧到之前
                             // 还是旧画面，触控先照旧换算。
                             current.videoBlocked = true
@@ -5387,12 +5563,12 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
                             current.touch = touch
                         }
                         negotiation = current
-                        return FormatUpdate(
-                            first: false, previous: previous, resizedEpoch: resized ? current.epoch : nil)
+                        return FormatUpdate(first: false, resizedEpoch: resized ? current.epoch : nil)
                     }
                     if viewSwitched { releaseHeldTouchesLocked() }
                     return change
                 }
+                guard let change else { continue }
                 Interleaving.at(.formatJudged)
                 // 队里按旧尺寸编的帧在应答新尺寸之前清掉；已经过了闸、还没入队的也不再收。
                 if let epoch = change.resizedEpoch {
@@ -5403,7 +5579,15 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
                     EasyConnFraming.control(
                         0x11,
                         EasyConnCapture.reply(config, width: stream.width, height: stream.height)))
-                if let previous = change.previous, previous != format {
+                // 等应答的工夫可能又换了控制连接。新口即便要的和旧口尚未发表的一样，也得向订阅者交一次。
+                let previous = touchDelivery.withLock { () -> NegotiatedFormat? in
+                    guard generation == ctrlGeneration else { return nil }
+                    let last = formats.current
+                    guard last != format else { return nil }
+                    formats.send(format)
+                    return last
+                }
+                if let previous {
                     notes?.note(
                         "easyconn.format.changed",
                         [
@@ -5411,7 +5595,6 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
                             "to": "\(format.width)x\(format.height)@\(format.fps)",
                         ])
                 }
-                if change.first || change.previous != format { formats.send(format) }
                 if change.first { await promise.resolve(.success(format)) }
             } else if packet.command == 0x70 {
                 noteHeaderTrailer(of: packet)
@@ -5462,16 +5645,18 @@ public final class EasyConnReverseSession: SinkSession, @unchecked Sendable {
     }
 
     /// 只读 0x72 攒信用；实际发帧由 MediaChannel 在信用允许时主动推（可领先车机一帧）。
-    private func runMedia(_ transport: any Transport) async {
+    private func runMedia(_ transport: any Transport, generation: Int) async {
         let reader = ChannelReader(transport)
         while let packet = try? await reader.nextControl() {
-            noteInbound(.video, periodic: packet.command == 0x72)
+            guard noteInbound(.video, periodic: packet.command == 0x72, generation: generation) else {
+                continue
+            }
             guard packet.command == 0x72 else {
                 noteUnhandled(packet.command, body: packet.body, on: "video")
                 continue
             }
             noteHeaderTrailer(of: packet)
-            await media.grantCredit()
+            await media.grantCredit(link: generation)
         }
         noteSendStall(of: transport, channel: "video")
     }

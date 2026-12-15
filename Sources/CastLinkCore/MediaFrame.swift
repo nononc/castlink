@@ -34,6 +34,14 @@ public struct AudioFrame: Sendable, Equatable {
     }
     public let lane: Lane
 
+    /// 分路前的来源。同一类型重开也是新的连续信号，不能接着用上一条流的重采样余数。
+    /// 只在进程内比较对象身份，不含连接号、设备标识或声音内容，不参与帧的值比较。
+    package final class Origin: Sendable {
+        package let lane: Lane
+        package init(_ lane: Lane) { self.lane = lane }
+    }
+    package var origin: Origin?
+
     public init(
         encoding: Encoding, payload: Data, ptsNanos: Int64, sampleRate: Int, channels: Int, lane: Lane = .main
     ) {
@@ -47,10 +55,17 @@ public struct AudioFrame: Sendable, Equatable {
 
     /// 同一帧，标成另一路。内容源把一路解出来的帧放进帧流之前用它盖上是哪一路。
     public func onLane(_ lane: Lane) -> AudioFrame {
-        AudioFrame(
+        var copy = AudioFrame(
             encoding: encoding, payload: payload, ptsNanos: ptsNanos, sampleRate: sampleRate,
             channels: channels,
             lane: lane)
+        copy.origin = origin
+        return copy
+    }
+
+    public static func == (lhs: AudioFrame, rhs: AudioFrame) -> Bool {
+        lhs.encoding == rhs.encoding && lhs.ptsNanos == rhs.ptsNanos && lhs.sampleRate == rhs.sampleRate
+            && lhs.channels == rhs.channels && lhs.lane == rhs.lane && lhs.payload == rhs.payload
     }
 }
 

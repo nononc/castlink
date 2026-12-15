@@ -53,6 +53,8 @@ public enum CarPlayReceiverInfo {
         /// `GET /info` 的 `displays[0]` 是否写入 `widthPhysical` / `heightPhysical`（默认 true；
         /// 设 false 供调试探测「完全不报物理尺寸时 iOS 是否退回 2 倍图」）。
         public var physicalSizeEnabled: Bool
+        /// CarPlay 主屏的车机入口。图稿由接收端提供，协议层不读资源包。
+        package var vehicleIcons: [(pixels: Int, png: Data)] = []
 
         public init(
             name: String, deviceID: String, width: Int, height: Int, maxFPS: Int = 60,
@@ -264,6 +266,19 @@ public enum CarPlayReceiverInfo {
             "displays": .array([display]),
             "hidDevices": .array(hidDevices),
         ]
+        // iPhone 从 /info 取车机按钮，不会从本机 App 的图标目录或 Bonjour 名称推导。
+        if !config.vehicleIcons.isEmpty {
+            info["oemIconVisible"] = .bool(true)
+            info["oemIconLabel"] = .string("CastLink")
+            info["oemIcons"] = .array(
+                config.vehicleIcons.map { icon in
+                    .dict([
+                        "imageData": .data(icon.png), "prerendered": .bool(true),
+                        "widthPixels": .integer(Int64(icon.pixels)),
+                        "heightPixels": .integer(Int64(icon.pixels)),
+                    ])
+                })
+        }
         if config.hevc { info["hevcInfo"] = .dict([:]) }
         if config.audioEnabled {
             info["audioFormats"] = audioFormats

@@ -101,15 +101,18 @@ final class DragOutAndBackOnAnyPictureSizeTests: XCTestCase {
         return got
     }
 
-    /// 拖出去 12 个像素又回来：哪一种画面大小、横着竖着，留着的那一条都是拖到最远的那一下。
+    /// 拖出去 12 个像素又回来：哪一种画面大小、横着竖着，都留最远的那一下和仍按着的真实回程末点。
     func testTwelvePixelsOutAndBackIsNotMergedIntoATapOnAnyPictureSize() async throws {
         for (width, height) in Self.sizes {
             let across = try await outAndBackWhileStuck(
                 width: width, height: height, pixels: 12, vertically: false)
-            XCTAssertEqual(across, ["began 0 0,0", "moved 0 12,0", "ended 0 0,0"], "\(width)×\(height) 横着")
+            XCTAssertEqual(
+                across, ["began 0 0,0", "moved 0 12,0", "moved 0 0,0", "ended 0 0,0"], "\(width)×\(height) 横着"
+            )
             let down = try await outAndBackWhileStuck(
                 width: width, height: height, pixels: 12, vertically: true)
-            XCTAssertEqual(down, ["began 0 0,0", "moved 0 0,12", "ended 0 0,0"], "\(width)×\(height) 竖着")
+            XCTAssertEqual(
+                down, ["began 0 0,0", "moved 0 0,12", "moved 0 0,0", "ended 0 0,0"], "\(width)×\(height) 竖着")
         }
     }
 
@@ -122,7 +125,11 @@ final class DragOutAndBackOnAnyPictureSizeTests: XCTestCase {
                 let nine = try await outAndBackWhileStuck(
                     width: width, height: height, pixels: 9, vertically: vertically)
                 XCTAssertEqual(
-                    nine, ["began 0 0,0", vertically ? "moved 0 0,9" : "moved 0 9,0", "ended 0 0,0"],
+                    nine,
+                    [
+                        "began 0 0,0", vertically ? "moved 0 0,9" : "moved 0 9,0", "moved 0 0,0",
+                        "ended 0 0,0",
+                    ],
                     "\(which)：9 个像素")
                 let eight = try await outAndBackWhileStuck(
                     width: width, height: height, pixels: 8, vertically: vertically)
@@ -158,14 +165,14 @@ final class DragOutAndBackOnAnyPictureSizeTests: XCTestCase {
             XCTAssertEqual(
                 rig.touches(from: origins),
                 [
-                    "began 0 0,0", "began 1 0,0", "moved 0 12,0", "moved 1 0,12", "ended 0 0,0",
-                    "moved 1 0,0", "ended 1 0,0",
+                    "began 0 0,0", "began 1 0,0", "moved 0 12,0", "moved 1 0,12",
+                    "moved 0 0,0", "ended 0 0,0", "moved 1 0,0", "ended 1 0,0",
                 ], "\(width)×\(height)")
             await rig.end()
         }
     }
 
-    /// 内容源收得上的时候（队列是空的）一条都不并：和卡着的时候是同一个手势，只是多了回到原地的那一下。
+    /// 内容源收得上的时候（队列是空的）一条都不并，也不另添移动。
     func testWithoutABacklogEveryMoveReachesTheSourceOnAnyPictureSize() async throws {
         for (width, height) in Self.sizes {
             let rig = Rig(width: width, height: height)

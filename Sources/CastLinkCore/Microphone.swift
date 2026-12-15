@@ -1,3 +1,4 @@
+import CastLinkPorts
 import Foundation
 
 /// 内容源要接收端那头的麦克风声音时说的话：要什么样的。
@@ -8,8 +9,17 @@ public struct MicrophoneRequest: Sendable, Equatable {
     /// 采样率（赫兹）。
     public var sampleRate: Int
 
+    /// 同一要求持续期间，用户再次明确发起、源也确认是新的一次。只用本地序号去重，不传手机的流号。
+    package var renewal: (id: Int, invokedAt: Instant)?
+    /// 这段连续要求结束时置位，防止排着的要求在撤回之后才开录。不是要求本身的一部分。
+    package var withdrawn: OneShotSignal?
+
     public init(sampleRate: Int) {
         self.sampleRate = sampleRate
+    }
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.sampleRate == rhs.sampleRate && lhs.renewal?.id == rhs.renewal?.id
     }
 }
 
@@ -20,6 +30,8 @@ public struct MicrophoneAudio: Sendable, Equatable {
 
     public var sampleRate: Int
     public var pcm: Data
+    /// 只回报本次交付的结果。不是音频内容，不参与值比较。
+    package var receipt: MicrophoneReceipt?
 
     public init(sampleRate: Int, pcm: Data) {
         self.sampleRate = sampleRate
@@ -30,6 +42,16 @@ public struct MicrophoneAudio: Sendable, Equatable {
     public static func chunkBytes(sampleRate: Int) -> Int {
         max(0, sampleRate) * chunkMilliseconds / 1000 * 2
     }
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.sampleRate == rhs.sampleRate && lhs.pcm == rhs.pcm
+    }
+}
+
+/// 同一次录音的块共用。异步出口不能把上一次迟到的结果记到下一次录音上。
+package struct MicrophoneReceipt: Sendable {
+    package let withdrawn: OneShotSignal?
+    package let report: @Sendable (MicrophoneDelivery) -> Void
 }
 
 extension ProjectionSource {

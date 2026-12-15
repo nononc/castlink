@@ -398,8 +398,8 @@ final class VirtualEasyConnCarFidelityTests: XCTestCase {
         var peers: [DiscoveredPeer] = []
         for await peer in sink.discover(env: env) { peers.append(peer) }
         let session = try await sink.connect(to: try XCTUnwrap(peers.first), env: env)
-        try await session.send(
-            .video(VideoFrame(codec: .h264, annexB: Self.frame, ptsNanos: 0, keyframe: true)))
+        let picture = SyntheticH264.keyframe(displayWidth: 1904, displayHeight: 672)
+        try await session.send(.video(VideoFrame(codec: .h264, annexB: picture, ptsNanos: 0, keyframe: true)))
 
         let touches = try await withTimeout("两条脚本触控经 Sink 到达", seconds: 10) {
             var touches: [TouchEvent] = []

@@ -17,10 +17,17 @@ public struct TouchEvent: Sendable, Equatable {
     /// 触点槽位：同时按着的手指各占一个从 0 起的小整数（第一根 0、第二根 1…），抬起后槽位可复用。
     /// 宿负责把各自协议里的触点标识映射成槽位；源按槽位寻址（如 CarPlay 的 HID 触控只有 0、1 两个槽）。
     public let pointerID: Int
+    /// 手机侧诊断随事件走，不是手势的一部分，不发给对端，不参与事件比较。
+    package var timing: TouchTiming.Sample?
+
     public init(phase: Phase, point: NormalizedPoint, pointerID: Int = 0) {
         self.phase = phase
         self.point = point
         self.pointerID = pointerID
+    }
+
+    public static func == (lhs: TouchEvent, rhs: TouchEvent) -> Bool {
+        lhs.phase == rhs.phase && lhs.point == rhs.point && lhs.pointerID == rhs.pointerID
     }
 }
 

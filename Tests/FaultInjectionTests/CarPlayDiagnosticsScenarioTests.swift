@@ -931,8 +931,8 @@ final class CarPlayDiagnosticsScenarioTests: XCTestCase {
                     + "refs=1 pocType=2 asked=1280x720",
                 "event=firstPicture call=1 unit=3 kind=keyframe",
                 // 抢在前面被扣下的那个关键帧也数在里面（5 有两个）：记的是手机发来了什么，不是交出去了什么。
-                "event=ended call=1 units=5 pictures=4 keyframes=2 dropped=1 largest=21 nalTypes=1:2,5:2,7:1,8:1 "
-                    + "slices=1 why=disconnected",
+                "event=ended call=1 units=5 pictures=4 keyframes=2 dropped=1 largest=\(ScriptedFrames.bareKeyframe(0).count) "
+                    + "nalTypes=1:2,5:2,7:1,8:1 slices=1 why=disconnected",
             ])
 
         await phone.shutdown()

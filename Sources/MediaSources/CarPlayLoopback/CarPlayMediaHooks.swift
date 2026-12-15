@@ -54,6 +54,16 @@ extension CarPlayAudioChannel {
     }
 }
 
+/// 能区分攒包与本地写出的通道。旧通道的 `sendMicrophone` 没有返回值，只能确认交给它了。
+package protocol CarPlayMicrophoneReporter: CarPlayAudioChannel {
+    func sendReportingDelivery(_ pcm: Data) async -> MicrophoneDelivery
+}
+
+/// 仅限有短乱序缓冲、stop 会同步结束出帧的通道。正常 TEARDOWN 要先让它交完已收的尾块。
+package protocol CarPlayBufferedPrompt: CarPlayAudioChannel {
+    var buffersPrompt: Bool { get }
+}
+
 /// 手机向车要的麦克风声音长什么样。交给接收端的每一块是 20 毫秒：`sampleRate / 50` 帧，单声道、16 位小端。
 public struct CarPlayMicrophoneFormat: Sendable, Equatable {
     /// 采样率（单声道）。
@@ -75,7 +85,7 @@ public struct CarPlayMicrophoneFormat: Sendable, Equatable {
 /// 认法照参考实现【读它的源码得出，真手机上只见过一次这一路的 SETUP，那一次没记下这几项】：流类型 100；
 /// `audioType`（不分大小写）是 telephony / speechRecognition / default 之一；请求里带了大于 0 的 `dataPort`
 /// （参考写的是「`input` 为真或 `dataPort` 大于 0」，但没有口它也不发，所以要紧的是口）；格式是单声道的 PCM
-/// 或 Opus。别的都不算。
+/// 或 Opus。兼容省略 `input` 的请求；若明确给出这个键，必须为真，端口不能代替用户已撤回的要求。
 public struct CarPlayMicrophoneAsk: Sendable, Equatable {
     public let format: CarPlayMicrophoneFormat
     /// 手机收麦克风声音的口（它在 SETUP 里报的 `dataPort`）。
@@ -85,6 +95,7 @@ public struct CarPlayMicrophoneAsk: Sendable, Equatable {
         guard streamType == 100,
             ["telephony", "speechrecognition", "default"].contains(audioType.lowercased()),
             case .dict(let dict) = fields, let port = dict["dataPort"]?.bits64, (1...65535).contains(port),
+            dict["input"] == nil || dict["input"] == .bool(true),
             let parsed = try? CarPlayAudioFormat(bits: formatBits), parsed.channels == 1,
             parsed.codec == .pcm || parsed.codec == .opus
         else { return nil }
@@ -160,6 +171,8 @@ final class MediaBoard: @unchecked Sendable {
     struct Retired {
         let channel: any CarPlayAudioChannel
         let pump: Task<Void, Never>?
+        /// 正常结束的提示音，搬运结束后再按号摘掉。换线、停投、其他通道均不留号。
+        var drainingID: Int?
     }
 
     private struct Stream {
@@ -167,6 +180,7 @@ final class MediaBoard: @unchecked Sendable {
         let call: Int
         let type: Int
         let channel: any CarPlayAudioChannel
+        let buffersPrompt: Bool
         var pump: Task<Void, Never>?
     }
 
@@ -210,11 +224,14 @@ final class MediaBoard: @unchecked Sendable {
     func install(
         _ channel: any CarPlayAudioChannel, call: Int, type: Int
     ) -> (id: Int?, replaced: [Retired]) {
-        lock.withLock {
+        let buffered = (channel as? any CarPlayBufferedPrompt)?.buffersPrompt == true
+        return lock.withLock {
             guard !stopped else { return (nil, []) }
             let replaced = takeLocked { $0.call == call && $0.type == type }
             lastID += 1
-            streams.append(Stream(id: lastID, call: call, type: type, channel: channel, pump: nil))
+            streams.append(
+                Stream(
+                    id: lastID, call: call, type: type, channel: channel, buffersPrompt: buffered, pump: nil))
             return (lastID, replaced)
         }
     }
@@ -239,9 +256,18 @@ final class MediaBoard: @unchecked Sendable {
         }
     }
 
-    /// 手机停掉这一通的几路声音（`types` 为 nil 是全部）。返回要停的。
+    /// 手机正常停掉这一通的几路声音（`types` 为 nil 是全部）。提示音保留到搬运完成；
+    /// 这期间若通话被顶替、同类重开或停投，照旧立即失效，`ifCurrent` 不再让旧声音通过。
     func remove(call: Int, types: [Int]?) -> [Retired] {
-        lock.withLock { takeLocked { $0.call == call && (types?.contains($0.type) ?? true) } }
+        lock.withLock {
+            takeLocked(drainPrompts: !decodingSuspended) {
+                $0.call == call && (types?.contains($0.type) ?? true)
+            }
+        }
+    }
+
+    func didDrain(_ id: Int) {
+        lock.withLock { streams.removeAll { $0.id == id } }
     }
 
     /// 这一通结束了：它名下的声音和时钟都要停。
@@ -272,10 +298,16 @@ final class MediaBoard: @unchecked Sendable {
     /// 在册的通道数：声音、时钟。
     var census: (audio: Int, timing: Int) { lock.withLock { (streams.count, timings.count) } }
 
-    private func takeLocked(_ matches: (Stream) -> Bool) -> [Retired] {
-        let taken = streams.filter(matches)
-        streams.removeAll(where: matches)
-        return taken.map { Retired(channel: $0.channel, pump: $0.pump) }
+    private func takeLocked(drainPrompts: Bool = false, _ matches: (Stream) -> Bool) -> [Retired] {
+        var taken: [Retired] = []
+        streams.removeAll { stream in
+            guard matches(stream) else { return false }
+            let drain = drainPrompts && stream.buffersPrompt && stream.pump != nil
+            taken.append(
+                Retired(channel: stream.channel, pump: stream.pump, drainingID: drain ? stream.id : nil))
+            return !drain
+        }
+        return taken
     }
 
     private func retireLocked(

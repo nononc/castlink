@@ -61,7 +61,8 @@ final class EasyConnFormatChangeTests: XCTestCase {
     private func bareKeyframe() -> MediaFrame {
         .video(
             VideoFrame(
-                codec: .h264, annexB: Data([0, 0, 0, 1, 0x65, 0x88, 0x01]), ptsNanos: 0, keyframe: true))
+                codec: .h264, annexB: Data([0, 0, 0, 1, 0x65, 0x88, 0x84, 0x01]), ptsNanos: 0, keyframe: true)
+        )
     }
 
     /// 不带参数集的增量帧。
@@ -181,32 +182,38 @@ final class EasyConnFormatChangeTests: XCTestCase {
         await session.teardown()
     }
 
-    /// 没有参数集的帧判断不了尺寸，照旧放行（合成的测试码流就是这样）。
-    func testFramesWithoutParameterSetsStillPass() async throws {
+    /// 参数集没有任何来源时不能起解。拿到完整的一组后，正常的裸 IDR 仍能补齐。
+    func testFramesWithoutParameterSetsCanOnlyResumeAfterACompleteSet() async throws {
         let rig = Rig()
         let session = try await rig.connect()
         try await session.send(bareKeyframe())
         try await session.send(delta())
-        let timeline = try await rig.timeline(3, "两帧都到了车机")
-        XCTAssertEqual(timeline, ["应答 1904×672", "帧", "帧"])
+        try await session.send(keyframe(1904, 672))
+        try await session.send(bareKeyframe())
+        try await session.send(delta())
+        let timeline = try await rig.timeline(4, "参数集完整后补齐裸 IDR 和正常增量")
+        XCTAssertEqual(timeline, ["应答 1904×672", "关键帧 1904×672", "关键帧 1904×672", "帧"])
         await session.teardown()
     }
 
-    /// 参数集是占位的（只有几个字节，读不到宽高）的关键帧同样判断不了，照旧放行。车机那种读法会接着
-    /// 往后面的 NAL 里读、算出一个与码流无关的尺寸；手机这头不拿那个数去拦画面。
-    func testAKeyframeWhoseParameterSetIsTooShortToReadStillPasses() async throws {
+    /// 能读出编号，不代表能从 SPS 本身读到宽高。不能借后面的字节推算尺寸并结束等待。
+    func testAnIDRWithLinkedButTruncatedSPSCannotCountAsRecovery() async throws {
         let rig = Rig()
         let session = try await rig.connect()
         let start = Data([0, 0, 0, 1])
         let annexB =
             start + Data([0x67, 0x42, 0x00, 0x1F, 0xAB]) + start + Data([0x68, 0xCE, 0x3C, 0x80]) + start
-            + Data([0x65, 0x88, 0x01])
+            + Data([0x65, 0x88, 0x84, 0x21])
         XCTAssertNotNil(EasyConnFirstFrameCheck.codedSize(firstFrame: annexB), "车机的读法照样算出一个数")
+        XCTAssertNil(EasyConnFirstFrameCheck.codedSizeReadFromStream(firstFrame: annexB))
         try await session.send(.video(VideoFrame(codec: .h264, annexB: annexB, ptsNanos: 0, keyframe: true)))
         try await session.send(delta())
-        let timeline = try await rig.timeline(3, "两帧都到了车机")
-        XCTAssertEqual(timeline.count, 3)
-        XCTAssertEqual(timeline.last, "帧")
+        try await session.send(keyframe(1904, 672))
+        try await session.send(delta())
+        let timeline = try await rig.timeline(3, "真正有尺寸的关键帧到了车机")
+        XCTAssertEqual(timeline, ["应答 1904×672", "关键帧 1904×672", "帧"])
+        XCTAssertEqual(
+            rig.notes.notes(about: "easyconn.video.keyframe.unusable").first?["reason"], "unreadableSPS")
         await session.teardown()
     }
 
@@ -277,6 +284,61 @@ final class EasyConnFormatChangeTests: XCTestCase {
     }
 
     // MARK: - 会话中途车机改尺寸
+
+    func testAnIDRPointingToAnUnknownPPSCannotMoveTheTouchSurfaceOnResize() async throws {
+        let rig = Rig()
+        let session = try await rig.connect()
+        let touches = Touches(session)
+        try await session.send(keyframe(1904, 672))
+        _ = try await rig.timeline(2, "原尺寸已经出画")
+        let configured = await rig.car.reconfigure(width: 1280, height: 720)
+        XCTAssertTrue(try XCTUnwrap(configured) == (1280, 720))
+        let start = SyntheticH264.startCode
+        let sps = SyntheticH264.sps(displayWidth: 1280, displayHeight: 720)
+        let idrOne = Data([0x65, 0x88, 0x41, 0x0e, 0x89, 0x8a])
+        let wrong = start + sps + start + SyntheticH264.pps + start + idrOne
+        try await session.send(.video(VideoFrame(codec: .h264, annexB: wrong, ptsNanos: 0, keyframe: true)))
+        await rig.car.touchDown(viewX: 476, viewY: 168)
+        await rig.car.touch(.up, viewX: 476, viewY: 168)
+        let old = try await touches.next(1, "不应提前换掉触控比例")
+        XCTAssertEqual(old.x, 0.25, accuracy: 1e-9)
+        XCTAssertEqual(old.y, 0.25, accuracy: 1e-9)
+        XCTAssertTrue(rig.notes.notes(about: "easyconn.video.size.matched").isEmpty)
+        try await session.send(keyframe(1280, 720))
+        _ = try await rig.timeline(4, "等到有效的新画面")
+        await rig.car.touchDown(viewX: 320, viewY: 540)
+        let new = try await touches.next(2, "有效新帧才切换触控")
+        XCTAssertEqual(new.x, 0.25, accuracy: 1e-9)
+        XCTAssertEqual(new.y, 0.75, accuracy: 1e-9)
+        await session.teardown()
+    }
+
+    /// 最前面的 SPS 宽高虽然正好对上新视图，后面另有一份同号 SPS；解码器用的是后者。
+    func testASupersededSPSMatchingTheNewSizeCannotSwitchTouchesOrAdmitDeltas() async throws {
+        let rig = Rig()
+        let session = try await rig.connect()
+        let touches = Touches(session)
+        try await session.send(keyframe(1904, 672))
+        _ = try await rig.timeline(2, "原尺寸已经出画")
+        let configured = await rig.car.reconfigure(width: 1280, height: 720)
+        XCTAssertTrue(try XCTUnwrap(configured) == (1280, 720))
+        let superseded = SyntheticH264.startCode + SyntheticH264.sps(displayWidth: 1280, displayHeight: 720)
+        let old = SyntheticH264.keyframe(displayWidth: 1904, displayHeight: 672)
+        try await session.send(
+            .video(VideoFrame(codec: .h264, annexB: superseded + old, ptsNanos: 0, keyframe: true)))
+        try await session.send(delta())
+        await rig.car.touchDown(viewX: 476, viewY: 168)
+        let point = try await touches.next(1, "仍按旧尺寸回送")
+        XCTAssertEqual(point.x, 0.25, accuracy: 1e-9)
+        XCTAssertTrue(rig.notes.notes(about: "easyconn.video.size.matched").isEmpty)
+        try await session.send(keyframe(1280, 720))
+        try await waitUntil("新尺寸确实到了车机") {
+            await rig.car.mirror.videoTimeline.last == "关键帧 1280×720"
+        }
+        let timeline = await rig.car.mirror.videoTimeline
+        XCTAssertEqual(timeline, ["应答 1904×672", "关键帧 1904×672", "应答 1280×720", "关键帧 1280×720"])
+        await session.teardown()
+    }
 
     func testNewSizeParameterSetsOnAPredictedPictureDoNotMoveTheTouchSurface() async throws {
         let rig = Rig()

@@ -509,7 +509,7 @@ final class HotspotDropReplayTests: XCTestCase {
             callMark = UInt8(truncatingIfNeeded: streamConnectionID)
             try await media.send(
                 VirtualCarPlayPhone.configRecord(
-                    sps: Data([0x67, 0x42, 0x00, 0x1F, 0xAB]), pps: Data([0x68, 0xCE, 0x3C, 0x80])))
+                    sps: SyntheticH264.sps(displayWidth: 1904, displayHeight: 672), pps: SyntheticH264.pps))
             wantsKeyframe.set(true)
             await showOnePicture()
         }
@@ -519,9 +519,9 @@ final class HotspotDropReplayTests: XCTestCase {
             guard let media, let key, let callMark else { return }
             let keyframe = wantsKeyframe.get()
             wantsKeyframe.set(false)
+            let nal = keyframe ? SyntheticH264.idrHeader : Data([0x41, 0x9A])
             let picture =
-                Data([0x00, 0x00, 0x00, 0x01, keyframe ? 0x65 : 0x41, 0x88])
-                + Data([UInt8(truncatingIfNeeded: counter), callMark])
+                SyntheticH264.startCode + nal + Data([UInt8(truncatingIfNeeded: counter), callMark])
             if let record = try? VirtualCarPlayPhone.sealedRecord(picture, counter: counter, key: key) {
                 try? await media.send(record)
                 counter += 1

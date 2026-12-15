@@ -188,9 +188,12 @@ final class EasyConnRealTouchReplayTests: XCTestCase {
         for _ in 0..<800 where !projected {
             do {
                 try await phone.project(
-                    env: env, host: "carplay-receiver", sps: Data([0x67, 0x42, 0x00, 0x1F, 0xAB]),
-                    pps: Data([0x68, 0xCE, 0x3C, 0x80]),
-                    frames: [startCode + Data([0x65, 0x88, 0x01])], closeMedia: false)
+                    env: env, host: "carplay-receiver",
+                    sps: SyntheticH264.sps(
+                        displayWidth: EasyConnTouchReplayFixture.streamWidth,
+                        displayHeight: EasyConnTouchReplayFixture.streamHeight),
+                    pps: SyntheticH264.pps,
+                    frames: [startCode + SyntheticH264.idrHeader + Data([0x01])], closeMedia: false)
                 projected = true
             } catch is TransportError {
                 try await Task.sleep(nanoseconds: 5_000_000)

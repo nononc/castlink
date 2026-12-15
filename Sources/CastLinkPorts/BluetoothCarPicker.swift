@@ -54,9 +54,10 @@ public struct BluetoothCarPicker: Sendable {
 
     private struct Seen {
         var order: Int
+        var lastHeard: Instant
         var looksLikeCar = false
         var advertisesService = false
-        var connectable: Bool?
+        var availability: (connectable: Bool, at: Instant)?
         var known = false
     }
 
@@ -64,15 +65,17 @@ public struct BluetoothCarPicker: Sendable {
     private var seen: [String: Seen] = [:]
     private var tried: Set<String> = []
     private var listeningSince: Instant
+    private var repeatsAdvertisements = true
 
     public init(memory: Memory = Memory(), listeningSince: Instant) {
         self.memory = memory
         self.listeningSince = listeningSince
     }
 
-    /// 连过一台之后回头接着听：让先的那一段重新起算。
-    public mutating func resumed(at now: Instant) {
+    /// 连过一台之后回头接着听：让先的那一段重新起算。后台扫描不能指望系统重报同一台。
+    public mutating func resumed(at now: Instant, repeatsAdvertisements: Bool = true) {
         listeningSince = now
+        self.repeatsAdvertisements = repeatsAdvertisements
     }
 
     /// 只凭名字像车机的什么时候可以连。
@@ -83,23 +86,36 @@ public struct BluetoothCarPicker: Sendable {
     ///
     /// - Parameter known: 这一台对上了点名那一台的记号（见过一次就算）：之前没连上过几回也照连
     ///   （`Memory.skips(_:known:)`）。
+    /// - Parameter at: 广播实际到达的时刻，不是补全资料的时刻。没带时刻的按当前这段刚开始听时算。
     public mutating func saw(
-        key: String, looksLikeCar: Bool, advertisesService: Bool, connectable: Bool?, known: Bool = false
+        key: String, looksLikeCar: Bool, advertisesService: Bool, connectable: Bool?, known: Bool = false,
+        at heardAt: Instant? = nil
     ) {
-        var entry = seen[key] ?? Seen(order: seen.count)
+        let heard = heardAt ?? listeningSince
+        var entry = seen[key] ?? Seen(order: seen.count, lastHeard: heard)
+        entry.lastHeard = max(entry.lastHeard, heard)
         entry.looksLikeCar = entry.looksLikeCar || looksLikeCar || advertisesService
         entry.advertisesService = entry.advertisesService || advertisesService
-        if let connectable { entry.connectable = connectable }
+        if let connectable, entry.availability.map({ $0.at <= heard }) ?? true {
+            entry.availability = (connectable, heard)
+        }
         entry.known = entry.known || known
         seen[key] = entry
     }
 
+    private func eligible(_ key: String, _ entry: Seen) -> Bool {
+        guard entry.looksLikeCar, entry.availability?.connectable != false, !tried.contains(key),
+            !memory.skips(key, known: entry.known)
+        else { return false }
+        // 恢复前整段让先期都没听过的陌生弱候选，前台要再听到一次。保留名字等资料，
+        // 不要求新包重新带齐。只和本段的起点比：正常扫描里等让先期本身不能把候选等过期。
+        return entry.advertisesService || entry.known || !repeatsAdvertisements
+            || entry.lastHeard.adding(Self.nameOnlyGrace) > listeningSince
+    }
+
     /// 现在该连哪一台；没有就是 nil。点了的那一台这一轮不会再点。
     public mutating func pick(at now: Instant) -> String? {
-        let open = seen.filter { key, entry in
-            entry.looksLikeCar && entry.connectable != false && !tried.contains(key)
-                && !memory.skips(key, known: entry.known)
-        }
+        let open = seen.filter { eligible($0.key, $0.value) }
         let first: ((String, Seen), (String, Seen)) -> Bool = { $0.1.order < $1.1.order }
         let chosen =
             open.filter { $0.value.advertisesService }.min(by: first)
@@ -112,9 +128,6 @@ public struct BluetoothCarPicker: Sendable {
     /// 有没有只凭名字像车机、还在让着的（要等 `graceEnds` 再问一次 `pick`）。
     public func hasNameOnlyWaiting(at now: Instant) -> Bool {
         guard now < graceEnds else { return false }
-        return seen.contains { key, entry in
-            entry.looksLikeCar && !entry.advertisesService && entry.connectable != false
-                && !tried.contains(key) && !memory.skips(key, known: entry.known)
-        }
+        return seen.contains { !$0.value.advertisesService && eligible($0.key, $0.value) }
     }
 }

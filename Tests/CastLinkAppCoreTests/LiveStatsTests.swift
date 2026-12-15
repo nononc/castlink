@@ -18,7 +18,7 @@ final class LiveStatsTests: XCTestCase {
     }
 
     /// 每一路出过声的各记一条，按 main、alternate、mainHigh 的次序（不按来的先后）；格式是最近一包的；
-    /// 最近一秒有数据才算在出声——差 1 毫秒满一秒还算，满了就不算；又来一包又算。没出过声的那一路不列。
+    /// 最近一秒有数据才算在流动。只对完整 PCM 测量电平，不能把压缩数据当成信号。
     func testEachLaneIsListedWithItsLatestFormatAndWhetherItIsFlowing() {
         let clock = VirtualClock()
         let meter = AudioLaneMeter(clock: clock)
@@ -30,13 +30,14 @@ final class LiveStatsTests: XCTestCase {
             meter.reading(),
             [
                 LiveStats.AudioLane(
-                    lane: .main, encoding: .pcm, sampleRate: 44100, channels: 2, flowing: true),
+                    lane: .main, encoding: .pcm, sampleRate: 44100, channels: 2, flowing: true,
+                    level: .audible),
                 LiveStats.AudioLane(
                     lane: .alternate, encoding: .aac, sampleRate: 24000, channels: 1, flowing: true),
             ])
 
         clock.advance(by: .milliseconds(999))
-        XCTAssertEqual(meter.reading().map(\.flowing), [true, true], "差 1 毫秒满一秒：还算在出声")
+        XCTAssertEqual(meter.reading().map(\.flowing), [true, true], "差 1 毫秒满一秒：还算有数据")
         // 主声音又来一包，换了格式；另一路没再来。
         meter.record(sound(.main, .opus, rate: 48000, channels: 2))
         clock.advance(by: .milliseconds(1))
@@ -53,6 +54,29 @@ final class LiveStatsTests: XCTestCase {
         meter.record(sound(.mainHigh, .aac, rate: 48000, channels: 2))
         XCTAssertEqual(meter.reading().map(\.lane), [.main, .alternate, .mainHigh])
         XCTAssertEqual(AudioLaneMeter.quietAfter, .seconds(1))
+    }
+
+    func testLaneLevelRequiresWholeFramesAndDoesNotLeakAcrossOriginsOrFormatChanges() {
+        let clock = VirtualClock()
+        let meter = AudioLaneMeter(clock: clock)
+        let old = AudioFrame.Origin(.main)
+        let new = AudioFrame.Origin(.main)
+        func level(_ payload: [UInt8], _ origin: AudioFrame.Origin, rate: Int = 44100) -> PCMLoudness? {
+            var frame = AudioFrame(
+                encoding: .pcm, payload: Data(payload), ptsNanos: 0, sampleRate: rate, channels: 2)
+            frame.origin = origin
+            meter.record(frame)
+            return meter.reading().first?.level
+        }
+        XCTAssertNil(level([0x7f], old), "半个采样不是信号")
+        XCTAssertNil(level([0x7f, 0x7f], old), "立体声只来半帧")
+        XCTAssertEqual(level([0, 0, 0x7f, 0], old), .audible)
+        XCTAssertEqual(level([0, 0, 0, 0], new), .zero, "换来源，即使同格式也不沿用原来的电平")
+        XCTAssertEqual(level([0xff, 0xff, 0, 0], new), .faint)
+        XCTAssertEqual(level([0, 0, 0, 0], new, rate: 48000), .zero)
+        clock.advance(by: .seconds(1))
+        XCTAssertNil(level([], new, rate: 48000))
+        XCTAssertEqual(meter.reading().first?.flowing, false, "空载荷不延长数据时限")
     }
 
     /// 订上 = 在看：每订上一位、每走一位各叫一次 `onChange`；发一份，订着的每一位都收到；一位没取走的时候

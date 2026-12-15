@@ -1,7 +1,9 @@
-import CastLinkAppCore
 import CastLinkCore
+import Foundation
+import Simulation
 import XCTest
 
+@testable import CastLinkAppCore
 @testable import CastLinkPresentation
 
 /// 投着的时候预览下面固定三行实时数。
@@ -16,7 +18,8 @@ final class LiveStatsLinesTests: XCTestCase {
             state: .playing,
             lanes: [
                 LiveStats.AudioLane(
-                    lane: .main, encoding: .pcm, sampleRate: 48000, channels: 2, flowing: true)
+                    lane: .main, encoding: .pcm, sampleRate: 48000, channels: 2, flowing: true,
+                    level: .audible)
             ]),
         viewers: Int? = nil
     ) -> LiveStats {
@@ -31,14 +34,14 @@ final class LiveStatsLinesTests: XCTestCase {
         XCTAssertEqual(lines.label, "实时状态")
         XCTAssertEqual(lines.lines.map(\.title), ["画面", "传输", "声音"])
         XCTAssertEqual(
-            lines.lines.map(\.value), ["3.2 Mbps · 30 帧/秒", "已发送 1,234 帧 · 丢帧 0 · 积压 40 毫秒", "48 kHz · 有声"])
+            lines.lines.map(\.value), ["3.2 Mbps · 30 帧/秒", "已发送 1,234 帧 · 丢帧 0 · 积压 40 毫秒", "48 kHz · 有信号"])
         XCTAssertEqual(
             lines.footer, "每秒更新。「丢帧」为未送达车机的帧数；「积压」为尚未发出的数据：毫秒表示最早一帧已等待的时间，KB 表示数据量。",
             "车机浏览器给的积压是字节，不是等了多久")
         XCTAssertFalse(lines.lines.map(\.value).joined().contains("1904"), "尺寸状态行里已经有")
         XCTAssertFalse(lines.lines.map(\.value).joined().contains("清"), "清队次数不放")
         XCTAssertEqual(lines.lines[0].spoken, "画面，3.2 兆比特每秒，30 帧每秒", "旁白里各项之间用逗号，单位写全")
-        XCTAssertEqual(lines.lines[2].spoken, "声音，48 千赫，有声", "只有一路：不念「第一路」")
+        XCTAssertEqual(lines.lines[2].spoken, "声音，48 千赫，有信号", "只有一路：不念「第一路」")
         let english = CastPresentation(copy: .english).liveStatsLines(stats())
         XCTAssertEqual(
             english.lines[1].spoken, "Sending, 1,234 frames sent, 0 dropped, 40 milliseconds queued")
@@ -53,6 +56,80 @@ final class LiveStatsLinesTests: XCTestCase {
         XCTAssertEqual(connecting.lines.count, 3)
         XCTAssertEqual(connecting.lines[0].value, "—", "还没谈成格式")
         XCTAssertEqual(connecting.lines[1].value, "—", "接收端说不出这些数")
+    }
+
+    func testReceivingPacketsDoesNotProveThereIsASignalOrThatTheCarPlaysIt() {
+        let clock = VirtualClock()
+        let meter = AudioLaneMeter(clock: clock)
+        func record(_ low: UInt8, encoding: AudioFrame.Encoding = .pcm) {
+            meter.record(
+                AudioFrame(
+                    encoding: encoding, payload: Data([low, 0, 0, 0]),
+                    ptsNanos: 0, sampleRate: 48000, channels: 2))
+        }
+        func check(_ label: String, _ english: String, green: Bool = false, state: SessionAudio = .playing) {
+            let current = stats(audio: .init(state: state, lanes: meter.reading()))
+            let line = chinese.liveStatsLines(current).lines[2]
+            XCTAssertEqual(line.value, "48 kHz · \(label)")
+            XCTAssertTrue(line.spoken.contains(label))
+            XCTAssertEqual(line.parts.last?.tone == .good, green)
+            XCTAssertEqual(
+                CastPresentation(copy: .english).liveStatsLines(current).lines[2].value, "48 kHz · \(english)"
+            )
+            var readout = HomeReadout()
+            readout.receive(current)
+            XCTAssertEqual(chinese.homeReadout(readout).flowing, green)
+        }
+        record(0)
+        check("静音", "silent")
+        record(8)
+        check("电平低", "low level")
+        record(9)
+        check("有信号", "signal", green: true)
+        check("源有信号", "source signal", state: .idle)
+        clock.advance(by: .milliseconds(999))
+        record(0)
+        check("有信号", "signal", green: true)
+        clock.advance(by: .milliseconds(1))
+        check("静音", "silent")
+        record(255, encoding: .opus)
+        check("有数据", "data received")
+        clock.advance(by: .seconds(1))
+        check("无数据", "no data")
+    }
+
+    func testAnOpenMicrophoneWithNoSamplesIsShownAsWaiting() {
+        let pending = stats(audio: .init(state: .idle, microphone: .on(sampleRate: 24000)))
+        let line = chinese.liveStatsLines(pending).lines[2]
+        XCTAssertTrue(line.value.contains("麦克风 24 kHz 等待数据"))
+        XCTAssertTrue(line.spoken.contains("等待数据"))
+        XCTAssertTrue(
+            CastPresentation(copy: .english).liveStatsLines(pending).lines[2].value.contains(
+                "waiting for data"))
+    }
+
+    func testMicrophoneLevelAndDeliveryAreIndependentEvenWhenTheInputIsSilent() {
+        let english = CastPresentation(copy: .english)
+        let cases: [(MicrophoneDelivery, String, String)] = [
+            (.received, "已收到数据", "data received"), (.handedOff, "已交给转发端", "handed off"),
+            (.buffered, "编码缓冲中", "buffering"), (.written, "已写出", "written"),
+            (.failed, "转发失败", "forwarding failed"),
+        ]
+        for (delivery, zh, en) in cases {
+            let current = stats(
+                audio: .init(
+                    state: .idle,
+                    microphone: .receiving(sampleRate: 24000, level: .zero, delivery: delivery)))
+            let line = chinese.liveStatsLines(current).lines[2]
+            XCTAssertTrue(line.value.hasSuffix("麦克风 24 kHz 静音 · \(zh)"))
+            XCTAssertTrue(line.spoken.hasSuffix("麦克风 24 千赫 静音，\(zh)"))
+            XCTAssertEqual(line.parts.last?.tone, delivery == .failed ? .warning : .plain)
+            XCTAssertTrue(
+                english.liveStatsLines(current).lines[2].spoken.hasSuffix("mic 24 kilohertz silent, \(en)"))
+        }
+        let empty = stats(audio: .init(state: .idle, microphone: .noData))
+        XCTAssertTrue(chinese.liveStatsLines(empty).lines[2].value.contains("麦克风无数据，本次请求已结束"))
+        XCTAssertEqual(english.liveStatsLines(empty).lines[2].parts.last?.tone, .warning)
     }
 
     func testTheBacklogInBytesAndTheBrowserViewers() {
@@ -71,21 +148,21 @@ final class LiveStatsLinesTests: XCTestCase {
             lane: .main, encoding: .pcm, sampleRate: 48000, channels: 2, flowing: false)
         let one = stats(
             audio: LiveStats.Audio(state: .idle, lanes: [silent], microphone: .on(sampleRate: 16000)))
-        XCTAssertEqual(chinese.liveStatsLines(one).lines[2].value, "48 kHz · 无声 · 麦克风 16 kHz")
+        XCTAssertEqual(chinese.liveStatsLines(one).lines[2].value, "48 kHz · 无数据 · 麦克风 16 kHz 等待数据")
         // 这一路不是头一种（比如只有提示音那一路出过声）也一样不带名字
         let other = LiveStats.AudioLane(
-            lane: .alternate, encoding: .pcm, sampleRate: 44100, channels: 1, flowing: true)
+            lane: .alternate, encoding: .pcm, sampleRate: 44100, channels: 1, flowing: true, level: .audible)
         let alternate = stats(audio: LiveStats.Audio(state: .playing, lanes: [other]))
-        XCTAssertEqual(chinese.liveStatsLines(alternate).lines[2].value, "44.1 kHz · 有声")
+        XCTAssertEqual(chinese.liveStatsLines(alternate).lines[2].value, "44.1 kHz · 有信号")
         XCTAssertFalse(chinese.liveStatsLines(alternate).lines[2].value.contains("路"))
     }
 
-    /// 颜色层次（「有声」两个字是绿的）：只有一路、此刻有声 → 那一段是「好的」；
+    /// 颜色层次：只有一路、正在传输且有信号 → 那一段是「好的」；
     /// 丢帧大于 0 → 那一段是「要留意的」；别的都是平常的字。各段拼起来和整句一字不差。
     func testWhichPartsAreToned() {
         typealias Tone = LiveStatsLines.Tone
         let normal = chinese.liveStatsLines(stats())
-        XCTAssertEqual(normal.lines[2].parts.map(\.text), ["48 kHz", "有声"])
+        XCTAssertEqual(normal.lines[2].parts.map(\.text), ["48 kHz", "有信号"])
         XCTAssertEqual(normal.lines[2].parts.map(\.tone), [Tone.plain, .good])
         XCTAssertEqual(normal.lines[1].parts.map(\.tone), [Tone.plain, .plain, .plain], "丢帧 0：不标")
         XCTAssertEqual(normal.lines[0].parts.map(\.tone), [Tone.plain, .plain])
@@ -103,9 +180,11 @@ final class LiveStatsLinesTests: XCTestCase {
         XCTAssertEqual(quiet.lines[2].parts.map(\.tone), [Tone.plain, .plain], "无声是平常的事，不标")
 
         let two = [
-            LiveStats.AudioLane(lane: .main, encoding: .pcm, sampleRate: 44100, channels: 2, flowing: true),
             LiveStats.AudioLane(
-                lane: .alternate, encoding: .pcm, sampleRate: 16000, channels: 1, flowing: true),
+                lane: .main, encoding: .pcm, sampleRate: 44100, channels: 2, flowing: true, level: .audible),
+            LiveStats.AudioLane(
+                lane: .alternate, encoding: .pcm, sampleRate: 16000, channels: 1, flowing: true,
+                level: .audible),
         ]
         let lanes = chinese.liveStatsLines(stats(audio: LiveStats.Audio(state: .playing, lanes: two)))
         XCTAssertEqual(lanes.lines[2].parts.map(\.tone), [Tone.plain, .plain], "两路以上不标")
@@ -201,14 +280,15 @@ final class LiveStatsLinesTests: XCTestCase {
 
     func testEachAudioLaneAndTheMicrophone() {
         let lanes = [
-            LiveStats.AudioLane(lane: .main, encoding: .pcm, sampleRate: 44100, channels: 2, flowing: true),
+            LiveStats.AudioLane(
+                lane: .main, encoding: .pcm, sampleRate: 44100, channels: 2, flowing: true, level: .audible),
             LiveStats.AudioLane(
                 lane: .alternate, encoding: .pcm, sampleRate: 16000, channels: 1, flowing: false),
         ]
         let two = stats(
             audio: LiveStats.Audio(state: .playing, lanes: lanes, microphone: .on(sampleRate: 16000)))
         XCTAssertEqual(
-            chinese.liveStatsLines(two).lines[2].value, "第一路 44.1 kHz 有声 · 第二路 16 kHz 无声 · 麦克风 16 kHz")
+            chinese.liveStatsLines(two).lines[2].value, "第一路 44.1 kHz 有信号 · 第二路 16 kHz 无数据 · 麦克风 16 kHz 等待数据")
         let quiet = stats(audio: LiveStats.Audio(state: .idle, lanes: [], microphone: .off))
         XCTAssertEqual(chinese.liveStatsLines(quiet).lines[2].value, "暂无声音 · 麦克风关闭")
         // 转车机麦克风的那一项开着、车机在握手里明说它没有麦克风：直说，不写成「关闭」。
@@ -245,7 +325,7 @@ final class LiveStatsLinesTests: XCTestCase {
         let english = CastPresentation(copy: .english).liveStatsLines(stats())
         XCTAssertEqual(
             english.lines.map(\.value),
-            ["3.2 Mbps · 30 fps", "1,234 frames sent · 0 dropped · 40 ms queued", "48 kHz · playing"])
+            ["3.2 Mbps · 30 fps", "1,234 frames sent · 0 dropped · 40 ms queued", "48 kHz · signal"])
         for lines in [chinese.liveStatsLines(stats()), english] {
             let all = ([lines.footer] + lines.lines.map(\.value)).joined()
             for word in ["丢包", "延迟", "packet", "latency", "delay"] {

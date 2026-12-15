@@ -26,13 +26,13 @@ public struct LiveStatsLines: Sendable, Equatable {
         }
     }
 
-    /// 一段的颜色层次。只给人看；旁白不念它（字里已经有「有声」「丢帧 3」）。
+    /// 一段的颜色层次。只给人看；旁白不念它（字里已经有「有信号」「丢帧 3」）。
     public enum Tone: Sendable, Equatable {
         /// 平常的字。
         case plain
-        /// 好的：这一路此刻有声。
+        /// 好的：在传输且这一路测到了信号。
         case good
-        /// 要留意的：有帧没送到车机。
+        /// 要留意的：丢帧、积压或上行异常。
         case warning
     }
 
@@ -69,6 +69,12 @@ public struct LiveStatsLines: Sendable, Equatable {
     /// 总是三行：画面、传输、声音。
     public let lines: [Line]
     public let footer: String
+}
+
+extension LiveStats.Audio {
+    var sendingSignal: Bool {
+        state == .playing && lanes.contains { $0.flowing && $0.level == .audible }
+    }
 }
 
 extension CastPresentation {
@@ -144,29 +150,27 @@ extension CastPresentation {
         }
     }
 
-    /// 在送、没在送时列出过声的每一路；不带声音、被车机别的音源占着时照详情里的说法。
-    /// 只有一路时不写「第一路」（只有一路的时候这个叫法对看的人没有用），写成「48 kHz · 有声」；
-    /// 两路以上各带各的名字，路和路之间用「 · 」隔开，所以一路之内用空格。
-    ///
-    /// 颜色：只有一路、这一秒有声时，「有声」那一段标成好的（画成绿的）。无声是平常的事，不标；两路以上时
-    /// 一段里是「名字 采样率 有没有声」连着的，整段上色太重，不标。
+    /// 只在单路、正在传输且有有效电平时标绿。源有包不等于有信号，更不能推断车机已播放。
     func audioLine(_ audio: LiveStats.Audio) -> [LiveStatsLines.Part] {
+        func signal(_ lane: LiveStats.AudioLane) -> String {
+            guard lane.flowing else { return copy.liveNoData }
+            guard let level = lane.level else { return copy.liveData }
+            return copy.liveLevel(level, sourceOnly: audio.state != .playing)
+        }
         var parts = [LiveStatsLines.Part(copy.audioState(audio.state))]
         switch audio.state {
         case .playing, .idle:
             if let only = audio.lanes.first, audio.lanes.count == 1 {
                 parts = [
                     LiveStatsLines.Part(copy.kilohertz(Self.kilohertz(only.sampleRate))),
-                    only.flowing
-                        ? LiveStatsLines.Part(copy.liveFlowing, tone: .good)
-                        : LiveStatsLines.Part(copy.liveSilent),
+                    LiveStatsLines.Part(signal(only), tone: audio.sendingSignal ? .good : .plain),
                 ]
             } else if !audio.lanes.isEmpty {
                 parts = audio.lanes.map { lane in
                     let index = AudioFrame.Lane.allCases.firstIndex(of: lane.lane) ?? 0
-                    let sound = lane.flowing ? copy.liveFlowing : copy.liveSilent
                     return LiveStatsLines.Part(
-                        "\(copy.liveLane(index)) \(copy.kilohertz(Self.kilohertz(lane.sampleRate))) \(sound)")
+                        "\(copy.liveLane(index)) \(copy.kilohertz(Self.kilohertz(lane.sampleRate))) \(signal(lane))"
+                    )
                 }
             }
         case .off, .displaced:
@@ -176,7 +180,17 @@ extension CastPresentation {
         case .off?: parts.append(LiveStatsLines.Part(copy.liveMicrophoneOff))
         case .receiverHasNone?: parts.append(LiveStatsLines.Part(copy.liveMicrophoneNone))
         case .on(let sampleRate)?:
-            parts.append(LiveStatsLines.Part(copy.liveMicrophone(Self.kilohertz(sampleRate))))
+            let mic = copy.liveMicrophone(Self.kilohertz(sampleRate))
+            parts.append(LiveStatsLines.Part("\(mic) \(copy.liveMicrophoneWaiting)"))
+        case .noData?:
+            parts.append(LiveStatsLines.Part(copy.liveMicrophoneEmpty, tone: .warning))
+        case .receiving(let sampleRate, let level, let delivery)?:
+            let mic = copy.liveMicrophone(Self.kilohertz(sampleRate))
+            parts.append(LiveStatsLines.Part("\(mic) \(copy.liveLevel(level))"))
+            parts.append(
+                LiveStatsLines.Part(
+                    copy.liveMicrophoneDelivery(delivery),
+                    tone: delivery == .failed ? .warning : .plain))
         case nil: break
         }
         return parts
