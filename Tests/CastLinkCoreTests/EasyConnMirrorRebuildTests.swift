@@ -1619,7 +1619,8 @@ final class EasyConnMirrorRebuildTests: XCTestCase {
         let order = GapOrder()
         defer { order.remove() }
         order.hold(.videoAdmitted)
-        let old = Task { try await session.send(Self.delta()) }
+        let delta = Self.delta()
+        let old = Task { try await session.send(delta) }
         try await waitUntil("离屏前的增量已经过闸、还没入队") { order.visits(.videoAdmitted) == 1 }
         try await rig.car.report(.background)
         try await rig.car.report(.foreground)
