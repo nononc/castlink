@@ -95,10 +95,13 @@ final class LiveKeepAlive: CastKeepAlive {
     func castWillStart() async {
         #if canImport(UIKit)
         await backgroundTask.castBegan()
-        // 定位的权限趁这时候备：电话来的时候 App 多半在后台，系统在后台不弹窗。
-        if LiveKeepAlive.usesLocation(experiments) { await standIn.prepare() }
         #endif
         await rules.castWillStart()
+        #if canImport(UIKit)
+        // 定位的权限趁这时候备：电话来的时候 App 多半在后台，系统在后台不弹窗。放在静音播起来之后——开投的
+        // 那一刻等的是静音，不让它多等一趟主线程。
+        if LiveKeepAlive.usesLocation(experiments) { await standIn.prepare() }
+        #endif
     }
 
     func castDidEnd() async {
