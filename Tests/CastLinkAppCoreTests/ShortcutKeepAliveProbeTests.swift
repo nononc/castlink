@@ -15,11 +15,14 @@ final class ShortcutKeepAliveProbeTests: XCTestCase {
         private let lock = NSLock()
         private var entries: [String] = []
         private var observedCasts: [Int?] = []
+        private var locations: [Bool] = []
         private var alive = true
 
         var calls: [String] { lock.withLock { entries } }
         var audioScopes: [Int?] { lock.withLock { observedCasts } }
         func observeAudio(forCast number: Int?) { lock.withLock { observedCasts.append(number) } }
+        var locationScopes: [Bool] { lock.withLock { locations } }
+        func castUsesLocation(_ uses: Bool) { lock.withLock { locations.append(uses) } }
         func answer(_ alive: Bool) { lock.withLock { self.alive = alive } }
 
         func castWillStart() async { lock.withLock { entries.append("willStart") } }
@@ -107,6 +110,26 @@ final class ShortcutKeepAliveProbeTests: XCTestCase {
         }
         try await waitUntil("等车结束") { rig.probes.last == "state=done" }
         XCTAssertEqual(rig.keepAlive.audioScopes, [1, nil], "后台等车不监听通话")
+        let session = await rig.controller.snapshot.session
+        XCTAssertNil(session)
+    }
+
+    /// 设置里「投屏期间使用定位」开着：定位只跟着真正的投屏——那一遍开投时报「要」、收场时报「不要」。后台等车的
+    /// 那 120 秒只有保活、没有投屏（保活照样点着），不报：不然车机一直没出现，也白开两分钟定位。
+    func testLocationBelongsToTheRealCastNotTheShortcutProbe() async throws {
+        let rig = Rig()
+        var settings = await rig.controller.snapshot.settings
+        settings.locationWhileCasting = true
+        await rig.controller.updateSettings(settings)
+        let before = try await rig.aBackgroundRunWaitingForTheCar()
+        XCTAssertEqual(rig.keepAlive.locationScopes, [true, false], "只在第一遍真正投屏的起止各报一次")
+        XCTAssertEqual(
+            Array(rig.keepAlive.calls.dropFirst(before.calls)), ["willStart"], "等车的这一段保活是点着的")
+        for step in 1...12 {
+            try await rig.tick(expecting: before.probes + 2 + step)
+        }
+        try await waitUntil("等车结束") { rig.probes.last == "state=done" }
+        XCTAssertEqual(rig.keepAlive.locationScopes, [true, false], "后台等车不开定位")
         let session = await rig.controller.snapshot.session
         XCTAssertNil(session)
     }

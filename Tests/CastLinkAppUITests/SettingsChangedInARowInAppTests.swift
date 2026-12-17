@@ -54,6 +54,9 @@ final class SettingsChangedInARowInAppTests: XCTestCase {
             ("实验功能的开关", { $0.setExperiment(Experiments.cornerMasks, on: true) }, { $0.cornerMasks }),
             ("帧率上限", { $0.setMaxFrameRate(30) }, { $0.maxFrameRate == 30 }),
             ("分辨率上限", { $0.setResolution(.hd720) }, { $0.resolution == .hd720 }),
+            ("投屏期间使用定位", { $0.setLocationWhileCasting(false) }, { !$0.locationWhileCasting }),
+            ("恢复后重新连接", { $0.setReconnectsAfterResume(false) }, { !$0.reconnectsAfterResume }),
+            ("通话和 Siri 使用车机", { $0.setVoiceThroughCar(false) }, { !$0.voiceThroughCar }),
         ]
         for (what, change, arrived) in changes {
             let world = DemoWorld(clock: VirtualClock())

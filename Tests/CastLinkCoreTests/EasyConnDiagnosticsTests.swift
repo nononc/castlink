@@ -182,7 +182,8 @@ final class EasyConnDiagnosticsTests: XCTestCase {
 
     // MARK: - 车机是哪种
 
-    /// 握手里车机报的型号、投屏应用的包名和版本记一笔，一条会话一次；车机的编号、蓝牙地址、配对码不记。
+    /// 握手里车机报的型号、投屏应用的包名和版本记一笔，一条会话一次；车机的编号、蓝牙地址、配对码不记——蓝牙
+    /// 地址只记「报了一个用得上的」（`bluetooth=ok`）。
     func testTheCarsModelAndAppVersionAreNotedWithoutItsIdentifiers() async throws {
         let info: [String: Any] = [
             "HUName": "HU+ 大屏", "carBrand": "Demo", "carModel": "Wide",
@@ -209,6 +210,8 @@ final class EasyConnDiagnosticsTests: XCTestCase {
                 "appVersion=1.2.3", "appBuild=1230", "channel=demo", "flavor=production", "sdk=3.2.1",
                 "pxc=1.4", "product=HU", "screenType=1", "dpi=160", "mirrorReconnect=true", "mic=false",
                 "socketTimeout=9", "socketTimeoutWifi=12", "touch=true", "syncTime=true",
+                // 蓝牙地址本身不记；只记它报了一个用得上的。
+                "bluetooth=ok",
                 // 编号本身不记；只记它和局域网上宣告的那个对不对得上（这台没宣告）、报的那个有多长。
                 "identity=not_announced", "identityBytes=14",
             ])
@@ -217,6 +220,23 @@ final class EasyConnDiagnosticsTests: XCTestCase {
             XCTAssertFalse(everything.contains(secret), "不该记下 \(secret)")
         }
         await session.teardown()
+    }
+
+    /// 车机报的蓝牙地址用不上的（系统不给真地址时的占位、写得不成样子）：记 `bluetooth=unusable`，读记录的人
+    /// 看得出「它报了，可报的不是一个能用的地址」——和「没报」（没有这一项）、「报了能用的」（`ok`）分得开。
+    /// 这条会话也就报不出蓝牙地址。报的原文照旧不进记录。
+    func testABluetoothAddressTheCarReportsThatCannotBeUsedIsNotedAsUnusable() async throws {
+        for reported in ["02:00:00:00:00:00", "00:00:00:00:00:00", "not-an-address", "AA:BB:CC:DD:EE"] {
+            let info: [String: Any] = ["HUName": "HU", "btAddress": reported]
+            let rig = Rig(carInfo: try JSONSerialization.data(withJSONObject: info))
+            let (session, _) = try await rig.connect()
+            XCTAssertNil(session.receiverBluetoothAddress, reported)
+            let note = try XCTUnwrap(rig.noted("easyconn.car").first)
+            let fields = Dictionary(uniqueKeysWithValues: note.fields.map { ($0.name, $0.value) })
+            XCTAssertEqual(fields["bluetooth"], "unusable", reported)
+            XCTAssertFalse(note.fields.map(\.value).joined(separator: " ").contains(reported))
+            await session.teardown()
+        }
     }
 
     /// 车机报来的文字是对端给的：每一项去掉控制字符和换行、成串的不透明数据换成长度，再截到 64 个字符。

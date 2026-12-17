@@ -19,10 +19,10 @@
 	<string>CastLink 需要访问本地网络，以发现车机并传输画面。</string>
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>CastLink 需要使用蓝牙，以发现车机并获取连接所需的信息。</string>
-	<key>NSLocationWhenInUseUsageDescription</key> <!-- [裁:CarPlay同机] 实验功能「通话期间的处理」的「通话时使用定位」：静音让着通话的那一段拿定位顶着，系统不挂起 App；位置本身不读不记 -->
-	<string>CastLink 仅在通话期间借助定位保持投屏运行，不读取也不保存位置信息。</string> <!-- [裁:CarPlay同机] -->
-	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key> <!-- [裁:CarPlay同机] 电话多半在 App 退到后台时来：要「始终」才能在后台开定位 -->
-	<string>CastLink 仅在通话期间借助定位保持投屏运行，不读取也不保存位置信息。</string> <!-- [裁:CarPlay同机] -->
+	<key>NSLocationWhenInUseUsageDescription</key> <!-- [裁:CarPlay同机] 设置里的「投屏期间使用定位」：开着的那一遍投屏从开投到收场开着定位，系统不挂起后台的 App；位置本身不读不记 -->
+	<string>CastLink 在投屏期间借助定位保持后台运行，不读取也不保存位置信息。</string> <!-- [裁:CarPlay同机] -->
+	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key> <!-- [裁:CarPlay同机] App 自己只问「使用 App 期间」；用户在系统设置里改成「始终」时系统要这一句 -->
+	<string>CastLink 在投屏期间借助定位保持后台运行，不读取也不保存位置信息。</string> <!-- [裁:CarPlay同机] -->
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_EasyConn._tcp</string>
@@ -34,7 +34,7 @@
 	<array> <!-- [裁:CarPlay同机] -->
 		<string>audio</string> <!-- [裁:CarPlay同机] -->
 		<string>bluetooth-central</string> <!-- [裁:CarPlay同机] 「在后台开始投屏」：不打开 App 时在后台经蓝牙向车机取热点 -->
-		<string>location</string> <!-- [裁:CarPlay同机] 实验功能「通话期间的处理」的「通话时使用定位」：没有这一项，打开后台定位的那一句会让 App 当场崩（`LocationStandIn` 开之前先看有没有它） -->
+		<string>location</string> <!-- [裁:CarPlay同机] 设置里的「投屏期间使用定位」：没有这一项，打开后台定位的那一句会让 App 当场崩（`CastLocationKeepAlive` 开之前先看有没有它） -->
 	</array> <!-- [裁:CarPlay同机] -->
 	<key>UILaunchScreen</key>
 	<dict>

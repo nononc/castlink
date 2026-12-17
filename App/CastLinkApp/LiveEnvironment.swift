@@ -67,12 +67,13 @@ enum LiveEnvironment {
     ///   - testPicture: 调试用：内容源换成一幅会动的测试画面（`TestPictureSource`，经手机上的真编码器），
     ///     不接车载界面。车载界面要手机的系统先来连才有画面；这一步通之前，拿它看下游——编码器、三种
     ///     接收端、真车机——在真机上通不通。
-    ///   - location: 定位那一头（`LocationStandIn`）：保活在通话时拿它顶着，界面拿它问定位权限——两边要是
-    ///     同一个，所以由叫的人建好给进来。不给就自己建一个（界面那一头没接时）。
+    ///   - location: 定位那一头（`CastLocationKeepAlive`）：设置里「投屏期间使用定位」开着的那一遍投屏，保活
+    ///     在开投时叫它开定位；界面拿它问定位权限——两边要是同一个，所以由叫的人建好给进来。不给就自己建一个
+    ///     （界面那一头没接时）。
     static func make(
         sources: [SourceOption] = [], notes: (any DiagnosticNotes)? = nil, carWiFi: CarWiFiVault? = nil,
         wifiOverride: CarWiFiCredentials? = nil, testPicture: Bool = false, startsSourceEarly: Bool = true,
-        location: LocationStandIn? = nil
+        location: CastLocationKeepAlive? = nil
     ) -> CastEnvironment {
         let addresses = SystemLocalAddresses()
         let clock = SystemClock()
@@ -114,7 +115,9 @@ enum LiveEnvironment {
                 recordsUnhandledCommandBodies: easyConn.recordsCommandBodies,
                 ignoresActivation: experiments.isOn(Experiments.ignoreActivation)
                     || easyConn.ignoresActivation,
-                asksForMicrophoneEvenIfTheCarSaysNone: experiments.isOn(Experiments.siriCarMic)),
+                // 车机在握手里说没有麦克风的也照样请它录（真机上这样的车机录得到声音）。只有上层来要麦克风时
+                // 才走得到这一句：设置里「通话和 Siri 使用车机」开着的那一遍投屏，控制器才把麦克风转给内容源。
+                asksForMicrophoneEvenIfTheCarSaysNone: true),
             CarLifeSink(phoneHost: "0.0.0.0"),
         ]
         // 浏览器接收端的画面现在是固定尺寸，窗口多大由接收页自己摆（一比一、放不下才等比缩小）。
@@ -152,10 +155,11 @@ enum LiveEnvironment {
         var keepAlive: (any CastKeepAlive)?
         // [裁:CarPlay同机 开始]
         // 车载界面跑在 App 自己的进程里：投屏期间循环播静音，不让系统在锁屏、离开 App 之后把 App 挂起。
-        // 实验功能的盒子也交过去：「通话期间的处理」选了「通话时使用定位」时，静音让着通话的那一段拿定位顶着。
+        // 定位那一头也交过去：设置里那一项开着的那一遍投屏，控制器在开投时告诉保活，保活叫它把定位开起来。
+        // 实验功能「通话时继续播放静音」：保活每到要不要让着通话的时候来问这一刻的值。
         keepAlive = LiveKeepAlive(
-            clock: clock, notes: notes, experiments: experiments,
-            standIn: location ?? LocationStandIn(notes: notes)
+            clock: clock, notes: notes, location: location ?? CastLocationKeepAlive(notes: notes),
+            playsThroughCalls: { experiments.isOn(Experiments.silenceThroughCalls) }
         ) {
             musicProbe?.fields(at: $0) ?? []
         }
@@ -178,6 +182,9 @@ enum LiveEnvironment {
         // 首页那张车机清单只列这一种协议的车机：用过的记进「用过的车机」，网络上发现的并进来。
         environment.carListProtocols = [bluetoothCarProtocol]
         environment.experimentsChanged = { experiments.replace(with: $0) }
+        // 实验功能「向手机报告车机蓝牙地址」：开投那一刻手机的声音正在哪台蓝牙音频设备上（上车后多半就是车机），
+        // 控制器从这里读它的端口标识、取出地址报给手机。那一项关着的那一遍控制器不来读。
+        environment.bluetoothAudioPortUIDs = { BluetoothAudioPorts.currentUIDs() }
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("-CastLinkCarMicUplink") {
             environment.relaysMicrophone = true

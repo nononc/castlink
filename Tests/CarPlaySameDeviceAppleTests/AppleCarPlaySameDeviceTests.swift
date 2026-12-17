@@ -244,7 +244,7 @@ final class AppleCarPlaySameDeviceTests: XCTestCase {
         let moved = AppleCarPlaySameDevice.configuration(base: base)
         XCTAssertEqual(moved.controlEndpoint.id, "0.0.0.0:7711")
         XCTAssertEqual(moved.accessoryID, base.accessoryID, "别的设置原样带着")
-        XCTAssertEqual(moved.recallsPhoneAfterFreeze, .seconds(5), "实验功能配进来的那一项也带着")
+        XCTAssertEqual(moved.recallsPhoneAfterFreeze, .seconds(5), "醒来重建的那一项也带着")
     }
 
     /// 身份缺着的时候走不到「没有地址」这一步：造出来的源只会报身份，这里不另记什么。

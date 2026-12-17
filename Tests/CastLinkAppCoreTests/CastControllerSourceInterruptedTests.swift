@@ -5,6 +5,15 @@ import Foundation
 import Simulation
 import XCTest
 
+/// 记下每次造内容源时控制器交过来的那一份。
+private final class SourceRequests: @unchecked Sendable {
+    private let lock = NSLock()
+    private var seen: [SourceRequest] = []
+
+    func add(_ request: SourceRequest) { lock.withLock { seen.append(request) } }
+    var all: [SourceRequest] { lock.withLock { seen } }
+}
+
 /// 出过画面之后内容源自己结束了。它要是说得出「是断掉的」（车载界面：手机挂了、再请也没连回来），这一遍
 /// 以失败结束、界面说得出原因；说不出就和以前一样是「投完了」。整条链路是真的：内容源 → 编排器 → 亿连宿 →
 /// 虚拟车机。
@@ -92,6 +101,133 @@ final class CastControllerSourceInterruptedTests: XCTestCase {
         XCTAssertNotNil(ended["waitedMs"])
         XCTAssertNil(ended["stage"], "不是失败：没有失败的那一项")
         XCTAssertEqual(source.timesAsked.afterPicture, 1)
+    }
+
+    /// 内容源说「我们的进程被系统暂停过，醒来请手机重连，它一点动静都没有」（车载界面：暂停期间手机把配件链路
+    /// 收了，在旧链路上再请多少次都没人听）：不算失败、也不是投完了——对同一台接收端、用同一种内容当场重新开始
+    /// 一次，新的内容源起一条新的链路，手机才回得来。界面上这一段是「正在连接」；这一遍投屏的选择照开投时的，
+    /// 中途拨过的开关不看。在后台也照办（自动再试在后台是不试的，所以不能靠它）。
+    func testAPhoneThatWentSilentAfterAFreezeStartsTheSameCastOverWithAFreshSource() async throws {
+        let world = World(picturesLater: true)
+        let car = world.startCar()
+        let requests = SourceRequests()
+        let captures = world.captures
+        let option = SourceOption(
+            id: TestScreenSource.sourceID,
+            makeFor: { request in
+                requests.add(request)
+                return captures.makeSource()
+            })
+        let controller = CastController(
+            CastEnvironment(
+                runtime: world.runtime, sinks: [world.sink], sources: [option], store: world.store))
+        await controller.startDiscovery()
+        world.announceCar()
+        try await waitUntil("车机出现在列表里") { await controller.snapshot.receivers.rows.count == 1 }
+        await controller.cast(to: try unwrap(await controller.snapshot.receivers.rows.first))
+        try await waitUntil("内容源起来了") { world.captures.latestSource?.isStarted == true }
+        try await world.emitFrame(0)
+        try await waitUntil("第一帧到了车机") { await car.recorder.videoCount() == 1 }
+        try await waitUntil("正在出画面") { isStreaming(await controller.snapshot) }
+        let first = try XCTUnwrap(world.captures.latestSource)
+
+        // 投着的时候拨了开关，App 退到了后台：重新开始的那一趟照开投时的，在后台也照办。
+        var settings = await controller.snapshot.settings
+        settings.reconnectsAfterResume = false
+        settings.sendsAudio = false
+        await controller.updateSettings(settings)
+        await controller.applicationDidEnterBackground()
+
+        first.answerAboutInterruption(.says(.phoneSilentAfterFreeze))
+        let ended = world.clock.scheduledCount
+        world.captures.latestCapture?.finish()
+        try await waitUntil("另起了一个内容源") {
+            world.captures.count == 2 && world.captures.latestSource?.isStarted == true
+        }
+        await world.passTheInviteCooldown(since: ended)
+        let restarting = await controller.snapshot
+        XCTAssertNotNil(restarting.session, "还是这一遍投屏：没有收场")
+        XCTAssertNil(restarting.lastEnding)
+        XCTAssertNil(restarting.lastFailure, "不算失败")
+        XCTAssertNil(restarting.autoRetry, "不靠自动再试")
+        XCTAssertEqual(first.timesAsked.afterPicture, 1)
+
+        try await world.emitFrame(1)
+        try await waitUntil("新的内容源出了画面") { isStreaming(await controller.snapshot) }
+        try await world.emitFrame(2)
+        try await waitUntil("新的画面到了车机") { await car.recorder.videoCount() >= 2 }
+
+        let ends = world.notes.notes(about: "cast.end")
+        XCTAssertEqual(ends.map { $0["cause"] }, ["phoneSilentAfterFreeze"])
+        XCTAssertEqual(ends.first?["restart"], "1")
+        XCTAssertNotEqual(ends.first?["frames"], "0")
+        XCTAssertEqual(world.notes.notes(about: "cast.start").map { $0["by"] }, ["user", "freeze"])
+        XCTAssertTrue(world.notes.notes(about: "cast.retry").isEmpty)
+        XCTAssertEqual(requests.all.count, 2)
+        XCTAssertEqual(requests.all.map(\.carriesAudio), [true, true], "照开投时的，不看中途拨的")
+        XCTAssertEqual(requests.all.map(\.reconnectsAfterResume), [true, true])
+        XCTAssertEqual(requests.all[1].receiverKey, requests.all[0].receiverKey)
+        await controller.stopCasting()
+    }
+
+    /// 同一句话，可这一刻接收端本来就没连着（熄火下车、手机也离开了它的网络）：没有哪一台可以重新开始——和
+    /// 「手机没再连回来」那一种一样收场，不出失败卡；原话留在记录里。
+    func testAPhoneThatWentSilentAfterAFreezeWithNoReceiverConnectedEndsLikeTheCarLeft() async throws {
+        let link = VirtualConnectivityMonitor(initial: .up)
+        let world = World(picturesLater: true, connectivity: link)
+        let (controller, source) = try await castAndShowAPicture(world)
+
+        link.set(.down)
+        try await waitUntil("在等网络回来") {
+            guard case .waitingForLink? = await controller.snapshot.session?.phase else { return false }
+            return true
+        }
+        source.answerAboutInterruption(.says(.phoneSilentAfterFreeze))
+        world.captures.latestCapture?.finish()
+        try await waitUntilEnded(controller, world)
+
+        let snapshot = await controller.snapshot
+        XCTAssertNil(snapshot.lastFailure, "接收端本来就没连着：不是失败")
+        XCTAssertEqual(snapshot.lastEnding?.cause, .receiverDidNotReturn)
+        XCTAssertEqual(world.captures.count, 1, "没有另起内容源")
+        let ended = try XCTUnwrap(world.notes.notes(about: "cast.end").first)
+        XCTAssertEqual(
+            [ended["cause"], ended["why"], ended["reason"], ended["detail"]],
+            [
+                "receiverDidNotReturn", "source", "phoneDidNotReturn",
+                "ContentSourceInterruption.phoneSilentAfterFreeze",
+            ])
+    }
+
+    /// 重新开始的那一个内容源一帧画面都没出就结束了：照平常「没出画面就结束」算失败，不再接着重来（不会转圈）。
+    func testAFreshSourceThatEndsWithoutAPictureAfterTheRestartIsAFailureNotAnotherRestart() async throws {
+        let world = World(picturesLater: true)
+        let (controller, source) = try await castAndShowAPicture(world)
+        source.answerAboutInterruption(.says(.phoneSilentAfterFreeze))
+        let ended = world.clock.scheduledCount
+        world.captures.latestCapture?.finish()
+        try await waitUntil("另起了一个内容源") {
+            world.captures.count == 2 && world.captures.latestSource?.isStarted == true
+        }
+        await world.passTheInviteCooldown(since: ended)
+        // 重新开始的那一个是先起的（记着格式）：等编排器把它接上了再让它结束。没接上就结束的话，先起的那一层
+        // 会当它是「先起的那一个自己完了」、照平常的次序再起一个，这一遍就不会在这里收场。
+        try await waitUntil("编排器接上了先起的那一个") {
+            world.notes.notes(about: "cast.source.attach").contains { $0["outcome"] == "joined" }
+        }
+        try await waitUntil("又连上了车机") {
+            guard case .starting? = await controller.snapshot.session?.phase else { return false }
+            return true
+        }
+        let second = try XCTUnwrap(world.captures.latestSource)
+        second.answerAboutInterruption(.says(.phoneSilentAfterFreeze))
+        world.captures.latestCapture?.finish()
+        try await waitUntilEnded(controller, world)
+
+        let snapshot = await controller.snapshot
+        XCTAssertEqual(world.captures.count, 2, "没出过画面的不再重来")
+        XCTAssertNotNil(snapshot.lastFailure)
+        XCTAssertTrue(snapshot.lastFailure?.reason.meansCastNeverStarted == true)
     }
 
     /// 内容源说是正常结束（答 nil）：和以前一样，这一遍是「投完了」，没有失败。

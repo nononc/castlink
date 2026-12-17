@@ -88,7 +88,7 @@ final class ExperimentsTests: XCTestCase {
 
         for other in [
             Experiments.videoBackpressure, Experiments.quietWhenSilent,
-            Experiments.cornerMasks, Experiments.audioFeedbackV2,
+            Experiments.cornerMasks, Experiments.audioFeedbackV2, Experiments.silenceThroughCalls,
         ] {
             XCTAssertFalse(untouched.isOn(other), "\(other) 默认必须保持关")
         }
@@ -117,38 +117,6 @@ final class ExperimentsTests: XCTestCase {
         box.replace(with: choices)
         XCTAssertEqual(Experiments.wifiChannelNumber(box.option(Experiments.wifiChannel)), 161)
         choices.choose(Experiments.wifiChannel, "ch36")
-        XCTAssertEqual(choices, ExperimentChoices(), "选回默认那一档的不再记着")
-    }
-
-    /// 「通话期间的处理」：三选一，头一档（默认）是不管——现在的做法；另两档互斥：醒来就重建车载连接、通话时
-    /// 拿定位顶着。没选过、认不出的词一律按不管：没人选过的治法不许自己生效。
-    func testCallHandlingStartsOffAndOffersRebuildingOrLocation() throws {
-        let row = try XCTUnwrap(Experiments.find(Experiments.callFreeze))
-        XCTAssertEqual(row.kind, .choice(options: ["off", "rebuild", "location"]))
-        XCTAssertEqual(row.values, Experiments.CallFreezeRemedy.allCases.map(\.rawValue), "表里的档和那三种治法是同一组")
-        XCTAssertEqual(row.effect, .nextCast)
-        XCTAssertEqual(row.defaultValue, "off")
-        XCTAssertEqual(Experiments.all.last?.id, Experiments.callFreeze, "排在那一页的最后")
-        XCTAssertEqual(Experiments.callFreezeRemedy(nil), .off)
-        XCTAssertEqual(Experiments.callFreezeRemedy("bogus"), .off)
-        XCTAssertEqual(Experiments.callFreezeRemedy("on"), .off, "它不是开关")
-        XCTAssertEqual(Experiments.callFreezeRemedy("off"), .off)
-        XCTAssertEqual(Experiments.callFreezeRemedy("rebuild"), .rebuild)
-        XCTAssertEqual(Experiments.callFreezeRemedy("location"), .location)
-
-        var choices = ExperimentChoices()
-        XCTAssertEqual(Experiments.callFreezeRemedy(choices.option(Experiments.callFreeze)), .off)
-        XCTAssertEqual(choices.summary(), [])
-        choices.choose(Experiments.callFreeze, "location")
-        XCTAssertEqual(Experiments.callFreezeRemedy(choices.option(Experiments.callFreeze)), .location)
-        XCTAssertEqual(choices.summary(), ["callFreeze=location"], "选了别的档记进诊断记录")
-        choices.choose(Experiments.callFreeze, "rebuild")
-        let box = CurrentExperiments()
-        box.replace(with: choices)
-        XCTAssertEqual(
-            Experiments.callFreezeRemedy(box.option(Experiments.callFreeze)), .rebuild, "两档互斥：后选的换掉先选的")
-        XCTAssertEqual(choices.summary(), ["callFreeze=rebuild"])
-        choices.choose(Experiments.callFreeze, "off")
         XCTAssertEqual(choices, ExperimentChoices(), "选回默认那一档的不再记着")
     }
 

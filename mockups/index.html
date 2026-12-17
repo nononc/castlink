@@ -94,52 +94,49 @@
     background: var(--cast-soft); color: var(--cast-ink); font-size: calc(15px * min(var(--dt), 1.35)); font-weight: 600; }
   .preview-controls .preview-op { color: white; background: var(--cast-action); }
   .preview-controls svg { width: 18px; height: 18px; flex: none; }
-  .preview-controls button:disabled, .pstage-seg button:disabled { cursor: default; opacity: .48; }
+  .preview-controls button:disabled, .pstage-dock button:disabled { cursor: default; opacity: .48; }
   .ax .cast-card .preview-controls { flex-direction: column; }
   .side-card .preview-controls button { font-size: calc(14px * min(var(--dt), 1.2)); }
   .pstage-layer { position: absolute; inset: -1px; z-index: 80; background: #090e16; overflow: hidden; }
-  .pstage { position: absolute; left: 50%; top: 50%; box-sizing: border-box; display: flex; flex-direction: column; color: #fff; letter-spacing: 0; }
-  .pstage .sb { color: #fff; height: 51px; margin: 0 -13px; padding: 2px 35px 0 36px; font-size: 16px; }
-  .pstage-bar { flex: none; display: grid; grid-template-columns: minmax(0,1fr) auto minmax(0,1fr); align-items: center; gap: 10px;
-    height: 56px; margin-top: 8px; padding: 0 1px 2px; }
-  .pstage.portrait .pstage-bar { grid-template-columns: minmax(0,1fr) auto; padding: 0 5px 4px; }
-  .pstage-label, .pstage-title, .pstage-tools { display: flex; align-items: center; gap: 9px; min-width: 0; }
-  .pstage-tools { justify-self: end; gap: 10px; }
-  .pstage-label small { color: #c4d1e4; font-size: 14px; margin-left: 7px; white-space: nowrap; }
-  .pstage-title { font-size: calc(17px * min(var(--dt), 1.15)); font-weight: 600; }
-  .pstage-title i { flex: none; width: 9px; height: 9px; border-radius: 50%; background: #30d158; }
-  .pstage-title.away i { background: #ff9f0a; }
-  .pstage-title span { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .pstage-foot { height: 54px; flex: none; display: flex; align-items: center; justify-content: center; gap: 20px; margin-bottom: 34px; }
-  .pstage-seg { flex: none; display: flex; padding: 2px 3px; border-radius: 27px; background: #222d3d; }
-  .pstage-seg button { min-width: 84px; height: 46px; padding: 1px 0; display: flex; }
-  .pstage-seg button > span { flex: 1; display: flex; align-items: center; justify-content: center; padding: 0 10px; border-radius: 24px;
-    font-size: calc(16px * min(var(--dt), 1.15)); font-weight: 600; color: #c4d1e4; white-space: nowrap; }
-  .pstage-seg button.on > span { background: #186cec; color: #fff; }
-  .pstage-seg [data-id="watch"].on > span { background: #42536b; }
-  .pstage-btn { flex: none; display: inline-flex; align-items: center; justify-content: center; gap: 5px; min-width: 88px; height: 46px; padding: 0 10px; border-radius: 26px;
-    background: #222d3d; font-size: calc(16px * min(var(--dt), 1.15)); font-weight: 600; color: #fff; white-space: nowrap; }
-  .pstage-btn svg { width: 19px; height: 19px; }
-  .pstage-btn.primary { min-width: 70px; background: #f3f5fc; color: #142039; }
-  .pstage-foot .pstage-seg { padding-block: 1px; }
-  .pstage-foot .pstage-seg button { min-width: 90px; height: 52px; padding-block: 2px; }
-  .pstage-foot .pstage-btn { min-width: 120px; height: 52px; gap: 7px; }
-  .pstage-body { flex: 1; min-height: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 11px; padding: 7px 0 14px; }
-  .pstage.portrait .pstage-body { gap: 24px; padding: 0; }
-  .pstage-picture { flex: none; overflow: hidden; touch-action: none; background: #000; border-radius: 18px; }
-  .pstage.portrait .pstage-picture { border-radius: 10px; }
-  .pstage-picture.operating { cursor: pointer; outline: 3px solid #418fff; }
+  .pstage { position:absolute; left:50%; top:50%; color:#fff; letter-spacing:0; }
+  .pstage .sb { color:#fff; height:51px; padding:2px 35px 0 36px; font-size:16px; }
+  .pstage .pstage-picture { position:absolute; touch-action:none; overflow:hidden; background:#000; }
+  .pstage-picture.operating { cursor:pointer; outline:1.5px solid #418fff; outline-offset:-1.5px; }
+  .pstage-dock { position:absolute; z-index:3; display:flex; align-items:center; touch-action:none;
+    user-select:none; -webkit-user-select:none; }
+  .pstage-dock::before { content:""; position:absolute; inset:0; border-radius:60px; z-index:-1;
+    background:linear-gradient(150deg,#394658da,#182336d6); -webkit-backdrop-filter:blur(16px); backdrop-filter:blur(16px);
+    box-shadow:inset 0 0 0 .85px #edf5ff38, inset 0 1px 1px #eff8ff40, 0 4px 14px #02061740; }
+  @media (prefers-reduced-transparency:reduce) { .pstage-dock::before { background:#222d3d; } }
+  .pstage-dock button { flex:none; display:flex; align-items:center; justify-content:center; color:#fff; gap:5px;
+    width:45.5px; height:44px; font-size:calc(15px * min(var(--dt),1.1)); font-weight:600; white-space:nowrap; line-height:1.1; }
+  .pstage-dock button svg { width:20px; height:20px; flex:none; }
+  .pstage-dock button[data-act="stage-mode"] { width:76px; border-radius:22px; }
+  .pstage-dock button[data-act="stage-grip"] { cursor:grab; touch-action:none; width:44px; }
+  .pstage-dock button[data-act="stage-grip"]:active { cursor:grabbing; }
+  .pstage-dock .grip { display:grid; grid-template-columns:4px 4px; gap:3px; }
+  .pstage-dock .grip i { width:4px; height:4px; background:#c4d1e4; border-radius:50%; }
+  .pstage-dock .on, .pstage-dock .compact-mode { background:#186cec; }
+  .pstage-dock [data-id="watch"].on, .pstage-dock .compact-mode.watch { background:#42536b; }
+  .pstage-dock .separator { width:1px; height:26px; background:#fff4; margin:0 5px; }
+  .pstage-dock:not(.rail) [data-act="stage-done"] svg, .pstage-dock:not(.rail) [data-act="stage-rotate"] span { display:none; }
+  .pstage-dock.rail { flex-direction:column; gap:1px; }
+  .pstage-dock.rail button:not([data-act="stage-grip"]) { flex-direction:column; width:48px; height:48px; gap:2px;
+    border-radius:19px; font-size:calc(11.5px * min(var(--dt),1.1)); }
+  .pstage-dock.rail .separator { width:26px; height:1px; margin:5px 0; }
+  .pstage-dock.rail .grip { transform:rotate(90deg); }
+  .pstage-dock.compact button[data-act="stage-grip"] { width:100%; height:100%; gap:6px; }
+  .pstage-dock .compact-mode { display:grid; place-items:center; width:40px; height:40px; border-radius:50%; }
+  .pstage-dock.compact button > svg { width:12px; height:12px; }
+  .ios.en .pstage-dock button { font-size:13px; gap:3px; }
+  .ios.en .pstage-dock.rail button { font-size:10.5px; }
+  .ios.en .pstage-dock.rail [data-act="stage-rotate"] span { font-size:9px; }
   .pstage-picture .cp, .pstage-picture .pstage-notice, .pstage-picture .touch-dot { pointer-events: none; }
   .pstage-picture .pstage-notice { position: absolute; display: grid; place-items: center; gap: 7px; padding: 18px 16px; border-radius: 21px;
     background: #182233; border: 1px solid #38475f; color: #fff; font-size: 19px; font-weight: 600; max-width: 94%; text-align: center; }
   .pstage.portrait .pstage-picture .pstage-notice { font-size: 16px; padding-block: 8px; }
   .pstage-picture .pstage-notice small { color: #c4d1e4; font-size: 14px; font-weight: 400; }
   .pstage-picture.interrupted .cp { opacity: .28; }
-  .pstage-hint { flex: none; display: flex; justify-content: center; gap: 7px; height: 22px; color: #c4d1e4; font-size: 14px; text-align: center; line-height: 1.32; }
-  .pstage-hint .deck-icon { width: 18px; height: 18px; color: #83b6ff; }
-  .pstage-hint.busy { color: #ffce90; }
-  .pstage.portrait .pstage-hint { height: 32px; font-size: 15px; }
-  .pstage-hint small { font: inherit; margin-left: 5px; }
   .touch-dot { position: absolute; z-index: 2; width: 34px; height: 34px; margin: -17px 0 0 -17px; border-radius: 50%; background: rgba(255,255,255,.3); border: 2px solid rgba(255,255,255,.9); box-sizing: border-box; }
   .ios.staged .home-ind { background: #fff; opacity: .45; }
   .proposal { font-size: 12px; line-height: 1.55; color: var(--ink); }
@@ -392,6 +389,7 @@
   .hist-mark.dim { background: var(--gray); color: #fff; }
   .rt .s.hist-failed, .rt .t.hist-failed { color: var(--red); }
   .rt .s.warn-text, .rt .t.warn-text, .gf .warn-text { color: var(--orange); }
+  .gf .warn-text { display: block; margin-bottom: 4px; }
   .num.code { font-size: calc(12px * var(--dt)); color: var(--label2); }
   .pill-btn { flex: none; display: inline-flex !important; align-items: center; justify-content: center; min-height: 44px; border-radius: 999px !important;
     background: var(--fill3) !important; color: var(--tint) !important; font-weight: 600 !important; font-size: calc(15px * var(--dt)) !important; padding: 0 16px !important; }
@@ -807,7 +805,7 @@
   .deck-section { justify-content: space-between; gap: 8px; font-weight: 700; }
   .deck-section button { display: flex; align-items: center; gap: 5px; margin-block: -9px; min-height: 44px; font-size: calc(14px * var(--dt)); font-weight: 500; color: var(--cast-ink); text-align: right; }
   .deck-section .chev { color: currentColor; width: 7px; height: 12px; }
-  .connection-status .list { padding-inline: 19px; }
+  .connection-status .list { padding-inline: 19px; container-type: inline-size; }
   .deck-metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); min-height: 89px; align-items: center; font-variant-numeric: tabular-nums; }
   .deck-metrics > div { display: flex; flex-direction: column; align-items: center; gap: 5px; text-align: center; }
   .deck-metrics > div + div { border-left: 1px solid var(--cast-line); }
@@ -817,13 +815,30 @@
   .deck-metrics .warning b { color: var(--orange); }
   .deck-audio, .deck-supplement { display: flex; border-top: 1px solid var(--cast-line); gap: 10px; align-items: center; min-height: 62px;
     font-size: calc(14.5px * var(--dt)); color: var(--cast-info); padding-block: 10px; }
-  .deck-audio strong { font-size: calc(16px * var(--dt)); font-weight: 500; color: var(--cast-text); margin-right: auto; }
-  .deck-audio span { text-align: right; }
-  .audio-wave { display: flex; align-items: center; gap: 2px; }
-  .audio-wave i { width: 2.5px; background: var(--cast-dot); border-radius: 1.5px; }
+  .deck-audio { flex-wrap: wrap; font-weight: 500; --mark: min(24px, calc(18px * var(--dt))); }
+  .deck-audio strong, .sound-summary, .sound-downlink, .sound-mic, .sound-lanes { display: flex; align-items: center; max-width: 100%; }
+  .deck-audio strong { gap: 8px; font-size: calc(16px * var(--dt)); font-weight: 500; color: var(--cast-text); margin-right: auto; }
+  .sound-summary { flex-wrap: wrap; gap: 6px 10px; }
+  .sound-downlink { gap: 7px; }
+  .sound-state, .sound-mic { overflow-wrap: anywhere; }
+  .sound-mic { gap: 3px; }
+  .sound-lanes { flex: none; gap: 4px; }
+  .sound-summary .deck-icon { width: var(--mark); height: var(--mark); }
+  .sound-summary .signal .deck-icon { color: var(--cast-dot); }
+  .sound-summary .warning .deck-icon { color: var(--orange); }
+  .sound-lanes :is([data-lane="main"], [data-lane="mainHigh"]) svg { fill: currentColor; stroke: none; }
+  @container (width < 310px) {
+    .ios:not(.ax) .deck-audio:has(.sound-mic) { gap: 5px; font-size: calc(13px * var(--dt)); --mark: calc(15px * var(--dt)); }
+    .ios:not(.ax) .deck-audio:has(.sound-mic) strong { font-size: calc(14px * var(--dt)); }
+    .deck-audio:has(.sound-mic) strong .deck-icon { display: none; }
+    .sound-summary { gap: 6px; }
+    .sound-downlink { gap: 4px; }
+    .sound-lanes { gap: 2px; }
+  }
   :is(.ax,.wide-home) .deck-metrics, .deck-metrics:has(.warning) { display: block; padding-block: 8px; }
   :is(.ax,.wide-home) .deck-metrics > div, .deck-metrics:has(.warning) > div { flex-direction: row-reverse; justify-content: space-between; border: none; padding: 5px 0; }
-  .ax .deck-audio, .ax .deck-section { flex-wrap: wrap; }
+  .ax .deck-audio strong { flex-basis: 100%; }
+  .ax .deck-section { flex-wrap: wrap; }
   .ax .deck-metrics b, .wide-home .deck-metrics b { font-size: calc(18px * var(--dt)); }
   .deck-help .chev { flex: none; }
   .searching-card { background: var(--cast-cell); border-radius: 21px; padding: 18px 16px 22px; }
@@ -835,7 +850,7 @@
   .search-radar svg { width: 38px; height: 38px; }
   /* 固定操作以模拟手机的 .main 为定位容器，滚动列表和预览区都避开这一带。 */
   .content:has(.dock-action) { animation: none; }
-  .content:not(.wide-home):has(.dock-action), .home-list:has(.dock-action) { margin-bottom: max(122px, calc(86px + 24px * var(--dt))); padding-bottom: 8px; }
+  .content:not(.wide-home):has(.dock-action), .home-list:has(.dock-action) { margin-bottom: calc(66px + var(--dock-height, 56px)); padding-bottom: 8px; }
   .content[data-route="cast:root"] .connection-status:last-child { margin-bottom: 0; }
   .main .row.dock-action { position: absolute; bottom: 122px; left: 16px; width: calc(100% - 32px); z-index: 2; gap: 8px;
     min-height: 56px; padding: 10px 12px; border: 0; border-radius: 15px; font-weight: 600;
@@ -847,7 +862,7 @@
   body.landscape .main:has(.home-nav) .tabbar { height: 53px; padding: 0 59px 21px; }
   body.landscape .main .dock-action { bottom: 59px; left: calc(50% - 230px); width: 460px; min-height: 48px; }
   body.landscape .main .wide-home .dock-action { left: 75px; width: calc(50% - 107px); }
-  body.landscape .content:not(.wide-home):has(.dock-action), .wide-home .home-list:has(.dock-action) { margin-bottom: max(66px, calc(40px + 22px * var(--dt))); }
+  body.landscape .content:not(.wide-home):has(.dock-action), .wide-home .home-list:has(.dock-action) { margin-bottom: calc(18px + var(--dock-height, 48px)); }
   body.landscape .home-hero .list { padding-block: 8px 12px; }
   .wide-home .home-hero:has(.dock-action) { margin-bottom: 0; }
   .wide-home .home-hero:has(.dock-action) .list { border-radius: 21px 21px 0 0; }
@@ -966,10 +981,15 @@
           <button class="chip" data-preset="onboarding">首次使用引导</button>
           <button class="chip" data-preset="onboarding-prompt">本地网络授权弹窗</button>
         </div>
-        <h4 data-next-only>声音（字段 <code>session.audio</code>、<code>settings.sendsAudio</code>）</h4>
+        <h4 data-next-only>声音（字段 <code>session.audio</code>、<code>settings.sendsAudio</code>、<code>settings.voiceThroughCar</code>）</h4>
         <div class="chips" data-next-only>
           <button class="chip" data-preset="audio-displaced">车机切换至收音机</button>
           <button class="chip" data-preset="settings-audio-off">设置 · 关闭声音传输</button>
+        </div>
+        <h4 data-next-only>通话期间被系统暂停（字段 <code>settings.locationWhileCasting</code>、<code>settings.reconnectsAfterResume</code>）</h4>
+        <div class="chips" data-next-only>
+          <button class="chip" data-preset="settings-location-on">设置 · 定位尚未允许</button>
+          <button class="chip" data-preset="settings-location-denied">设置 · 定位权限已关闭</button>
         </div>
         <h4>连接失败（每个阶段一种）</h4>
         <div class="chips">
@@ -1015,7 +1035,6 @@
           <button class="chip" data-preset="manual-error">手动连接 · 输入校验</button>
           <button class="chip" data-preset="experiments">实验功能</button>
           <button class="chip" data-preset="experiments-audio-off">实验功能 · 声音关着（一项置灰）</button>
-          <button class="chip" data-preset="experiments-location-when-in-use">实验功能 · 定位只给了「使用 App 期间」</button>
         </div>
         <h4>蓝牙关着 / 没允许使用蓝牙</h4>
         <div class="chips">
@@ -1059,8 +1078,11 @@
           <button class="chip" data-preset="preview-first-cast">首页 · 头一回投这台车</button>
           <button class="chip" data-preset="stats-behind">实时数 · 车机取得慢</button>
           <button class="chip" data-preset="stats-mic">实时数 · 麦克风开着</button>
+          <button class="chip" data-preset="stats-lanes">实时数 · 三路声音与车麦</button>
           <button class="chip" data-preset="preview-off">设置里关掉</button>
           <button class="chip" data-preset="preview-operate">全屏操作 · 横屏</button>
+          <button class="chip" data-preset="preview-operate-16x9">整屏 · 16:9</button>
+          <button class="chip" data-preset="preview-operate-2x1">整屏 · 2:1</button>
           <button class="chip" data-preset="preview-operate-portrait">整屏 · 竖屏</button>
           <button class="chip" data-preset="preview-operate-watch">整屏 · 观看</button>
           <button class="chip" data-preset="preview-operate-blocked">整屏 · 车机正在操作</button>
@@ -1946,31 +1968,23 @@ const COPY_V2 = {
     experiments: {
       section: '实验功能', turnedOn: (n) => `已开启 ${n} 项`, footer: '以下功能仍在测试，可能不稳定，也可能在后续版本中移除。更改过默认设置的项目会记入诊断信息。',
       effects: { nextCast: '下次投屏时生效。', nextLaunch: '重新打开 CastLink 后生效。' },
-      titles: { videoBackpressure: '画面积压时暂缓取帧', quietWhenSilent: '无声时不发送声音数据', cornerMasks: '屏幕圆角遮罩', audioFeedbackV2: '新的声音进度回报方式', ignoreActivation: '车机未激活时继续投屏', siriCarMic: 'Siri 使用车机麦克风', wifiChannel: '车机热点信道', callFreeze: '通话期间的处理' },
+      titles: { videoBackpressure: '画面积压时暂缓取帧', quietWhenSilent: '无声时不发送声音数据', cornerMasks: '屏幕圆角遮罩', audioFeedbackV2: '新的声音进度回报方式', ignoreActivation: '车机未激活时继续投屏', carBluetoothAddress: '向手机报告车机蓝牙地址', silenceThroughCalls: '通话时继续播放静音', wifiChannel: '车机热点信道' },
       notes: {
         videoBackpressure: '发往车机的画面积压时，暂缓向手机请求新帧，以减少卡顿和发热。',
         quietWhenSilent: '手机无声时不再向车机发送静音数据，以减少发热。重新出声时，开头可能缺失少许。',
         cornerMasks: '向手机声明车机屏幕为圆角，由系统按圆角裁剪画面，不再预留矩形安全区。',
         audioFeedbackV2: '以标准采样率和时间格式向手机回报声音播放进度，用于验证能否消除手机的音频时钟告警。',
         ignoreActivation: '车机上的投屏应用尚未激活时，查询授权后会断开连接；开启后不因此断开。不联网，也不代为激活。',
-        siriCarMic: '将车机麦克风声音传给手机，并经车机播放 Siri 回复。车机未声明支持时仍会尝试，无声音输入时将自动停止。',
+        // = CastCopy.experimentNote(carBluetoothAddress)：把车机连接时给的蓝牙地址报给手机，手机据此在投屏期间停用和这台车机的
+        // 蓝牙通话、蓝牙音乐；车机没给地址、还没连过这台车机的不生效
+        carBluetoothAddress: '将开始投屏时手机正在使用的蓝牙音频设备（通常为车机）的地址报告给手机，以便手机在投屏期间停用与该设备的蓝牙通话和蓝牙音乐。当时手机使用的是蓝牙耳机的，被停用的将是耳机。',
+        silenceThroughCalls: 'CastLink 在后台靠播放静音保持运行，通话会中断静音。开启后在通话期间继续播放，以验证能否避免通话较长时被系统暂停。可能影响通话声音。',
         wifiChannel: '请手机连接车机热点时告知的信道。用于验证与车机热点实际所用信道一致时，能否缩短连接用时。',
-        callFreeze: '通话较长时，系统可能暂停 CastLink，恢复后声音会断续一段时间。可选择恢复后重新连接车载界面（画面将中断数秒），或在通话期间使用定位保持运行（需「始终」允许定位，耗电略增）。',
       },
       // = CastCopy.experimentDisabledNote：这一项因为别的设置关着暂时用不了时，说明整句换成这一句（开关灰着、拨不动）
-      disabled: { siriCarMic: (L) => `需先开启「${L.sendsAudio}」。` },
-      // = CastCopy.experimentOption：「车机热点信道」各档叫「信道 N」，头一档（现在的做法）带「（默认）」；
-      // 「通话期间的处理」头一档「关闭（默认）」，另两档各说做什么
-      options: { wifiChannel: { ch36: '信道 36（默认）', ch149: '信道 149', ch153: '信道 153', ch157: '信道 157', ch161: '信道 161' },
-        callFreeze: { off: '关闭（默认）', rebuild: '恢复后重新连接', location: '通话时使用定位' } },
-      // = CastCopy.locationAccessNote：选着「通话时使用定位」而定位权限不是「始终」时，那一行的说明整句换成这一句
-      locationAccess: {
-        undetermined: '尚未授予定位权限，此选项暂不生效。',
-        whenInUse: '定位权限为「使用 App 期间」，通话时无法开启定位，此选项不生效。请在系统设置中改为「始终」。',
-        denied: '定位权限已关闭，此选项不生效。请在系统设置中允许 CastLink 使用定位，并选择「始终」。',
-      },
-      // = CastCopy.allowLocationAccess：上一句是「尚未授予」时那个按钮；别的两种用「前往设置」（L.openSettings）
-      allowLocation: '允许使用定位',
+      blocked: { audio: (L) => `需先开启「${L.sendsAudio}」。`, voice: (L) => `需先开启「${L.voice.title}」。` },
+      // = CastCopy.experimentOption：「车机热点信道」各档叫「信道 N」，头一档（现在的做法）带「（默认）」
+      options: { wifiChannel: { ch36: '信道 36（默认）', ch149: '信道 149', ch153: '信道 153', ch157: '信道 157', ch161: '信道 161' } },
     },
     // = 设置页「快捷指令」那一行（CastCopy.shortcutsTitle / shortcutsFooter）和点进去那一页（CastPresentation.shortcutGuide）。
     // 操作在系统的「快捷指令」里，一直可用，这里没有开关。自动化要用户在「快捷指令」里自己建，App 代建不了，所以写成步骤：
@@ -2017,7 +2031,7 @@ const COPY_V2 = {
       copyRaw: '复制本次原始记录', rawFooter: '原始记录包含本次投屏的技术参数、通话状态、音频活动和输出类型，不包含电话号码、画面或声音内容、证书和密钥。',
       // = CastCopy.historyInProgress：记录列表里还在投的那一次。和上面连接过程的「进行中」（inProgress）是两个词，各用各的键
       historyInProgress: '正在投屏', notEnded: '未正常结束', notEndedForeground: '未正常结束（当时在前台）', notEndedBackground: '未正常结束（当时在后台）', firstSound: '第一段声音', ended: '结束', frames: '画面帧数',
-      formatChanged: '车机更改了画面布局，已重新开始', hotspot: '个人热点', otherNetwork: '其他网络',
+      formatChanged: '车机更改了画面布局，已重新开始', phoneSilentAfterFreeze: '被系统暂停后手机未重新连接，已重新开始', hotspot: '个人热点', otherNetwork: '其他网络',
       // = CastCopy.historyWiFiSent 等：「请求手机连接」那一步带没带这台车机存着的热点
       wifiSent: '已发送热点', openWifiSent: '已发送热点（无密码）', wifiNotSent: '未发送热点',
       // = CastCopy.historyRejoinedWiFi / historyInCarDropped / historyNetworkDropped：App 先让手机重新连了一次 Wi‑Fi；
@@ -2045,6 +2059,31 @@ const COPY_V2 = {
     audioFooter: '关闭后投屏不传输声音，手机的声音（包括 Siri 与通话）仍由手机自行播放，已连接车机蓝牙时经车机蓝牙播放；开始投屏时会请车机切换到蓝牙音乐，以便使用方向盘的切歌按键。更改将于下次投屏时生效。',
     // 投着的时候拨了这个开关（= CastCopy.sendsAudioPending）：这一次投屏照开投时的走，页脚后面接这一句（往哪边拨都是它）
     audioPending: '本次投屏仍按开始时的设置进行。',
+    // 设置里的「投屏期间使用定位」（= CastCopy.locationWhileCasting / locationWhileCastingFooter）：开着的那一遍投屏从开投到
+    // 收场开着定位，系统不暂停后台的 App。管不管用真机上还没验过，页脚写「以便」。access：开着而没有定位权限时页脚上面
+    // 多的那一句（= CastCopy.locationAccessWarning；「使用 App 期间」「始终」都够，没有这一句）；allow：还没问过时那个
+    // 按钮（= CastCopy.allowLocationAccess），不许用的那一种用「前往设置」（L.openSettings）
+    location: {
+      title: '投屏期间使用定位',
+      footer: '通话较长时，系统可能暂停在后台运行的 CastLink，投屏画面随之停止；开启后在投屏期间使用定位，以便通话期间保持运行，状态栏会显示定位标记，不读取也不保存位置信息。在后台开始的投屏，需在开始后打开一次 CastLink，此项方可生效；更改将于下次投屏时生效。',
+      access: { undetermined: '尚未允许使用定位，此项暂不生效。', denied: '定位权限已关闭，此项不生效。请在系统设置中允许 CastLink 使用定位。' },
+      allow: '允许使用定位',
+    },
+    // 设置里的「恢复后重新连接」（= CastCopy.reconnectAfterResume / reconnectAfterResumeFooter）：App 被系统暂停过，恢复运行时
+    // 把车载界面断开重连一次，治之后的投屏声音断续。「投屏时传输声音」关着时置灰，页脚换成 needsAudio
+    // （= CastCopy.needsSendsAudio，和实验功能里靠投屏声音的那一项置灰时是同一句）
+    // 设置里的「通话和 Siri 使用车机」（= CastCopy.voiceThroughCar / voiceThroughCarFooter）：通话和 Siri 的声音经车机播放、
+    // 用车机的麦克风。默认开；「投屏时传输声音」关着时置灰，页脚换成 needsAudio（= CastCopy.needsSendsAudio）
+    voice: {
+      title: '通话和 Siri 使用车机',
+      footer: '开启后通话和 Siri 的声音经车机播放，并使用车机麦克风，车机未声明支持麦克风时仍会尝试；手机同时连接车机蓝牙电话时，通话可能无声，需关闭车机的蓝牙电话功能或在通话界面改用蓝牙。更改将于下次投屏时生效。',
+      needsAudio: (L) => `需先开启「${L.sendsAudio}」。`,
+    },
+    reconnect: {
+      title: '恢复后重新连接',
+      footer: '通话较长时，系统可能暂停在后台运行的 CastLink，恢复运行后投屏声音会断续一段时间；开启后在恢复运行时重新连接车载界面，以消除声音断续，画面将中断数秒。更改将于下次投屏时生效。',
+      needsAudio: (L) => `需先开启「${L.sendsAudio}」。`,
+    },
     // 失败了、那台车机又不在列表里了，重试不了：说怎么让它回来（= CastCopy.failedCarGone）
     failedCarGone: '车机已不在列表中。在车机上重新打开投屏应用后，车机将重新出现，可能需要一分钟。',
     // Wi‑Fi 对不上而失败、车机跟着手机掉下 Wi‑Fi 离开列表（= CastCopy.failedCarGoneAfterWiFi）
@@ -2159,7 +2198,10 @@ const COPY_V2 = {
         get: '获取热点', join: '连接热点', find: '查找车机', connect: '连接车机', wait: '等待画面',
         trouble: '找不到车机', status: '连接状态', sourceRate: '源帧率', sendRate: '发送帧率', rateUnit: '帧/秒',
         sent: '已发送', dropped: '丢帧', frameUnit: '帧', queued: '发送积压', timeUnit: '毫秒',
-        audio: '车机声音', playing: '传输中', connected: '投屏中', viaWiFi: '通过 Wi‑Fi 直连', viaBLE: '通过蓝牙连接',
+        audio: '车机声音', connected: '投屏中', viaWiFi: '通过 Wi‑Fi 直连', viaBLE: '通过蓝牙连接',
+        sound: { playing: '传输中', idle: '暂无声音', displaced: '其他音源', 'off:sourceHasNone': '内容无声',
+          'off:receiverTakesNone': '车机不支持', 'off:leftToPhone': '留在手机', 'off:phoneSendsNone': '手机未提供',
+          noData: '无数据', data: '有数据', faint: '电平低', zero: '静音', noMic: '无车麦', failed: '转发失败' },
         duringJoin: '连接期间可查看其他车机的设置。', reconnecting: '连接中断，正在重连', waiting: '等待恢复',
         elapsed: (n) => `已等待 ${n} 秒`, limit: (n) => `最长 ${n} 秒`,
       },
@@ -2169,7 +2211,8 @@ const COPY_V2 = {
         off: '手机预览未开启', stopped: '手机预览已暂停', continues: '不影响车机上的投屏', full: '全屏操作',
         restoring: '正在恢复画面，触控已暂停', restoringTitle: '正在恢复画面', suspended: '触控已暂停', updated: '画面已更新，选择「操作」可继续控制',
         refused: '触摸未发送。车机松开后，请重新选择「操作」。',
-        controlHint: '只有蓝框内的触摸会传到车机', watchHint: '仅观看，触摸不会传到车机',
+        collapse: '收起工具栏', expand: '展开工具栏', moveHint: '拖动可移动工具栏',
+        controlHint: '触摸画面可操作车机，工具栏除外', watchHint: '仅观看，触摸不会传到车机',
         exitHint: '「完成」仅退出全屏，不影响投屏', priority: '车机优先',
         tapToShow: `${TERMS.zh.tap}显示投屏画面`, paused: '投屏画面，已暂停', tapToPause: `${TERMS.zh.tap}暂停`, tapToResume: `${TERMS.zh.tap}继续播放`,
         footer: `投屏时，${TERMS.zh.tap}「开启预览」可在首页查看画面。返回 App 后需重新开启。每次开启时，车机画面会短暂模糊。关闭此选项后仍可使用「全屏操作」。`,
@@ -2220,7 +2263,7 @@ const COPY_V2 = {
         backlogMs: (n) => `积压 ${n} 毫秒`, backlogKB: (n) => `积压 ${n} KB`, viewers: (n) => `浏览器 ${n}`,
         lanes: ['第一路', '第二路', '第三路'], khz: (n) => `${n} kHz`, noData: '无数据', data: '有数据', sourceSignal: '源有信号',
         level: { zero: '静音', faint: '电平低', audible: '有信号' },
-        mic: (n) => `麦克风 ${n} kHz`, micOff: '麦克风关闭', micWaiting: '等待数据', micEmpty: '麦克风无数据，本次请求已结束',
+        mic: (n) => `麦克风 ${n} kHz`, micWaiting: '等待数据', micEmpty: '麦克风无数据，本次请求已结束',
         delivery: { received: '已收到数据', handedOff: '已交给转发端', buffered: '编码缓冲中', written: '已写出', failed: '转发失败' },
         // 转车机麦克风的那一项开着、而车机在握手里明说它没有麦克风（= CastCopy.liveMicrophoneNone）：不请它录，这里说一句
         micNone: '车机报告无麦克风',
@@ -2351,26 +2394,19 @@ const COPY_V2 = {
     experiments: {
       section: 'Experimental Features', turnedOn: (n) => `${n} On`, footer: 'These features are still being tested. They may be unstable and may be removed in a later version. Items changed from their defaults are noted in the diagnostics.',
       effects: { nextCast: 'Takes effect at the next cast.', nextLaunch: 'Takes effect after CastLink is reopened.' },
-      titles: { videoBackpressure: 'Pause Frame Requests When Backlogged', quietWhenSilent: 'Send No Audio Data While Silent', cornerMasks: 'Corner Masks', audioFeedbackV2: 'New Audio Progress Reporting', ignoreActivation: 'Keep Casting to an Unactivated Car', siriCarMic: 'Use Car Microphone for Siri', wifiChannel: 'Car Hotspot Channel', callFreeze: 'Call Handling' },
+      titles: { videoBackpressure: 'Pause Frame Requests When Backlogged', quietWhenSilent: 'Send No Audio Data While Silent', cornerMasks: 'Corner Masks', audioFeedbackV2: 'New Audio Progress Reporting', ignoreActivation: 'Keep Casting to an Unactivated Car', carBluetoothAddress: 'Report Car Bluetooth Address to Phone', silenceThroughCalls: 'Keep Silent Audio Playing During Calls', wifiChannel: 'Car Hotspot Channel' },
       notes: {
         videoBackpressure: 'When video for the car backs up, new frames aren’t requested from the phone for a moment, to reduce stutter and heat.',
         quietWhenSilent: 'While the phone is silent, no silent audio is sent to the car, to reduce heat. When sound resumes, its very beginning may be cut off.',
         cornerMasks: 'Tells the phone the car’s screen has rounded corners, so the system clips the picture to them instead of keeping a rectangular safe area.',
         audioFeedbackV2: 'Reports audio playback progress to the phone using the standard sample rate and timestamp format, to verify whether the phone’s audio clock warnings go away.',
         ignoreActivation: 'A projection app on the car that isn’t activated drops the connection after checking its license. With this on, the connection is kept. Nothing goes online, and the car isn’t activated.',
-        siriCarMic: 'Send the car’s microphone to the phone and play Siri responses through the car. Attempts recording even when the car does not advertise a microphone, and stops automatically if no audio arrives.',
+        carBluetoothAddress: 'Tells the phone the address of the Bluetooth audio device it is using when casting starts (usually the car), so that the phone can stop using Bluetooth calls and Bluetooth audio with that device while casting. If the phone is using Bluetooth headphones at that moment, the headphones are what stops.',
+        silenceThroughCalls: 'CastLink stays running in the background by playing silent audio, which a call interrupts. When on, it keeps playing during calls, to verify whether this stops the system from pausing CastLink during a long call. May affect call audio.',
         wifiChannel: 'The channel given to the phone when it is asked to join the car’s hotspot. Used to verify whether the phone joins sooner when it matches the channel the hotspot actually uses.',
-        callFreeze: 'During a long call the system may pause CastLink, and sound stutters for a while after it resumes. Choose to reconnect the in-car interface once CastLink resumes (the picture stops for a few seconds), or to keep running during calls by using location (needs Always location access and uses slightly more battery).',
       },
-      disabled: { siriCarMic: (L) => `Turn on ${L.sendsAudio} first.` },
-      options: { wifiChannel: { ch36: 'Channel 36 (Default)', ch149: 'Channel 149', ch153: 'Channel 153', ch157: 'Channel 157', ch161: 'Channel 161' },
-        callFreeze: { off: 'Off (Default)', rebuild: 'Reconnect After Resuming', location: 'Use Location During Calls' } },
-      locationAccess: {
-        undetermined: 'Location access hasn’t been granted yet, so this option has no effect.',
-        whenInUse: 'Location access is set to While Using the App, so location can’t be turned on during calls and this option has no effect. Change it to Always in Settings.',
-        denied: 'Location access is off, so this option has no effect. Allow location for CastLink in Settings and choose Always.',
-      },
-      allowLocation: 'Allow Location Access',
+      blocked: { audio: (L) => `Turn on ${L.sendsAudio} first.`, voice: (L) => `Turn on ${L.voice.title} first.` },
+      options: { wifiChannel: { ch36: 'Channel 36 (Default)', ch149: 'Channel 149', ch153: 'Channel 153', ch157: 'Channel 157', ch161: 'Channel 161' } },
     },
     shortcuts: {
       title: 'Shortcuts', entryFooter: 'Run Start Casting or Start Casting in Background from Shortcuts, or create an automation that starts casting when getting in the car.',
@@ -2402,7 +2438,7 @@ const COPY_V2 = {
       stagesScopeFooter: 'These four stages record only the startup of the in-car interface on the phone. This cast failed while connecting to the car or later during streaming.',
       copyRaw: 'Copy Raw Records', rawFooter: 'Raw records include technical details, call status, audio activity and output types during this cast. They exclude phone numbers, screen content, audio recordings, certificates, and keys.',
       historyInProgress: 'In progress', notEnded: 'Didn’t end normally', notEndedForeground: 'Didn’t end normally (app was in the foreground)', notEndedBackground: 'Didn’t end normally (app was in the background)', firstSound: 'First audio', ended: 'Ended', frames: 'Frames',
-      formatChanged: 'The car changed its layout; started again', hotspot: 'Personal Hotspot', otherNetwork: 'Other network',
+      formatChanged: 'The car changed its layout; started again', phoneSilentAfterFreeze: 'The phone didn’t reconnect after a pause; started again', hotspot: 'Personal Hotspot', otherNetwork: 'Other network',
       wifiSent: 'Hotspot sent', openWifiSent: 'Open hotspot sent', wifiNotSent: 'No hotspot sent',
       rejoinedWiFi: 'Wi‑Fi reconnected once', inCarDropped: 'In-car interface dropped', networkDropped: 'Network dropped', pictureBehind: 'Picture fell behind',
       steps: [TERMS.en.certificate[0].toUpperCase() + TERMS.en.certificate.slice(1), 'Phone address', 'Local ports', 'Announcement', 'System accessory service', 'Accessory link', 'Accessory authentication', 'Accessory identification', 'Phone ready for the in-car interface', 'Asked the phone to connect', 'Control connection', 'Pairing and verification', 'Event channel', 'Picture and sound requested', 'Picture connection', 'First picture'],
@@ -2419,6 +2455,22 @@ const COPY_V2 = {
     notCastable: 'The device at this address may not support casting.', notCastableHow: 'Make sure the phone is connected to the car’s hotspot, or use Connect Manually.',
     audioFooter: 'When off, casting sends no audio. The phone keeps playing its own sound, including Siri and calls, over the car’s Bluetooth when connected. When casting starts, the car is asked to switch to Bluetooth audio so the steering wheel’s track buttons can be used. Changes take effect on the next cast.',
     audioPending: 'This cast continues with the setting it started with.',
+    location: {
+      title: 'Use Location While Casting',
+      footer: 'During a long call the system may pause CastLink in the background, which stops the cast picture; when on, CastLink uses location while casting so that it can keep running during calls, shows the location indicator in the status bar, and never reads or stores the location. For a cast started in the background, this takes effect only after CastLink has been opened once during that cast; changes take effect on the next cast.',
+      access: { undetermined: 'Location access hasn’t been allowed yet, so this has no effect.', denied: 'Location access is off, so this has no effect. Allow location for CastLink in Settings.' },
+      allow: 'Allow Location Access',
+    },
+    voice: {
+      title: 'Use Car for Calls and Siri',
+      footer: 'When on, calls and Siri play through the car and use the car’s microphone, which is tried even if the car doesn’t report one; if the phone is also connected to the car’s Bluetooth for calls, a call may have no sound until you turn off Bluetooth calling on the car or switch the call to Bluetooth on the phone. Changes take effect on the next cast.',
+      needsAudio: (L) => `Turn on ${L.sendsAudio} first.`,
+    },
+    reconnect: {
+      title: 'Reconnect After Resuming',
+      footer: 'During a long call the system may pause CastLink in the background, and cast audio stutters for a while after it resumes; when on, CastLink reconnects the in-car interface as it resumes to clear the stutter, and the picture stops for a few seconds. Changes take effect on the next cast.',
+      needsAudio: (L) => `Turn on ${L.sendsAudio} first.`,
+    },
     failedCarGone: 'The car is no longer in the list. Reopen the projection app on the car; it comes back here, which can take up to a minute.',
     failedCarGoneAfterWiFi: 'The car isn’t in the list for now. It comes back here once the phone rejoins the car’s hotspot.',
     viaInterface: (n) => `Via ${{ hotspot: 'Personal Hotspot', wifi: 'Wi‑Fi', other: 'network' }[netKind(n)]}`,
@@ -2500,7 +2552,10 @@ const COPY_V2 = {
         get: 'Get hotspot', join: 'Join hotspot', find: 'Find car', connect: 'Connect', wait: 'Wait for video',
         trouble: 'Can’t find a car', status: 'Connection Status', sourceRate: 'Source', sendRate: 'Sending', rateUnit: 'fps',
         sent: 'Sent', dropped: 'Dropped', frameUnit: 'frames', queued: 'Queued', timeUnit: 'ms',
-        audio: 'Car Audio', playing: 'Sending', connected: 'Casting', viaWiFi: 'Wi‑Fi direct', viaBLE: 'Via Bluetooth',
+        audio: 'Car Audio', connected: 'Casting', viaWiFi: 'Wi‑Fi direct', viaBLE: 'Via Bluetooth',
+        sound: { playing: 'Sending', idle: 'Idle', displaced: 'Other source', 'off:sourceHasNone': 'Silent content',
+          'off:receiverTakesNone': 'Unsupported', 'off:leftToPhone': 'On phone', 'off:phoneSendsNone': 'Phone not sending',
+          noData: 'No data', data: 'Data', faint: 'Low level', zero: 'Silent', noMic: 'No mic', failed: 'Failed' },
         duringJoin: 'Settings for other cars are available while connecting.', reconnecting: 'Connection lost. Reconnecting.', waiting: 'Waiting to resume',
         elapsed: (n) => `Waiting ${n} s`, limit: (n) => `Up to ${n} s`,
       },
@@ -2510,7 +2565,8 @@ const COPY_V2 = {
         off: 'Preview Is Off', stopped: 'Preview Paused', continues: 'Casting continues on the car', full: 'Full Screen',
         restoring: 'Restoring picture. Touch is paused.', restoringTitle: 'Restoring picture', suspended: 'Touch is paused.', updated: 'Picture updated. Choose Control to resume.',
         refused: 'Touch not sent. Choose Control when the car’s screen is free.',
-        controlHint: 'Only touches inside the blue frame go to the car.', watchHint: 'View only. Touches won’t go to the car.',
+        collapse: 'Collapse controls', expand: 'Expand controls', moveHint: 'Drag to move the controls.',
+        controlHint: 'Touch the picture to control the car. The toolbar stays local.', watchHint: 'View only. Touches won’t go to the car.',
         exitHint: 'Done closes full screen without ending the cast.', priority: 'Car in control',
         tapToShow: 'Tap to show the cast picture', paused: 'Cast picture, paused', tapToPause: 'Tap to pause', tapToResume: 'Tap to resume',
         footer: 'Tap Show Preview on Home to see the picture. Start it again after returning to CastLink. Each time it starts, the car’s screen blurs briefly. Full Screen remains available with this setting off.',
@@ -2543,7 +2599,7 @@ const COPY_V2 = {
         backlogMs: (n) => `${n} ms queued`, backlogKB: (n) => `${n} KB queued`, viewers: (n) => `${n} watching`,
         lanes: ['Lane 1', 'Lane 2', 'Lane 3'], khz: (n) => `${n} kHz`, noData: 'no data', data: 'data received', sourceSignal: 'source signal',
         level: { zero: 'silent', faint: 'low level', audible: 'signal' },
-        mic: (n) => `mic ${n} kHz`, micOff: 'mic off', micNone: 'car reports no mic', micWaiting: 'waiting for data', micEmpty: 'no mic data, request ended',
+        mic: (n) => `mic ${n} kHz`, micNone: 'car reports no mic', micWaiting: 'waiting for data', micEmpty: 'no mic data, request ended',
         delivery: { received: 'data received', handedOff: 'handed off', buffered: 'buffering', written: 'written', failed: 'forwarding failed' },
         footer: 'Updated every second. Dropped frames never reached the car. Queued is what hasn’t been sent yet: in ms, how long the oldest frame has waited; in KB, how much data.',
       },
@@ -2660,6 +2716,12 @@ const ICON = {
   phoneWaves: () => svg('<rect x="8.6" y="3.5" width="6.8" height="17" rx="1.8"/><path d="M5.7 8.8a4.8 4.8 0 0 0 0 6.4M18.3 8.8a4.8 4.8 0 0 1 0 6.4M3 6.3a8.6 8.6 0 0 0 0 11.4M21 6.3a8.6 8.6 0 0 1 0 11.4"/>', { sw: 1.7 }),
   record: () => svg('<circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="4" style="fill:currentColor" stroke="none"/>', { sw: 2 }),
   speaker: () => svg('<path d="M4 9.5h3.2L12 5.5v13l-4.8-4H4Z"/><path d="M15.5 9a4.2 4.2 0 0 1 0 6M18.2 6.5a7.8 7.8 0 0 1 0 11"/>', { sw: 1.8 }),
+  // = SF Symbols arrow.triangle.2.circlepath：设置里「恢复后重新连接」那一行
+  reconnect: () => svg('<path d="M4.5 12a7.5 7.5 0 0 1 12.8-5.3M19.5 12a7.5 7.5 0 0 1-12.8 5.3"/><path d="M17.6 3.2v3.9h-3.9M6.4 20.8v-3.9h3.9"/>', { sw: 1.8 }),
+  // = SF Symbols 的 phone.fill（设置里「通话和 Siri 使用车机」那一行）
+  phoneCall: () => svg('<path d="M6.6 3.8 9 3.4l1.7 4.2-1.9 1.5a11 11 0 0 0 6.1 6.1l1.5-1.9 4.2 1.7-.4 2.4a2.6 2.6 0 0 1-2.6 2.2C10.3 19.6 4.4 13.7 4.4 6.4a2.6 2.6 0 0 1 2.2-2.6Z" style="fill:currentColor"/>', { sw: 1.4 }),
+  // = SF Symbols location.fill：设置里「投屏期间使用定位」那一行
+  location: () => svg('<path d="M20 4 3.5 11.2l7.2 2.1 2.1 7.2L20 4Z" style="fill:currentColor"/>', { sw: 1.6 }),
   mic: () => svg('<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21M8.5 21h7"/><path d="M4 4l16 16"/>', { sw: 1.8 }),
 };
 const SB = {
@@ -2980,8 +3042,9 @@ const defaultWorld = () => ({
   // 带着蓝牙）。认得出时车机表里亮的是它自己那一行；认不出（没经蓝牙连成过）时算在上次用的那一台名下
   bt: 'unknown', bleCar: null, bleNamed: true, bleKnown: false, blePairs: false, bleOutcome: 'ok',
   // 这个 App 的定位权限（= LocationAccess）：'undetermined' 没问过 / 'whenInUse' 使用 App 期间 / 'denied' 不许用 / 'always' 始终。
-  // 只有实验功能「通话期间的处理」的「通话时使用定位」用它：不是「始终」时那一档不生效，那一行要说出来
-  location: 'undetermined',
+  // 只有设置里的「投屏期间使用定位」用它：开着而没权限（没问过、不许用）时那一项不生效，那一组要说出来。那一项默认
+  // 开着，头一次开投时系统会问；原型里弹不出系统的询问，平常就当成已经给过「使用 App 期间」，没问过、不许用的两种用预设看
+  location: 'whenInUse',
   // carNowhere：车机这一回哪里都没露面（人不在车旁边、车机没开）——带着存着的热点请系统去连，等满时限也连不上，蓝牙里也听不到
   carNowhere: false,
   // deleteFails：「删除此车机」没删干净（系统钥匙串删不掉它的热点密码，少见；= CastController.deleteCar 给假）
@@ -2998,38 +3061,32 @@ const defaultWorld = () => ({
   },
 });
 // = CastSettings 的默认值（帧率上限默认 60）
-const defaultSettings = () => ({ resolution: 'automatic', maxFrameRate: 60, preferredSource: null, sendsAudio: true, interfaceSize: null, showsPreview: true, experiments: {} });
+const defaultSettings = () => ({ resolution: 'automatic', maxFrameRate: 60, preferredSource: null, sendsAudio: true, interfaceSize: null, showsPreview: true, locationWhileCasting: true, reconnectsAfterResume: true, voiceThroughCar: true, experiments: {} });
 /// = Experiments.all（Sources/AppCore/Experiments.swift）：做完了、真机还没验过的功能，一项一个开关或者几档里选一档。
 /// 次序照表；用户没拨过的是默认（开关关着，标了 defaultOn 的那一项开着；几选一是头一档），存档里只记和默认不一样的（= ExperimentChoices）
 const EXPERIMENTS = [
   { id: 'videoBackpressure', effect: 'nextCast' }, { id: 'quietWhenSilent', effect: 'nextCast' }, { id: 'cornerMasks', effect: 'nextCast' },
   { id: 'audioFeedbackV2', effect: 'nextCast' }, { id: 'ignoreActivation', effect: 'nextCast', defaultOn: true },
-  { id: 'siriCarMic', effect: 'nextCast' },
+  { id: 'carBluetoothAddress', effect: 'nextCast' }, { id: 'silenceThroughCalls', effect: 'nextCast' },
   { id: 'wifiChannel', effect: 'nextCast', choices: ['ch36', 'ch149', 'ch153', 'ch157', 'ch161'] },
-  { id: 'callFreeze', effect: 'nextCast', choices: ['off', 'rebuild', 'location'] },
 ];
 /// 这一个开关现在开着吗（= ExperimentChoices.isOn）：存着 on / off 的照存着的；没存的按默认
 const experimentOn = (x, chosen) => (chosen[x.id] === 'on' ? true : chosen[x.id] === 'off' ? false : !!x.defaultOn);
-/// 这一项此刻用不用得了（= CastPresentation.experimentRows 里置灰的那一种）：「Siri 使用车机麦克风」靠投屏的声音，
-/// 「投屏时传输声音」关着时用不了
-const experimentEnabled = (x, settings) => !(x.id === 'siriCarMic' && !settings.sendsAudio);
+/// 这一项此刻为什么用不了（= CastPresentation.whyUnavailable）；用得了为 null。「向手机报告车机蓝牙地址」有两个前提：
+/// 「投屏时传输声音」开着（关着的那一遍声音靠的就是车机蓝牙），「通话和 Siri 使用车机」开着（报了地址，电话交到车载
+/// 会话里，得有人转它的声音）。两样都关着时说前一样
+const experimentBlockedBy = (x, settings) => (x.id !== 'carBluetoothAddress' ? null
+  : !settings.sendsAudio ? 'audio' : settings.voiceThroughCar === false ? 'voice' : null);
+const experimentEnabled = (x, settings) => experimentBlockedBy(x, settings) == null;
 /// = CastPresentation.experimentRows：那一组该画哪几行、各是什么样。说明后面接着「拨了之后几时算数」那一句；用不了的那一项
 /// 说明整句换成为什么用不了，开关照存着的值画、灰着、拨不动
-///
-/// 「通话期间的处理」选着「通话时使用定位」而定位权限（app.world.location）不是「始终」：那一档不生效（系统只许
-/// 「始终」的 App 在后台新开定位），说明整句换成为什么不生效、去哪里改，并带上去处 action——没问过的是去问
-/// （request-location），别的去系统设置（open-settings-location）。不知道权限（null）的照平常画
 function experimentRowsB(app, L) {
-  const E = L.experiments, st = app.snap.settings, chosen = st.experiments ?? {}, access = app.world?.location ?? null;
+  const E = L.experiments, st = app.snap.settings, chosen = st.experiments ?? {};
   return EXPERIMENTS.map((x) => {
-    const enabled = experimentEnabled(x, st);
-    const selected = x.choices ? chosen[x.id] ?? x.choices[0] : null;
-    const lacksLocation = x.id === 'callFreeze' && selected === 'location' && access != null && access !== 'always';
+    const blocked = experimentBlockedBy(x, st), enabled = blocked == null;
     return { id: x.id, title: E.titles[x.id] ?? x.id, enabled,
-      note: lacksLocation ? E.locationAccess[access]
-        : enabled || !E.disabled?.[x.id] ? sentencesB([E.notes[x.id], E.effects[x.effect]].filter(Boolean)) : E.disabled[x.id](L),
-      action: lacksLocation ? (access === 'undetermined' ? { act: 'request-location', title: E.allowLocation } : { act: 'open-settings-location', title: L.openSettings }) : null,
-      ...(x.choices ? { options: x.choices.map((o) => ({ id: o, label: E.options[x.id]?.[o] ?? o })), selected } : { on: experimentOn(x, chosen) }) };
+      note: enabled ? sentencesB([E.notes[x.id], E.effects[x.effect]].filter(Boolean)) : E.blocked[blocked](L),
+      ...(x.choices ? { options: x.choices.map((o) => ({ id: o, label: E.options[x.id]?.[o] ?? o })), selected: chosen[x.id] ?? x.choices[0] } : { on: experimentOn(x, chosen) }) };
   });
 }
 /// 收声音的接收端：亿连、车机浏览器（页面上点一下才放）。CarLife 的宿把声音帧丢掉。
@@ -3514,7 +3571,7 @@ class Proto {
       // （1 MiB），原型里它的积压也照毫秒编，就不给线
       backlogClearsAtMs: sink === 'easyconn.reverse' ? 500 : null,
     };
-    const lanes = ss.audio === 'playing' ? [{ lane: 0, khz: 48, flowing: true, level: w.statsLevel ?? 'audible' }] : [];
+    const lanes = ss.audio === 'playing' ? w.statsLanes ?? [{ lane: 0, khz: 48, flowing: true, level: w.statsLevel ?? 'audible' }] : [];
     return { video: f ? { bps: t.bitsPerSecond, fps: t.framesPerSecond, width: f.width, height: f.height } : null, transport,
       audio: { state: ss.audio, lanes, microphone: w.statsMic ?? null }, viewers: sink === 'browser.receiver' ? w.viewers : null };
   }
@@ -4015,10 +4072,24 @@ class Proto {
     if (!st) return;
     if (!this.snap.session || this.ui.previewMode !== 'live') { this.stageClose(); return; }
     if (!this.canOperatePreview()) {
+      st.dock = null;
       if (st.mode === 'operate') {
         this.stageSelect('watch');
         st.interrupted = true;
+        st.updateHint = 'pending';
+      } else if (st.updateHint === 'visible') {
+        this.cancelOwner('stage');
+        st.updateHint = 'pending';
       }
+    } else if (st.updateHint === 'pending' && this.hasStagePicture()) {
+      // 和 App 一样，从本地第一幅新画面开始算。只撤提示，不替用户恢复操作。
+      st.updateHint = 'visible';
+      this.later(2000, () => {
+        if (this.ui.stage === st && st.updateHint === 'visible') {
+          st.updateHint = null;
+          this.emit();
+        }
+      }, 'stage');
     }
   }
   /// 点「操作」：整屏打开，直接就是「操作」；预览没在播的先播起来。方向留着上一次选的（头一次是横屏）
@@ -4030,15 +4101,17 @@ class Proto {
   }
   stageSelect(mode) {
     const st = this.ui.stage;
-    if (!st || st.mode === mode || (mode === 'operate' && !this.hasStagePicture())) return;
+    if (!st || (mode === 'operate' && !this.hasStagePicture())) return;
+    if (st.mode === mode && st.updateHint !== 'visible') return;
     if (st.mode === 'operate') this.stageRelease();
     if (mode === 'operate') { this.ui.touches?.dead.clear(); st.interrupted = false; }
-    st.mode = mode; st.blocked = false; this.cancelOwner('stage');
+    st.mode = mode; st.blocked = false; st.updateHint = null; this.cancelOwner('stage');
   }
   stageRotate() {
     const st = this.ui.stage;
     if (!st) return;
     if (st.mode === 'operate') this.stageRelease();
+    st.dock = null;
     this.ui.stageOrient = (this.ui.stageOrient ?? 'landscape') === 'landscape' ? 'portrait' : 'landscape';
   }
   /// 收起：点了「完成」、预览停了、这一次投屏收场了。预览接着显示（停不停由别处定）
@@ -4060,6 +4133,7 @@ class Proto {
       if (t.down.has(id) || t.dead.has(id)) return 'ignored';
       if (this.world.carTouching) {
         this.stageSelect('watch');
+        st.dock = null;
         t.dead.add(id); st.blocked = true;
         this.later(2000, () => { if (this.ui.stage) { this.ui.stage.blocked = false; this.emit(); } }, 'stage');
         this.emit();
@@ -4409,9 +4483,6 @@ class Proto {
       case 'open-settings-app': this.world.permission = true; this.foreground(); this.toast(L.toastGranted); break;
       // 「蓝牙　未允许使用 ›」那一行（蓝牙没允许时在车机那一页页顶、「设置」页最上面）：原型里当作用户去系统设置里允许了、回到 App
       case 'open-settings-bluetooth': this.world.bt = 'allowed'; this.foreground(); this.toast(L.toastBluetoothAllowed); break;
-      // 「通话时使用定位」缺定位权限时那一页上的按钮（= ExperimentRow.Action）。真机上一个弹系统的定位权限询问（先
-      // 「使用 App 期间」、答应了接着问「始终」），一个去系统设置里这个 App 的那一页；原型里都当成用户给了「始终」
-      case 'request-location': case 'open-settings-location': this.world.location = 'always'; break;
       case 'search-again': this.startDiscovery(); break;
       case 'retry': {
         const t = this.retryTarget();
@@ -4471,6 +4542,16 @@ class Proto {
         break;
       }
       case 'toggle-audio': this.updateSettings({ ...s.settings, sendsAudio: !s.settings.sendsAudio }); break;
+      // 「投屏期间使用定位」（= CastViewModel.setLocationWhileCasting）：对下一次投屏生效。真机上开的那一下弹系统的定位权限
+      // 询问；原型里弹不出来，权限留在原样（没问过的那一组跟着说「尚未允许」、给按钮）
+      case 'toggle-location': this.updateSettings({ ...s.settings, locationWhileCasting: !s.settings.locationWhileCasting }); break;
+      // 「恢复后重新连接」（= CastViewModel.setReconnectsAfterResume）：对下一次投屏生效；「投屏时传输声音」关着时拨不动
+      case 'toggle-reconnect': if (s.settings.sendsAudio) this.updateSettings({ ...s.settings, reconnectsAfterResume: s.settings.reconnectsAfterResume === false }); break;
+      // 「通话和 Siri 使用车机」（= CastViewModel.setVoiceThroughCar）：对下一次投屏生效；「投屏时传输声音」关着时拨不动
+      case 'toggle-voice': if (s.settings.sendsAudio) this.updateSettings({ ...s.settings, voiceThroughCar: s.settings.voiceThroughCar === false }); break;
+      // 那一组里的按钮（= LocationSettingRow.Action）。真机上一个弹系统的定位权限询问，一个去系统设置里这个 App 的那一页；
+      // 原型里都当成用户给了「使用 App 期间」
+      case 'request-location': case 'open-settings-location': this.world.location = 'whenInUse'; break;
       // 预览那一块：占位 → 显示 → 暂停 → 显示
       // 卡里：紧跟着「开始投屏」点到的那一下不当真（= CastViewModel.ignoresPreviewTap）——竖放时点开始那一下卡展开，按钮原来的位置
       // 换成了预览的占位，连点的第二下落在占位上，不该把预览点播起来；和紧跟着点到的「停止投屏」同一条规矩
@@ -4484,6 +4565,9 @@ class Proto {
         if (ui.startTappedAt == null || this.vt - ui.startTappedAt >= 1000) this.stageOpen();
         break;
       case 'stage-mode': this.stageSelect(data.id); break;
+      case 'stage-grip':
+        if (ui.stage) ui.stage.dock = toggleCapsule(stageLayout(this));
+        break;
       case 'stage-rotate': this.stageRotate(); break;
       case 'stage-done': this.stageClose(); break;
       // 「首页显示投屏画面」（= CastSettings.showsPreview）：当场生效
@@ -4803,6 +4887,12 @@ class Proto {
       case 'cars-new-while-casting': stream(10); this.ui.castStack = []; this.setCarOnline('family', true); this.advance(800); break;
       case 'settings-audio-off': stream(3); this.stopCasting(); this.updateSettings({ ...this.snap.settings, sendsAudio: false }); this.ui.tab = 'settings'; break;
       case 'settings': stream(3); this.stopCasting(); this.ui.tab = 'settings'; break;
+      // 设置里「投屏期间使用定位」开着（默认）而没有定位权限：settings-location-on 还没问过（按钮是「允许使用定位」），
+      // settings-location-denied 不许用（按钮是「前往设置」）
+      case 'settings-location-on': case 'settings-location-denied':
+        stream(3); this.stopCasting();
+        w.location = name === 'settings-location-denied' ? 'denied' : 'undetermined';
+        this.updateSettings({ ...this.snap.settings, locationWhileCasting: true }); this.ui.tab = 'settings'; break;
       case 'car-away': stream(5); this.setCarAway(true); this.ui.castStack = ['session']; break;
       // 屏幕 DPI：每台接收端一项，默认自动。车机的像素是出过画面时记下的（= ReceiverMemory）：
       // 我的车 1904×672（自动 135）；车机浏览器 1920×1080（自动 202）；「没投过」那一种不记
@@ -4834,7 +4924,11 @@ class Proto {
       case 'preview-first-cast': discoverCars(); castHeadUnit(); this.advance(200); this.ui.castStack = []; break;
       case 'preview-off': stream(14); this.updateSettings({ ...this.snap.settings, showsPreview: false }); this.ui.castStack = []; break;
       // 在预览上操作车载界面：点卡片下方的「全屏操作」之后
+      case 'preview-operate-16x9': case 'preview-operate-2x1':
       case 'preview-operate': case 'preview-operate-portrait': case 'preview-operate-watch': case 'preview-operate-blocked':
+        // 让首次协商、按车记住的尺寸和后续重连都读同一台模拟车。
+        if (name === 'preview-operate-16x9') car.size = [1920, 1080];
+        if (name === 'preview-operate-2x1') car.size = [1920, 960];
         stream(13); this.ui.castStack = []; this.stageOpen(); this.advance(1000);
         if (name === 'preview-operate-portrait') this.stageRotate();
         if (name === 'preview-operate-watch') this.stageSelect('watch');
@@ -4844,6 +4938,10 @@ class Proto {
         break;
       case 'stats-behind': w.statsDropped = 85; w.statsBacklogMs = 420; stream(14); this.ui.castStack = []; break;
       case 'stats-mic': w.statsMic = 16; stream(14); this.ui.castStack = []; break;
+      case 'stats-lanes':
+        w.statsLanes = [44.1, 16, 48].map((khz, lane) => ({ lane, khz, flowing: true, level: 'audible' }));
+        w.statsMic = { khz: 16, level: 'audible', delivery: 'written' };
+        stream(14); this.ui.castStack = []; break;
       // 车机报告它没有麦克风（= LiveStats.Audio.microphone == .receiverHasNone）
       case 'stats-mic-none': w.statsMic = 'none'; stream(14); this.ui.castStack = []; break;
       case 'dpi-browser': {
@@ -4901,16 +4999,10 @@ class Proto {
       case 'recent-casts': case 'cast-detail':
         stream(3); this.stopCasting(); this.ui.detailFor = this.snap.receivers.rows.find((r) => r.peer.identity === 'HU-0001')?.id ?? null;
         this.ui.castStack = name === 'recent-casts' ? ['session', 'recent-casts'] : ['session', 'recent-casts', 'cast-detail']; this.ui.castDetail = 0; break;
-      // 「实验功能」那一页；experiments-audio-off：「投屏时传输声音」关着，靠投屏声音的那一项（Siri 使用车机麦克风）置灰
-      // experiments-location-when-in-use：「通话期间的处理」选着「通话时使用定位」，定位权限只有「使用 App 期间」——那一档
-      // 不生效，那一行说出来，点进去有「前往设置」
-      case 'experiments': case 'experiments-audio-off': case 'experiments-location-when-in-use':
+      // 「实验功能」那一页；experiments-audio-off：「投屏时传输声音」关着，靠投屏声音的那一项（向手机报告车机蓝牙地址）置灰
+      case 'experiments': case 'experiments-audio-off':
         stream(3); this.stopCasting();
         if (name === 'experiments-audio-off') this.updateSettings({ ...this.snap.settings, sendsAudio: false });
-        if (name === 'experiments-location-when-in-use') {
-          w.location = 'whenInUse';
-          this.updateSettings({ ...this.snap.settings, experiments: { ...(this.snap.settings.experiments ?? {}), callFreeze: 'location' } });
-        }
         this.ui.tab = 'settings'; this.ui.settingsStack = ['experiments']; break;
       case 'manual-error':
         discoverCars();
@@ -5090,6 +5182,27 @@ function audioSettingB(app) {
   const active = app.snap.session && app.active ? !!app.active.carriesAudio : null;
   return { pending: active != null && active !== app.snap.settings.sendsAudio };
 }
+/// = CastPresentation.locationSetting(_ settings:access:)：「投屏期间使用定位」对下一次投屏生效。开着而没有定位权限
+/// （app.world.location 是没问过、不许用）时这一项不生效：多一句提醒 warning 和去处 action——没问过的去问
+/// （request-location），不许用的去系统设置（open-settings-location）。关着的、有权限的、不知道权限（null）的照平常画
+function locationSettingB(app, L) {
+  const on = !!app.snap.settings.locationWhileCasting, access = app.world?.location ?? null;
+  const warning = on && access != null ? L.location.access[access] ?? null : null;
+  return { on, warning,
+    action: warning ? (access === 'undetermined' ? { act: 'request-location', title: L.location.allow } : { act: 'open-settings-location', title: L.openSettings }) : null };
+}
+/// = CastPresentation.reconnectSetting(_ snapshot:)：「恢复后重新连接」对下一次投屏生效。「投屏时传输声音」关着时用不上
+/// （声音不经投屏走，没有恢复后声音断续这回事）：置灰，开关照存着的值画，页脚换成原因
+function reconnectSettingB(app, L) {
+  const st = app.snap.settings, enabled = !!st.sendsAudio;
+  return { on: st.reconnectsAfterResume !== false, enabled, footer: enabled ? L.reconnect.footer : L.reconnect.needsAudio(L) };
+}
+/// = CastPresentation.voiceSetting(_ snapshot:)：「通话和 Siri 使用车机」对下一次投屏生效。「投屏时传输声音」关着时用不上
+/// （声音不经投屏走）：置灰，开关照存着的值画，页脚换成原因
+function voiceSettingB(app, L) {
+  const st = app.snap.settings, enabled = !!st.sendsAudio;
+  return { on: st.voiceThroughCar !== false, enabled, footer: enabled ? L.voice.footer : L.voice.needsAudio(L) };
+}
 function settingsPageV2(app, L, lang) {
   const st = app.snap.settings;
   let h = '';
@@ -5110,6 +5223,22 @@ function settingsPageV2(app, L, lang) {
   const audioRow = switchRow('var(--red)', ICON.speaker(), L.sendsAudio, st.sendsAudio, 'toggle-audio');
   const audioFooter = [L.audioFooter, audioSettingB(app).pending ? L.audioPending : null].filter(Boolean).join(lang === 'zh' ? '' : ' ');
   h += group(L.audioSection, audioRow, esc(audioFooter), 'audio-setting-group');
+  // = SettingsView.audioSection 里的第二组：「通话和 Siri 使用车机」，一个开关、一句页脚；置灰时标题和开关都淡下去、拨不动
+  const voice = voiceSettingB(app, L);
+  h += group(null, `<div class="row has-tile${voice.enabled ? '' : ' experiment-off'}"><span class="tile" style="--tile:var(--red)">${ICON.phoneCall()}</span><span class="rt"><span class="t one">${esc(L.voice.title)}</span></span>` +
+    `<button class="switch ${voice.on ? 'on' : ''}" role="switch" aria-checked="${voice.on}" aria-label="${esc(L.voice.title)}" data-act="toggle-voice"${voice.enabled ? '' : ' disabled'}><i></i></button></div>`,
+    esc(voice.footer), 'voice-setting-group');
+  // = SettingsView.locationSection：一个开关；开着而没有定位权限时开关下面多一个按钮（去问权限 / 去系统设置），页脚上面
+  // 多一句提醒的颜色的话
+  const loc = locationSettingB(app, L);
+  h += group(null, switchRow('var(--tint)', ICON.location(), L.location.title, loc.on, 'toggle-location') +
+    (loc.action ? row({ act: loc.action.act, title: `<span class="tint">${esc(loc.action.title)}</span>`, cls: 'location-action' }) : ''),
+    (loc.warning ? `<span class="warn-text">${esc(loc.warning)}</span>` : '') + esc(L.location.footer), 'location-setting-group');
+  // = SettingsView.backgroundSections 里的第二组：一个开关、一句页脚；置灰时标题和开关都淡下去、拨不动
+  const rec = reconnectSettingB(app, L);
+  h += group(null, `<div class="row has-tile${rec.enabled ? '' : ' experiment-off'}"><span class="tile" style="--tile:var(--tint)">${ICON.reconnect()}</span><span class="rt"><span class="t one">${esc(L.reconnect.title)}</span></span>` +
+    `<button class="switch ${rec.on ? 'on' : ''}" role="switch" aria-checked="${rec.on}" aria-label="${esc(L.reconnect.title)}" data-act="toggle-reconnect"${rec.enabled ? '' : ' disabled'}><i></i></button></div>`,
+    esc(rec.footer), 'reconnect-setting-group');
   // = SettingsView.shortcutsSection：一行「快捷指令」，点进去是建自动化的步骤；下面一句说明。没有开关
   h += group(null, row({ act: 'push', data: { id: 'shortcuts' }, tile: 'var(--indigo)', icon: ICON.layers(), title: esc(L.shortcuts.title), chevron: true }),
     esc(L.shortcuts.entryFooter), 'shortcuts-entry');
@@ -5775,6 +5904,10 @@ const deckGlyphs = {
   fullscreen: 'M9 3H4q-1 0-1 1v5M15 3h5q1 0 1 1v5M3 15v5q0 1 1 1h5M15 21h5q1 0 1-1v-5',
   play: 'M7 4.5v15l12-7.5Z',
   speaker: 'M3 9H7L12 5v14l-5-4H3ZM16 8.2a5.5 5.5 0 0 1 0 7.6M19 5.3a9.4 9.4 0 0 1 0 13.4',
+  main: 'M10 2.5 20 6v4l-7-2.5v10.2c0 4.9-9.5 6.3-9.5 1.1 0-2.9 3.6-4.5 6.5-4.1Z',
+  mainHigh: 'M7.5 5 22 2v13.5c0 4.8-8.4 5.5-8.4 1.2 0-2.6 2.8-4.1 5.6-3.8V6.5l-9 1.9v9.7c0 4.8-8.4 5.6-8.4 1.3 0-2.7 2.9-4.2 5.7-3.9Z',
+  alternate: 'M7 3h10q5 0 5 5v5q0 5-5 5h-6l-5 3.5V18q-4-.7-4-5V8q0-5 5-5ZM8 9v3m4-5v7m4-5v3',
+  micSlash: 'M9 5a3 3 0 0 1 6 .5V10M9 9v1.8a3 3 0 0 0 4.6 2.6M5 11a7 7 0 0 0 12 4.9M19 11q0 1.3-.5 2.5M12 18v3M9 21h6M3 3l18 18',
   end: 'M21.5 12a9.5 9.5 0 1 1-19 0 9.5 9.5 0 1 1 19 0',
   pause: 'M8.5 5v14M15.5 5v14',
   car: 'M4 11l2.2-5a2.8 2.8 0 0 1 2.4-1.5h6.8A2.8 2.8 0 0 1 18 6l2 5M3 16v3.4q0 .8.8.8h1.6q.8 0 .8-.8V18m11.6 0v1.4q0 .8.8.8h1.6q.8 0 .8-.8V16M3 11l-1.6-1.5M21 11l1.6-1.5M5.5 10.5h13Q22 10.5 22 14v2q0 2-2 2H4q-2 0-2-2v-2q0-3.5 3.5-3.5ZM5.6 14h2M16.5 14h2',
@@ -5912,8 +6045,6 @@ const previewPictureB = (() => {
     </linearGradient>
     <linearGradient id="dusk" x1="0" y1="0" x2=".35" y2="1"><stop stop-color="#7ea9eb"/><stop offset=".6" stop-color="#f7cc9c"/><stop offset="1" stop-color="#2d617b"/></linearGradient>
     <filter id="shade" x="-35%" y="-30%" width="170%" height="175%" color-interpolation-filters="sRGB"><feDropShadow dx="0" dy="14" stdDeviation="14" flood-color="#213961" flood-opacity=".14"/><feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#1b3459" flood-opacity=".09"/></filter>
-    <clipPath id="dashMask"><rect width="850" height="300" rx="20"/></clipPath>
-    <clipPath id="navArea"><rect x="65" y="9" width="531" height="282" rx="15"/></clipPath>
     <clipPath id="cover"><rect width="66" height="66" rx="9"/></clipPath>`;
   const mountain = `<g clip-path="url(#cover)">
     <rect width="66" height="66" fill="url(#dusk)"/><circle cx="46" cy="20" r="9" fill="#fff3c5"/>
@@ -5921,7 +6052,9 @@ const previewPictureB = (() => {
     <path d="M0 50 24 39 38 44 66 16V66H0Z" fill="#36516e"/>
     <path d="M0 45 35 59 66 35V66H0Z" fill="#102e50"/><path d="M18 66 42 52 35 59 29 66" fill="#a1d4e9"/>
   </g>`;
-  function map(x,y,w,night=false,{musicPaused=false,metres=300}={}) {
+  function map(w,night,{musicPaused,metres}) {
+    // 示意车机也按协商比例排版：窄屏少显示一些街道，图标和文字保持原比例。
+    const card = Math.min(236,w*.305), k = card/236, mapWidth = w-card-83;
     const ink=night?'#f3f7fb':'#162439', sub=night?'#abbcce':'#68778a', white=night?'#263447':'#fff';
     const road=night?'#4c5c70':'#fff', outline=night?'#283649':'#d7dfdf', base=night?'#1f2d41':'#ebf0ef';
     const streets=[
@@ -5933,10 +6066,11 @@ const previewPictureB = (() => {
       'M595 177 546 165 476 179 358 259 211 277 99 279','M568 -20 557 72 610 184'
     ];
     const mainRoads=['M53 58 207 152 287 190 457 172 626 122','M218 331 265 238 318 191 309 105 357 70 382 -15','M87 318 158 206 318 191 385 163 474 96 634 83'];
-    return `<g transform="translate(${x} ${y}) scale(${w/850})" clip-path="url(#dashMask)">
-      <rect width="850" height="300" fill="${night?'#090f1b':'#112039'}"/>
+    return `<g><clipPath id="navArea"><rect x="65" y="9" width="${mapWidth}" height="282" rx="15"/></clipPath>
+      <rect width="${w}" height="300" fill="${night?'#090f1b':'#112039'}"/>
       <g clip-path="url(#navArea)">
-        <rect x="65" width="531" height="300" fill="${base}"/>
+        <rect x="65" width="${mapWidth}" height="300" fill="${base}"/>
+        <g transform="translate(${(mapWidth-531)/2} 0)">
         <path d="M376 0 440 0 420 58 361 56Z M313 240 359 253 337 311 292 298Z M70 132 137 116 128 175 83 184Z M515 188 592 206 595 252 554 246Z M178 202 219 196 230 235 168 236Z" fill="${night?'#255052':'#bce5c4'}"/>
         <path d="M482 -18C436 49 469 93 493 141S584 204 504 312" fill="none" stroke="${night?'#17436f':'#a8d9fb'}" stroke-width="35"/>
         <g stroke-linejoin="round" fill="none">
@@ -5947,37 +6081,43 @@ const previewPictureB = (() => {
           <path d="M226 311 265 238 318 191 385 163 474 96 634 83" stroke="#4391ff" stroke-width="9"/>
         </g>
         <g font-size="12" fill="${sub}" font-weight="500">
-          <text x="339" y="99" transform="rotate(-7 339 99)">松林路</text><text x="139" y="162" transform="rotate(-12 139 162)">临江路</text>
-          <text x="401" y="257">滨江公园</text><text x="525" y="148">江畔</text>
+          <text x="339" y="126" transform="rotate(-7 339 126)">松林路</text>
+          <text x="${Math.max(139,355-mapWidth/2)}" y="162">临江路</text>
+          <text x="401" y="257">滨江公园</text>${mapWidth > 460 ? '<text x="525" y="148">江畔</text>' : ''}
         </g>
         <g transform="translate(318 192)"><circle r="29" fill="#1878ff" opacity=".19"/><circle r="21" fill="#fff"/>
           <path d="M0-16 13 12 0 6-13 12Z" transform="rotate(49)" fill="#1678ff"/>
         </g>
-        <g transform="translate(79 22)">
+        </g>
+        <g transform="translate(79 22) scale(${Math.min(1,(mapWidth-94)/215)})">
           <rect width="215" height="91" rx="14" fill="#09754e"/>
           <path d="M29 67V39Q29 31 38 31H61M47 18 61 31 47 44" stroke="#fff" stroke-width="8" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
           <text x="81" y="39" font-size="29" font-weight="700" fill="#fff">${metres}<tspan font-size="19"> 米</tspan></text>
           <text x="81" y="68" font-size="17" font-weight="500" fill="#e1fff2">右转进入江滨路</text>
         </g>
-        <g transform="translate(533 22)" fill="${white}">
+        <g transform="translate(${mapWidth+2} 22)" fill="${white}">
           <rect width="47" height="90" rx="19"/><path d="M13 23H34M23.5 13V34M13 66H34" stroke="${ink}" stroke-width="3.3" stroke-linecap="round"/>
           <path d="M7 45h33" stroke="${sub}" opacity=".3"/>
         </g>
-        <g transform="translate(79 223)"><rect width="129" height="54" rx="15" fill="${white}"/>
+        <g transform="translate(79 ${k<1 ? 232 : 223}) scale(${k<1 ? .84 : 1})"><rect width="129" height="54" rx="15" fill="${white}"/>
         <text x="64" y="23" font-size="18" font-weight="700" text-anchor="middle" fill="${ink}">10:08 到达</text>
         <text x="64" y="43" font-size="13" text-anchor="middle" fill="${sub}">27 分钟 · 16 公里</text></g>
       </g>
-      <g transform="translate(605 9)">
-        <rect width="236" height="110" rx="15" fill="${white}"/>
+      <g transform="translate(${w-card-9} 9)">
+        <rect width="${card}" height="110" rx="15" fill="${white}"/>
+        <g transform="translate(0 ${55*(1-k)}) scale(${k})">
         <circle cx="40" cy="54" r="23" fill="#197afd"/>
         <path d="M29 50 40 40 51 50V65H44V54H36V65H29Z" fill="#fff"/>
         <text x="78" y="46" fill="${ink}" font-size="21" font-weight="700">家</text>
         <text x="78" y="77" fill="${sub}" font-size="17">剩余 16 公里</text>
-        <rect y="119" width="236" height="163" rx="15" fill="${white}"/>
+        </g>
+        <rect y="119" width="${card}" height="163" rx="15" fill="${white}"/>
+        <g transform="translate(0 ${180*(1-k)}) scale(${k})">
         <g transform="translate(17 136)">${mountain}</g>
         <text x="97" y="161" fill="${ink}" font-size="20" font-weight="700">向山海</text>
         <text x="97" y="188" fill="${sub}" font-size="16">${musicPaused?'已暂停':'旅途歌单'}</text>
-        <g fill="${ink}" transform="translate(0 241)">
+        </g>
+        <g fill="${ink}" transform="translate(0 241) scale(${k})">
           <path d="M40 0 55-11V11ZM55 0 70-11V11Z"/>
           ${musicPaused?'<path d="M108-15V15L132 0Z"/>':'<rect x="105" y="-13" width="9" height="26" rx="2"/><rect x="121" y="-13" width="9" height="26" rx="2"/>'}
           <path d="M196 0 181-11V11ZM181 0 166-11V11Z"/>
@@ -5995,12 +6135,13 @@ const previewPictureB = (() => {
       </g></g>`;
   }
   const images = new Map();
-  return (app, dark = prefs.theme === 'dark') => {
+  return (app, ratio = 850/300) => {
+    const dark = prefs.theme === 'dark', w = Math.max(480, ratio*300);
     const musicPaused = !!app.ui.musicPaused, metres = app.snap.session?.reconnects ? 200 : 300;
-    const key = [dark, musicPaused, metres].join(':');
+    const key = [dark, musicPaused, metres, w].join(':');
     if (!images.has(key)) {
-      const image = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 850 300" font-family="Helvetica Neue,Arial,PingFang SC,Noto Sans CJK SC,sans-serif"><defs>' +
-        defs + '</defs>' + map(0, 0, 850, dark, { musicPaused, metres }) + '</svg>';
+      const image = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${w} 300" font-family="Helvetica Neue,Arial,PingFang SC,Noto Sans CJK SC,sans-serif"><defs>` +
+        defs + '</defs>' + map(w, dark, { musicPaused, metres }) + '</svg>';
       images.set(key, 'data:image/svg+xml;charset=UTF-8,' + encodeURIComponent(image));
     }
     return '<img class="cp" alt="" draggable="false" src="' + images.get(key) + '">';
@@ -6028,7 +6169,7 @@ function previewB(app, L, x, inner = false) {
   const label = ss.carAway ? L.carAway.detail : !available ? P.restoring
     : playing ? (fresh ? P.label : P.waiting) : mode === 'paused' ? P.stopped : P.off;
   const content = restoring ? `${deckIcon('cycle')}<strong class="preview-hint">${esc(P.restoringTitle)}</strong><small>${esc(P.suspended)}</small>`
-    : fresh ? fit(previewPictureB(app)) : `<span class="preview-icon">${deckIcon(playing ? 'cycle' : mode === 'paused' ? 'pause' : 'cast')}</span>` +
+    : fresh ? fit(previewPictureB(app, f ? f.width / f.height : size[0] / size[1])) : `<span class="preview-icon">${deckIcon(playing ? 'cycle' : mode === 'paused' ? 'pause' : 'cast')}</span>` +
     `<span class="preview-copy"><strong class="preview-hint">${esc(label)}</strong>${available && !playing ? `<small>${esc(P.continues)}</small>` : ''}</span>`;
   const toggle = `<button data-act="preview-tap" aria-description="${esc(restoring ? P.suspended : P.continues)}"${restoring || (!playing && !available) ? ' disabled' : ''}>` +
     `${playing ? (fresh || restoring ? deckIcon('pause', 3.5) : ICON.xmark()) : deckIcon('play')}${esc(title)}</button>`;
@@ -6036,56 +6177,88 @@ function previewB(app, L, x, inner = false) {
     `<div class="preview ${restoring ? 'restoring' : ss.carAway ? 'paused' : fresh ? 'live' : playing ? 'waiting' : mode}" role="img" aria-label="${esc(label)}" style="${ratio}">${content}</div>` +
     `<div class="preview-controls">${toggle}${full}</div></div>`);
 }
-/// 整屏操作（= PreviewOperationView）：横屏一排控件，竖屏把模式和旋转放在下沿，完成始终在右上。
-/// 下面是画面，按比例放、不拉伸，放不满的地方留黑。横放是把这一整块转 90°（用户多半开着方向锁，不靠转手机）：手机竖着拿时顺时针转，
-/// 画面的上边落在手机的右边；手机本来就横着时不用转。控件都在画面外面的黑边里，不盖画面；这一页里没有「停止投屏」、没有暂停。
-/// 「操作」时画面外面一圈蓝框，画面上的触摸送进车载界面；「观看」时轻点画面什么都不做
-function previewStageB(app, L) {
-  const st = app.ui.stage, ss = app.snap.session;
-  if (!st || !ss) return '';
-  // 画面的比例：谈成的格式；断了在重连时没有，用这一台记着的像素（= CastPreview）
-  const P = L.b.preview, f = ss.phase.format, [vw, vh] = f ? [f.width, f.height] : sizeOfB(app, sizeKeyB(ss.peer)) ?? [16, 9];
-  const orient = app.ui.stageOrient ?? 'landscape', iface = prefs.orient === 'landscape' ? 'landscape' : 'portrait';
-  const [bw, bh] = orient === 'landscape' ? [844, 390] : [390, 844];
-  // 要的方向和手机此刻的方向不一样才转：竖着拿要横屏，顺时针转 90°；横着拿要竖屏，转回去
-  const rot = orient === iface ? 0 : iface === 'portrait' ? 90 : -90;
-  // 让开灵动岛的那一边：横放时在左（另一边留一样宽，画面居中），竖放时在上（那里是状态栏）；底下让开横条。
-  // 上面那一排离屏边 / 状态栏再让开 8 点（= PreviewStageLayout.barMargin：系统在屏边上、状态栏那一条附近会吃掉点按）。
-  // 这一页整个在安全区里面——真机上竖放时那一排落在状态栏和摄像头那一条里、点不到，是 App 那一头
-  // 读到的安全区四边全是 0；这里画的一直是该有的样子
-  // 手机横着、要竖屏（整块逆时针转回去）：这时没有状态栏，这一页的上边落在界面的左边（灵动岛那一边，59）、底边落在
-  // 界面的右边（59）、左边落在界面底下（横条，21）——照样都让开
-  const back = rot === -90, lead = back ? 21 : 0;
-  const side = orient === 'landscape' ? 59 : 13, bottom = orient === 'landscape' ? 21 : back ? 59 : 34, top = orient === 'landscape' ? 0 : back ? 59 : 51;
-  const portrait = orient === 'portrait';
-  // 和 PreviewStageLayout.pictureRect 相同。蓝框留在视频外，不把提示和下操作栏算进触摸坐标。
-  const availW = bw - lead - side * 2 - (portrait ? 0 : 16);
-  const availH = bh - top - 64 - bottom - (portrait ? 54 + 34 + 24 + 32 : 7 + 11 + 22 + 14);
-  const scale = Math.min(availW / vw, availH / vh), pw = Math.round(vw * scale), ph = Math.round(vh * scale);
-  const name = displayName(ss.peer, L), fresh = app.hasStagePicture(), operating = st.mode === 'operate' && fresh;
+// PreviewStageLayout：把系统安全区一起转过来。先用满一条边，胶囊只使用剩下的空间或悬浮。
+function stageLayout(app) {
+  const ss = app.snap.session, f = ss.phase.format;
+  const [vw, vh] = f ? [f.width, f.height] : sizeOfB(app, sizeKeyB(ss.peer)) ?? [16, 9];
+  const portrait = app.ui.stageOrient === 'portrait', flat = prefs.orient === 'landscape';
+  const rot = flat ? (portrait ? -90 : 0) : (portrait ? 0 : 90);
+  const [bw, bh] = portrait ? [390,844] : [844,390];
+  const [left, top, right, bottom] = rot === 90 ? [59,0,810,390] : rot === -90 ? [21,59,390,785]
+    : portrait ? [0,59,390,810] : [59,0,785,369];
+  const width = right-left, height = bottom-top, scale = Math.min(width/vw, height/vh);
+  const pw = vw*scale, ph = vh*scale, spare = height-ph;
+  const rail = !portrait && width-pw >= 60;
+  const x = left + (rail && width-pw < 120 ? 0 : (width-pw)/2);
+  const y = top + (spare >= 56 ? Math.min(spare/2, spare-56) : spare/2);
+  const g = {bw, bh, portrait, rot, left, top, right, bottom, picture:{x,y,w:pw,h:ph}};
+  const floating = !portrait && !rail && bottom-y-ph < 56;
+  const cx = rail ? right - Math.min(36,(right-x-pw)/2) : (left+right)/2 + (floating ? 17 : 0);
+  const cy = rail ? (top+bottom)/2 : portrait && bottom-y-ph >= 56 ? Math.min(bottom-28,y+ph+58)
+    : bottom - (bottom-y-ph >= 56 ? 28 : 37);
+  const parked = app.ui.stage.dock;
+  g.dock = parked?.rot === rot ? parked : capsuleAt(g,cx,cy,rail,false);
+  return g;
+}
+function capsuleAt(g, cx, cy, rail, compact) {
+  const [w,h] = compact ? [rail ? 50 : 70,50] : rail ? [56,258] : [304,52];
+  const x = Math.min(g.right-w-2, Math.max(g.left+2,cx-w/2));
+  const y = Math.min(g.bottom-h-2, Math.max(g.top+2,cy-h/2));
+  return {x,y,w,h,rail,compact,rot:g.rot};
+}
+function toggleCapsule(g) {
+  const d = g.dock, cx = d.x+d.w/2, cy = d.y+d.h/2;
+  if (d.compact) return d.restore ?? capsuleAt(g,cx,cy,d.rail,false);
+  const overBottom = !g.portrait && cy > g.bottom*2/3 && d.y < g.picture.y+g.picture.h;
+  const inset = overBottom ? 49 : 42;
+  const compactX = d.rail ? cx : cx < (g.left+g.right)/2 ? g.left+inset : g.right-inset;
+  return {...capsuleAt(g,compactX,
+    overBottom ? g.bottom/3+12 : cy,d.rail,true),restore:d};
+}
+function movedCapsule(g, dx, dy, snap) {
+  const d = g.dock, p = capsuleAt(g,d.x+d.w/2+dx,d.y+d.h/2+dy,d.rail,d.compact);
+  const side = Math.min(p.x-g.left,g.right-p.x-p.w), end = Math.min(p.y-g.top,g.bottom-p.y-p.h);
+  if (!snap || Math.min(side,end)>24) return p;
+  const cx = p.x+p.w/2, cy = p.y+p.h/2;
+  return side < end ? capsuleAt(g,cx < (g.left+g.right)/2 ? g.left : g.right,cy,!g.portrait,d.compact)
+    : capsuleAt(g,cx,cy < (g.top+g.bottom)/2 ? g.top : g.bottom,false,d.compact);
+}
+const stageBox = d => `left:${d.x}px;top:${d.y}px;width:${d.w}px;height:${d.h}px`;
+function previewDockB(app, L) {
+  const st = app.ui.stage;
+  if (!st || !app.snap.session) return '';
+  const P = L.b.preview, {portrait,dock} = stageLayout(app);
+  const fresh = app.hasStagePicture(), operating = st.mode === 'operate' && fresh;
+  const eye = svg(EYE), hand = deckIcon('touch');
   const seg = ['watch', 'operate'].map((m) => {
     const selected = m === 'operate' ? operating : st.mode === 'watch';
-    return `<button role="tab" aria-selected="${selected}" class="${selected ? 'on' : ''}" data-act="stage-mode" data-id="${m}"` +
-      `${!fresh && m === 'operate' ? ' disabled' : ''}><span>${esc(P[m])}</span></button>`;
+    return `<button aria-pressed="${selected}" class="${selected ? 'on' : ''}" data-act="stage-mode" data-id="${m}"` +
+      `${!fresh && m === 'operate' ? ' disabled' : ''}>${m === 'watch' ? eye : hand}<span>${esc(P[m])}</span></button>`;
   }).join('');
-  const modes = `<span class="pstage-seg" role="tablist">${seg}</span>`;
-  const rotate = `<button class="pstage-btn" data-act="stage-rotate">${deckIcon('rotate')}${esc(portrait ? P.landscape : P.portrait)}</button>`;
-  const status = st.blocked ? P.priority : !app.canOperatePreview() && !ss.carAway ? L.short.reconnecting : sessionView(app, L, prefs.lang)?.title;
-  const bar = `<div class="pstage-bar"><span class="pstage-label"><span class="pstage-title${fresh ? '' : ' away'}"><i></i><span>${esc(name)}</span></span>` +
-    `<small>${esc(status ?? '')}</small></span>${portrait ? '' : modes}<span class="pstage-tools">${portrait ? '' : rotate}` +
-    `<button class="pstage-btn primary" data-act="stage-done">${esc(P.done)}</button></span></div>`;
-  const picture = fresh || st.interrupted ? previewPictureB(app, true) : '';
+  const dest = esc(portrait ? P.landscape : P.portrait);
+  const grip = dock.compact ? `<span class="compact-mode${operating ? '' : ' watch'}">${operating ? hand : eye}</span>${dock.rail ? '' : svg('<path d="m8 5 7 7-7 7"/>')}`
+    : `<span class="grip" aria-hidden="true">${'<i></i>'.repeat(6)}</span>`;
+  const handle = `<button data-act="stage-grip" aria-label="${esc(dock.compact ? P.expand : P.collapse)}" aria-expanded="${!dock.compact}" title="${esc(P.moveHint)}">${grip}</button>`;
+  const buttons = `${seg}<span class="separator"></span><button data-act="stage-rotate" aria-label="${dest}">${deckIcon('rotate')}<span>${dest}</span></button>` +
+    `<button data-act="stage-done" aria-description="${esc(P.exitHint)}">${deckIcon('check')}<span>${esc(P.done)}</span></button>`;
+  return `<div class="pstage-dock${dock.compact ? ' compact' : dock.rail ? ' rail' : ''}" style="${stageBox(dock)}">${handle}${dock.compact ? '' : buttons}</div>`;
+}
+function previewStageB(app, L, bar = previewDockB(app, L)) {
+  const st = app.ui.stage, ss = app.snap.session;
+  if (!st || !ss) return '';
+  const P = L.b.preview, {portrait,rot,bw,bh,picture:rect} = stageLayout(app);
+  const name = displayName(ss.peer, L), fresh = app.hasStagePicture(), operating = st.mode === 'operate' && fresh;
+  const picture = fresh || st.interrupted ? previewPictureB(app, rect.w/rect.h) : '';
   const said = !app.canOperatePreview() ? sessionView(app, L, prefs.lang)?.title : !fresh ? P.waiting
-    : st.interrupted ? P.updated : st.blocked ? P.blockedByCar : null;
+    : st.updateHint === 'visible' ? P.updated : st.blocked ? P.blockedByCar : null;
   const hint = !fresh && (st.interrupted || !app.canOperatePreview()) ? P.suspended : st.blocked ? P.refused : null;
   const notice = said ? `<span class="pstage-notice" role="status">${!fresh && !portrait ? deckIcon('cycle') : ''}${esc(said)}${hint ? `<small>${esc(hint)}</small>` : ''}</span>` : '';
-  const guidance = !fresh ? esc(P.exitHint) : notice || (operating ? deckIcon('touch') + esc(P.controlHint) : esc(P.watchHint));
-  const body = `<div class="pstage-body"><div class="preview pstage-picture${operating ? ' operating' : !fresh ? ' interrupted' : ''}"${operating ? ' data-stage-picture' : ''} role="img" ` +
-    `aria-label="${esc(operating ? P.operatingLabel : P.label)}" style="width:${pw}px;height:${ph}px">${picture}${fresh ? '' : notice}</div>` +
-    `<div class="pstage-hint${st.blocked ? ' busy' : ''}">${guidance}</div></div>`;
-  return `<div class="pstage-layer"><div class="pstage ${orient}" role="dialog" aria-label="${esc(name)}" data-rot="${rot}" ` +
-    `style="width:${bw}px;height:${bh}px;margin:${-bh / 2}px 0 0 ${-bw / 2}px;padding:${back ? top : 0}px ${side}px ${bottom}px ${side + lead}px;${rot ? `transform:rotate(${rot}deg);` : ''}">` +
-    `${portrait && !back ? statusBar(app) : ''}${bar}${body}${portrait ? `<div class="pstage-foot">${modes}${rotate}</div>` : ''}</div></div>`;
+  const guidance = !fresh ? P.exitHint : hint || said || (operating ? P.controlHint : P.watchHint);
+  const body = `<div class="preview pstage-picture${operating ? ' operating' : !fresh ? ' interrupted' : ''}"${operating ? ' data-stage-picture' : ''} role="img" ` +
+    `aria-label="${esc(operating ? P.operatingLabel : P.label)}" aria-description="${esc(guidance)}" style="${stageBox(rect)}">${picture}${notice}</div>`;
+  return `<div class="pstage-layer"><div class="pstage ${portrait ? 'portrait' : 'landscape'}" role="dialog" aria-label="${esc(name)}" data-rot="${rot}" ` +
+    `style="width:${bw}px;height:${bh}px;margin:${-bh / 2}px 0 0 ${-bw / 2}px;${rot ? `transform:rotate(${rot}deg);` : ''}">` +
+    `${portrait && !rot ? statusBar(app) : ''}${body}${bar}</div></div>`;
 }
 // 和 LiveStatsLines 一样，样本电平与交付结果各说各的。数值型 statsMic 只有请求的采样率。
 function laneSignalB(T, lane, state) {
@@ -6095,11 +6268,26 @@ function laneSignalB(T, lane, state) {
 }
 function micPartsB(T, mic) {
   if (mic == null) return [];
-  if (mic === 'off') return [T.micOff];
+  // 转着麦克风、手机这会儿没在要：不提（= LiveStatsLines.audioLine 里的 .off）
+  if (mic === 'off') return [];
   if (mic === 'none') return [T.micNone];
   if (mic === 'noData') return [T.micEmpty];
   if (typeof mic === 'number') return [`${T.mic(mic)} ${T.micWaiting}`];
   return [`${T.mic(mic.khz)} ${T.level[mic.level]}`, T.delivery[mic.delivery]];
+}
+const statPartB = (text, tone = 'plain') => ({ text, tone });
+// 首页旁白与连接诊断共用详细读数。单路时，旁白还要说出图标代表哪一路。
+function audioPartsB(L, audio, nameSingleLane = false) {
+  const T = L.b.stats, P = statPartB;
+  if (!audio) return [P(DASH)];
+  const { state, lanes, microphone } = audio;
+  const mic = micPartsB(T, microphone).map(t => P(t, t === T.micEmpty || t === T.delivery.failed ? 'warning' : 'plain'));
+  if (!lanes.length || (state !== 'playing' && state !== 'idle')) return [P(L.audioStates[state]), ...mic];
+  if (lanes.length === 1 && !nameSingleLane) {
+    const only = lanes[0], good = state === 'playing' && only.flowing && only.level === 'audible';
+    return [P(T.khz(only.khz)), P(laneSignalB(T, only, state), good ? 'good' : 'plain'), ...mic];
+  }
+  return [...lanes.map(l => P(`${T.lanes[l.lane]} ${T.khz(l.khz)} ${laneSignalB(T, l, state)}`)), ...mic];
 }
 /// 连接诊断和旧版原型里的完整三行读数。
 /// 行数和位置不随内容变，数字等宽，拿不到的写「—」不写 0。「丢」是没送到车机的幅数（我们这头扔的），「积压」是还没发出去的
@@ -6111,18 +6299,12 @@ function liveStatsB(app, L, x, inner = false) {
   // 尺寸那一行状态里已经有，这里不重复
   // = LiveStatsLines.Part：值按「 · 」分成几段，各带一个颜色层次。正在传输且有信号 = 好的（绿），丢帧大于 0 = 要留意的
   // （橙），积压到了接收端清队线的一半也是要留意的（= LiveStatsLines.backlogIsHigh），别的是平常的字。拼起来的字和原来一样
-  const P = (text, tone = 'plain') => ({ text, tone }), SEP = ' · ';
+  const P = statPartB, SEP = ' · ';
   const video = v ? [P(bitrateText(v.bps)), P(T.fps(Math.round(v.fps)))] : [P(DASH)];
   const transport = tr
     ? [P(T.sent(grouped(tr.framesSent))), P(T.dropped(grouped(tr.framesDropped)), tr.framesDropped > 0 ? 'warning' : 'plain'), P(T.backlogMs(tr.backlogMs), tr.backlogClearsAtMs && tr.backlogMs * 2 >= tr.backlogClearsAtMs ? 'warning' : 'plain'), ...(live.viewers != null ? [P(T.viewers(live.viewers))] : [])]
     : [P(DASH)];
-  const mic = micPartsB(T, au?.microphone).map(t => P(t, t === T.micEmpty || t === T.delivery.failed ? 'warning' : 'plain'));
-  const only = au?.lanes[0], good = au?.state === 'playing' && only?.flowing && only.level === 'audible';
-  // 只有一路时不写「第一路」；两路以上各带各的名字。
-  const audio = !au ? [P(DASH)]
-    : au.lanes.length === 1 ? [P(T.khz(only.khz)), P(laneSignalB(T, only, au.state), good ? 'good' : 'plain'), ...mic]
-    : au.lanes.length ? [...au.lanes.map((l) => P(`${T.lanes[l.lane]} ${T.khz(l.khz)} ${laneSignalB(T, l, au.state)}`)), ...mic]
-    : [P(L.audioStates[au.state]), ...mic];
+  const audio = audioPartsB(L, au);
   const line = (k, title, parts) => {
     const value = parts.map((part) => part.text).join(SEP);
     // 每一段是一块、段里不断行，「·」跟在前一段后面（= LiveStatsLines.unbroken / wrappingPartSeparator）：特大字号下值放开到三行，
@@ -6135,10 +6317,46 @@ function liveStatsB(app, L, x, inner = false) {
   const dl = `<dl class="stats" aria-label="${esc(T.label)}">${line('video', T.video, video)}${line('transport', T.transport, transport)}${line('audio', T.audio, audio)}</dl>`;
   return inner ? dl : group(null, dl, esc(T.footer), 'stats-group');
 }
+function homeMicB(S, mic) {
+  if (mic == null || mic === 'off') return '';
+  const warning = mic === 'noData' || mic.delivery === 'failed';
+  const label = mic === 'none' ? S.noMic : mic === 'noData' ? S.noData : warning ? S.failed : '';
+  const tone = warning ? ' warning' : mic.level === 'audible' ? ' signal' : '';
+  const icon = label ? deckIcon('micSlash') : svg(
+    `<rect x="8.5" y="2" width="7" height="12" rx="3.5" fill="${typeof mic === 'number' ? 'none' : 'currentColor'}"/>` +
+    '<path d="M5 11a7 7 0 0 0 14 0M12 18v3M9 21h6"/>', { cls: 'deck-icon' });
+  return `<span class="sound-mic${tone}">${icon}${esc(label)}</span>`;
+}
+// = HomeReadout：图标取协议通道，不从采样率猜；没在送的旧通道只在诊断和旁白里保留。
+function homeAudioB(L, audio, recovering) {
+  const D = L.b.deck, S = D.sound;
+  const active = audio?.state === 'playing' ? audio.lanes.filter(l => l.flowing) : [];
+  const signal = active.some(l => l.level === 'audible');
+  let status = recovering ? D.waiting : DASH;
+  if (audio) {
+    if (audio.state !== 'playing' || signal) status = S[audio.state];
+    else if (!active.length) status = S.noData;
+    else if (active.some(l => l.level == null)) status = S.data;
+    else status = active.some(l => l.level === 'faint') ? S.faint : S.zero;
+  }
+  const details = audio ? audioPartsB(L, audio, true).map(p => p.text) : [spoken(status)];
+  if (audio?.state === 'playing' && !audio.lanes.length) details[0] = status;
+  else if (audio?.lanes.length && (signal || audio.state === 'idle')) details.unshift(status);
+  const label = spoken([D.audio, ...details].join(' · '));
+  const marks = active.map(l => {
+    const key = ['main', 'alternate', 'mainHigh'][l.lane];
+    return `<span data-lane="${key}"${l.level === 'audible' ? ' class="signal"' : ''}>${deckIcon(key, 2.2)}</span>`;
+  }).join('');
+  const lanes = marks ? `<span class="sound-lanes">${marks}</span>` : '';
+  return `<div class="deck-audio" role="group" aria-label="${esc(label)}">` +
+    `<strong aria-hidden="true">${deckIcon('speaker')}${esc(D.audio)}</strong>` +
+    `<span class="sound-summary" aria-hidden="true"><span class="sound-downlink">${lanes}<span class="sound-state">${esc(status)}</span></span>` +
+    `${homeMicB(S, audio?.microphone)}</span></div>`;
+}
 // 首页突出源、发送和积压三列。丢帧或积压较高时显示累计值，诊断页保留原来的完整三行。
 function homeReadoutB(app, L) {
-  const D = L.b.deck, T = L.b.stats;
-  const { video, transport: tr, audio, viewers } = app.isRecoveringPreview() ? {} : app.liveStats();
+  const D = L.b.deck, T = L.b.stats, recovering = app.isRecoveringPreview();
+  const { video, transport: tr, audio, viewers } = recovering ? {} : app.liveStats() ?? {};
   const high = tr?.backlogClearsAtMs > 0 && tr.backlogMs * 2 >= tr.backlogClearsAtMs;
   // = HomeReadout：积压高、或者刚丢过帧（眼看着「丢帧」往上走之后十秒里）才换成两个累计数；之后回到帧率
   const counts = !!tr && (high || !!app.active?.droppedLately);
@@ -6152,16 +6370,11 @@ function homeReadoutB(app, L) {
     const text = Number.isFinite(value) ? `${grouped(Math.round(value))}<em>${esc(unit)}</em>` : DASH;
     return `<div${warning ? ' class="warning"' : ''}><b>${text}</b><span>${esc(label)}</span></div>`;
   }).join('');
-  const flowing = audio?.state === 'playing' && audio.lanes.some(l => l.flowing && l.level === 'audible');
-  const sound = !audio ? D.waiting : flowing && audio.microphone == null ? L.alongside(D.playing, T.khz(audio.lanes[0].khz))
-    : audio.lanes.length ? `${T.khz(audio.lanes[0].khz)} · ${laneSignalB(T, audio.lanes[0], audio.state)}` : L.audioStates[audio.state];
-  const wave = flowing ? `<span class="audio-wave" aria-hidden="true">${[8, 15, 20, 11, 16, 6].map((h) => `<i style="height:${h}px"></i>`).join('')}</span>` : '';
-  const more = [viewers != null ? T.viewers(viewers) : null, ...micPartsB(T, audio?.microphone)].filter(Boolean);
   return `<section class="group connection-status"><div class="deck-section">${esc(D.status)}` +
     `<button data-act="open-diagnostics">${esc(L.hist.diagnostics)}${ICON.chev()}</button></div>` +
     `<div class="list"><div class="deck-metrics">${columns}</div>` +
-    `<div class="deck-audio">${deckIcon('speaker')}<strong>${esc(D.audio)}</strong>${wave}<span>${esc(sound)}</span></div>` +
-    `${more.length ? `<div class="deck-supplement">${esc(more.join(' · '))}</div>` : ''}</div></section>`;
+    homeAudioB(L, audio, recovering) +
+    `${viewers != null ? `<div class="deck-supplement">${esc(T.viewers(viewers))}</div>` : ''}</div></section>`;
 }
 /// 首页（= HomeView）：主卡展示当前目标，其他车机合为一组；选了浏览器，开始以后地址列在下面。
 /// 横放的首页（= HomeView 的横排）：正在投、有预览时左边是列表、右边预览单独一栏；
@@ -6705,7 +6918,7 @@ function renderMain(app, lang) {
     const E = L.experiments;
     page = { back: L.settingsTitle, title: E.section,
       body: group(null, experimentRowsB(app, L).map((x) => x.options
-        ? `<button class="row experiment-row experiment-choice-row" data-act="push" data-id="experiment:${esc(x.id)}"><span class="rt"><span class="choice-head"><span class="t">${esc(x.title)}</span><span class="choice-value">${esc(x.options.find((o) => o.id === x.selected)?.label ?? x.selected)}</span></span><span class="s${x.action ? ' warn-text' : ''}">${esc(x.note)}</span></span>${ICON.chev()}</button>`
+        ? `<button class="row experiment-row experiment-choice-row" data-act="push" data-id="experiment:${esc(x.id)}"><span class="rt"><span class="choice-head"><span class="t">${esc(x.title)}</span><span class="choice-value">${esc(x.options.find((o) => o.id === x.selected)?.label ?? x.selected)}</span></span><span class="s">${esc(x.note)}</span></span>${ICON.chev()}</button>`
         : `<div class="row experiment-row${x.enabled ? '' : ' experiment-off'}" data-experiment="${esc(x.id)}"><span class="rt"><span class="t">${esc(x.title)}</span><span class="s">${esc(x.note)}</span></span>` +
           `<button class="switch ${x.on ? 'on' : ''}" role="switch" aria-checked="${x.on}" aria-label="${esc(x.title)}" data-act="toggle-experiment" data-id="${esc(x.id)}"${x.enabled ? '' : ' disabled'}><i></i></button></div>`).join(''),
         esc(E.footer), 'experiments-group') };
@@ -6721,14 +6934,10 @@ function renderMain(app, lang) {
           `</div></section>`).join('') +
         `<section class="group shortcut-guide-open"><div class="gh guide-note">${esc(G.footer)}</div><div class="list"><div class="row shortcuts-link" role="link"><span class="rt"><span class="t one tint">${esc(G.open)}</span></span></div></div></section>` };
   } else if (route?.startsWith('experiment:')) {
-    // = ExperimentChoicePage：各档一行、当前那一档打勾；页脚是那一句说明和几时算数。选了当场跟着变，不自己退回去。
-    // 选着的那一档这会儿不管用、用户自己治得了的（x.action，现在只有「通话时使用定位」缺定位权限）：页脚换成为什么
-    // 不生效、去哪里改（提醒的颜色），下面多一个按钮
+    // = ExperimentChoicePage：各档一行、当前那一档打勾；页脚是那一句说明和几时算数。选了当场跟着变，不自己退回去
     const x = experimentRowsB(app, L).find((e) => e.id === route.slice('experiment:'.length));
     page = { back: L.experiments.section, title: x.title,
-      body: group(null, x.options.map((o) => row({ act: 'choose-experiment', data: { id: x.id, option: o.id }, title: esc(o.label), trail: o.id === x.selected ? `<span class="tint">${ICON.checkTint()}</span>` : '' })).join(''),
-          x.action ? `<span class="warn-text">${esc(x.note)}</span>` : esc(x.note), 'experiment-options') +
-        (x.action ? group(null, row({ act: x.action.act, title: `<span class="tint">${esc(x.action.title)}</span>`, cls: 'experiment-action' }), null, 'experiment-action-group') : '') };
+      body: group(null, x.options.map((o) => row({ act: 'choose-experiment', data: { id: x.id, option: o.id }, title: esc(o.label), trail: o.id === x.selected ? `<span class="tint">${ICON.checkTint()}</span>` : '' })).join(''), esc(x.note)) };
   } else page = settingsPageV2(app, L, lang);
   // 设置页上开着的那个菜单：盖在整页上面一层，点菜单外面收起
   const menu = ui.tab === 'settings' && route == null ? menuB(app, L) : '';
@@ -6905,7 +7114,7 @@ const live = new Proto({ realtime: true });
 let speed = 1;
 const $ = (sel) => document.querySelector(sel);
 const iosEl = $('#ios'), mainEl = $('#ios-main'), overlayEl = $('#ios-overlay'), jsonEl = $('#json');
-let overlaySig = null, frame = 0;
+let overlaySig = null, dockSig = null, frame = 0;
 let signalRun = null;
 
 function applyIosPrefs(el) {
@@ -6926,6 +7135,12 @@ function revealIn(content, cls) {
   const fromPrev = prev && top(el) + el.offsetHeight - top(prev) + 16 <= content.clientHeight;
   content.scrollTop = Math.max(0, fromPrev ? top(prev) - 6 : top(el) - Math.max(0, (content.clientHeight - el.offsetHeight) / 2));
 }
+// = HomeView.safeAreaInset：大字时停止按钮自己也可能折行。按未缩放的实际高度给声音行留位置。
+function reserveDockHeight(root) {
+  if (Number(prefs.dt) <= 1) return;
+  const heights = Array.from(root.querySelectorAll('.dock-action'), button => [button.closest('.content'), button.offsetHeight]);
+  for (const [content, height] of heights) content?.style.setProperty('--dock-height', `${height}px`);
+}
 function renderLive() {
   frame = 0;
   // 正在填「Wi‑Fi」时不重画：每秒一次的读数会把输入框换掉；离开输入框时再画
@@ -6935,6 +7150,7 @@ function renderLive() {
   const sc = mainEl.querySelector('.content'), key = sc?.dataset.route, top = sc?.scrollTop ?? 0;
   const columnTop = sc?.querySelector('.home-list')?.scrollTop ?? 0;
   mainEl.innerHTML = renderMain(live, prefs.lang);
+  reserveDockHeight(mainEl);
   // 计时读数刷新会替换步骤的 DOM。图标跟着同一条时间轴走，不在每次重画时从头亮起。
   const stepIcon = mainEl.querySelector('.deck-steps [aria-current] b > svg');
   for (const animation of stepIcon?.getAnimations({subtree:true}) ?? []) animation.startTime = 0;
@@ -6957,14 +7173,20 @@ function renderLive() {
   live.ui.anim = null;
   // 整屏操作那一页开着时横条换成白的（底是黑的）
   iosEl.classList.toggle('staged', !!live.ui.stage);
+  // 胶囊移位、收起、展开时不换画面节点：另一根手指的指针捕获要一直保留到抬起。
+  const stageCopy = copyOf(prefs.lang), dock = previewDockB(live, stageCopy);
   const sig = JSON.stringify([live.ui.sheet && { ...live.ui.sheet, host: null, port: null, text: null }, live.ui.dialog, live.ui.toast, live.ui.onboarding, prefs.lang, live.snap.lastReceiver?.name,
-    previewStageB(live, copyOf(prefs.lang))]);
+    previewStageB(live, stageCopy, '')]);
   if (sig !== overlaySig) {
     const opening = live.ui.sheet && !(overlaySig && JSON.parse(overlaySig)[0]);
     overlaySig = sig;
+    gripDrag = null;
     overlayEl.innerHTML = renderOverlay(live, prefs.lang);
     if (opening) overlayEl.querySelector('[data-field="host"]')?.focus();
+  } else if (dock && dock !== dockSig) {
+    overlayEl.querySelector('.pstage-dock').outerHTML = dock;
   }
+  dockSig = dock;
   jsonEl.textContent = snapshotJSON(live);
   syncConsole();
 }
@@ -6987,9 +7209,45 @@ function syncConsole() {
   for (const el of document.querySelectorAll('[data-cmd^="sources:"]')) el.classList.toggle('on', Number(el.dataset.cmd.slice(8)) === live.sourceCount);
 }
 
+// 位移要去掉原型页的缩放和整块画面的旋转。只让手柄接管这根手指；
+// 拖动时不换 DOM，松手才吸边。被系统取消时还原，拖过后合成的 click 不再收起胶囊。
+let gripDrag = null;
+iosEl.addEventListener('pointerdown', (e) => {
+  const handle = e.target.closest('[data-act="stage-grip"]');
+  if (!handle || !live.ui.stage || gripDrag || e.button !== 0) return;
+  const stage = handle.closest('.pstage'), bounds = stage.getBoundingClientRect();
+  const layout = stageLayout(live);
+  delete handle.dataset.dragged;
+  handle.setPointerCapture(e.pointerId);
+  gripDrag = {handle, layout, id:e.pointerId, x:e.clientX, y:e.clientY,
+    scale:bounds.width / (layout.rot ? layout.bh : layout.bw)};
+});
+for (const type of ['pointermove','pointerup','pointercancel','lostpointercapture']) {
+  iosEl.addEventListener(type, (e) => {
+    if (gripDrag?.id !== e.pointerId) return;
+    const {handle, layout:g, x, y, scale} = gripDrag;
+    const dock = handle.closest('.pstage-dock');
+    const sx = (e.clientX-x)/scale, sy = (e.clientY-y)/scale;
+    const [dx,dy] = g.rot === 90 ? [sy,-sx] : g.rot === -90 ? [-sy,sx] : [sx,sy];
+    if (type !== 'pointermove') gripDrag = null;
+    if (type === 'pointercancel' || type === 'lostpointercapture') {
+      dock.style.cssText = stageBox(g.dock);
+      return;
+    }
+    if (Math.hypot(dx,dy) < 4 && !handle.dataset.dragged) return;
+    handle.dataset.dragged = '1';
+    const next = movedCapsule(g,dx,dy,type === 'pointerup');
+    dock.style.cssText = stageBox(next);
+    if (type === 'pointerup') {
+      live.ui.stage.dock = next;
+      live.emit();
+    }
+  });
+}
 iosEl.addEventListener('click', (e) => {
   const b = e.target.closest('[data-act]');
   if (!b || b.disabled) return;
+  if (b.dataset.dragged && e.detail) return;
   if (b.dataset.act === 'signal-replay') {
     if (!reduceMotion.matches) {
       signalRun = { car: b.dataset.carKey, at: performance.now() };
@@ -7197,8 +7455,7 @@ const OVERVIEW = [
     ['一次投屏的记录', 'cast-detail', '车载界面的步骤、投屏这一层、复制原始记录'],
     ['手动连接 · 输入校验', 'manual-error', 'cast(toHost:port:via:) 抛 .invalidPort'],
     ['实验功能', 'experiments', '设置 › 实验功能：做完了、真机还没验过的功能，一项一个开关，下面一句说明'],
-    ['实验功能 · 声音关着', 'experiments-audio-off', '「投屏时传输声音」关着时「Siri 使用车机麦克风」置灰，说明换成「需先开启「投屏时传输声音」。」'],
-    ['实验功能 · 定位只给了「使用 App 期间」', 'experiments-location-when-in-use', '「通话时使用定位」要「始终」定位权限：不是时那一行说这一档不生效、去哪里改，点进去有「前往设置」'],
+    ['实验功能 · 声音关着', 'experiments-audio-off', '「投屏时传输声音」关着时「向手机报告车机蓝牙地址」置灰，说明换成「需先开启「投屏时传输声音」。」'],
   ]],
   ['⑥ 屏幕 DPI', [
     ['我的车：详情', 'dpi-car', '车载界面一组只有「屏幕 DPI · 自动（135）」，不说缩不缩'],
@@ -7215,10 +7472,13 @@ const OVERVIEW = [
     ['首页 · 还在连接', 'preview-connecting', '主卡显示实际步骤，右上方可取消；连接建立前没有预览和读数'],
     ['首页 · 头一回投这台车', 'preview-first-cast', '首次投屏还没有保存的尺寸，建立连接后按车机实际画幅显示预览'],
     ['实时数 · 车机取得慢', 'stats-behind', '状态区给出已发送、丢帧和发送积压。此处丢了 85 帧、积压 420 毫秒'],
-    ['实时数 · 麦克风开着', 'stats-mic', '声音那一行带上麦克风的采样率（只在开了调试参数时有）'],
+    ['实时数 · 麦克风开着', 'stats-mic', '空心麦克风表示已请求、正在等数据，采样率可在连接诊断中查看'],
+    ['实时数 · 三路声音与车麦', 'stats-lanes', '三路声音只写一次「传输中」。连接诊断中可查看每一路和麦克风的读数'],
     ['设置里关掉', 'preview-off', '不显示首页小图，仍可进入「全屏操作」'],
     ['全屏操作 · 横屏', 'preview-operate', '点主卡的「全屏操作」，收到画面后蓝框内可操作；全屏不放「停止投屏」'],
-    ['整屏 · 竖屏', 'preview-operate-portrait', '点「竖屏」：画面居中，观看、操作和切换方向放在下沿'],
+    ['整屏 · 16:9', 'preview-operate-16x9', '等比用满高度，工具栏竖排在右侧留白里'],
+    ['整屏 · 2:1', 'preview-operate-2x1', '工具栏浮在画面上。拖动六点手柄移位，轻点收起或展开'],
+    ['整屏 · 竖屏', 'preview-operate-portrait', '切换到竖屏：画面用满安全宽度，工具栏贴近画面下方'],
     ['整屏 · 观看', 'preview-operate-watch', '「观看」：触摸不送进车载界面，轻点画面什么都不做'],
     ['整屏 · 车机正在操作', 'preview-operate-blocked', '车机屏幕上有人按着时按下：这一下作废，画面上一句「车机屏幕正在操作」，两秒后撤'],
   ]],
@@ -7298,6 +7558,7 @@ function renderOverview() {
     h += '</div></div>';
   }
   $('#overview').innerHTML = h;
+  reserveDockHeight($('#overview'));
   for (const el of document.querySelectorAll('#overview .shot:not([data-reveal=""])')) revealIn(el.querySelector('.content'), el.dataset.reveal);
   placeMenus($('#overview'));
 }

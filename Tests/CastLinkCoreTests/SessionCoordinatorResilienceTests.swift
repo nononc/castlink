@@ -59,13 +59,18 @@ private final class ScriptedSession: SinkSession, @unchecked Sendable {
     private let closedSignal = OneShotSignal()
     let receiverHasMicrophone: Bool?
     let receiverIdentity: String?
+    let receiverBluetoothAddress: String?
 
-    init(receiverHasMicrophone: Bool? = nil, receiverIdentity: String? = nil) {
+    init(
+        receiverHasMicrophone: Bool? = nil, receiverIdentity: String? = nil,
+        receiverBluetoothAddress: String? = nil
+    ) {
         var made: AsyncStream<InputEvent>.Continuation!
         inputEvents = AsyncStream { made = $0 }
         inputContinuation = made
         self.receiverHasMicrophone = receiverHasMicrophone
         self.receiverIdentity = receiverIdentity
+        self.receiverBluetoothAddress = receiverBluetoothAddress
     }
 
     /// 会话自己发现对端没了（没有任何一帧在发）。
@@ -163,6 +168,7 @@ private final class ScriptedSink: ProjectionSink, @unchecked Sendable {
     /// 不是 nil：`connect` 卡在这里（不理会取消），等 `releaseConnects()`。
     private var heldConnects: [CheckedContinuation<Void, Never>]?
     private var microphone: Bool?
+    private var bluetoothAddress: String?
     private var hanging = false
     private var heldFailure: (any Error)?
     private var onCastBegins: (@Sendable () -> Void)?
@@ -192,6 +198,8 @@ private final class ScriptedSink: ProjectionSink, @unchecked Sendable {
 
     /// 之后建好的会话上，接收端说自己有没有麦克风；nil 是不说。
     func sayMicrophone(_ has: Bool?) { lock.withLock { microphone = has } }
+    /// 之后建好的会话上，接收端报的它自己的蓝牙地址；nil 是不报。
+    func sayBluetoothAddress(_ address: String?) { lock.withLock { bluetoothAddress = address } }
 
     private var identity: String?
     /// 之后建好的会话上，接收端在握手里报的编号；nil 是不报。
@@ -260,8 +268,12 @@ private final class ScriptedSink: ProjectionSink, @unchecked Sendable {
             lock.withLock { cancelledWhileConnecting += 1 }
         }
         if wasHeld, let failure = lock.withLock({ heldFailure }) { throw failure }
-        let (microphone, identity) = lock.withLock { (self.microphone, self.identity) }
-        let session = ScriptedSession(receiverHasMicrophone: microphone, receiverIdentity: identity)
+        let (microphone, identity, bluetooth) = lock.withLock {
+            (self.microphone, self.identity, bluetoothAddress)
+        }
+        let session = ScriptedSession(
+            receiverHasMicrophone: microphone, receiverIdentity: identity,
+            receiverBluetoothAddress: bluetooth)
         let ending = lock.withLock { () -> (any Error)? in
             made.append(session)
             return endingForNewSessions
@@ -582,7 +594,8 @@ final class SessionCoordinatorResilienceTests: XCTestCase {
                     keepReconnecting: keepReconnecting, firstReceiverMustSay: firstReceiverMustSay,
                     onEvent: { trace.record($0) },
                     onReceiverMicrophone: { trace.note("microphone \($0)") },
-                    onReceiverIdentity: { trace.note("identity \($0)") })
+                    onReceiverIdentity: { trace.note("identity \($0)") },
+                    onReceiverBluetoothAddress: { trace.note("bluetooth \($0)") })
             }
         }
 
@@ -1665,6 +1678,43 @@ final class SessionCoordinatorResilienceTests: XCTestCase {
         XCTAssertEqual(
             Array(rig.trace.events.suffix(4)),
             ["connecting car:10930 #2", "microphone true", "connected", "streaming"])
+        run.cancel()
+    }
+
+    /// 接收端的蓝牙地址是它自己在会话上报的：每建好一条会话、它报了的时候回报一次，排在「有没有麦克风」后面、
+    /// 那条会话的「连上了」前面；没报的那一条不回报。
+    func testTheBluetoothAddressTheReceiverReportsIsPassedOnForEachSessionThatReportsOne() async throws {
+        let rig = Rig()
+        rig.sink.sayMicrophone(false)
+        rig.sink.sayBluetoothAddress("AA:BB:CC:DD:EE:01")
+        let run = rig.run()
+        try await rig.streamFirstFrame()
+        XCTAssertEqual(
+            rig.trace.events,
+            [
+                "connecting car:10930 #0", "microphone false", "bluetooth AA:BB:CC:DD:EE:01", "connected",
+                "streaming",
+            ])
+
+        // 重连出来的会话没报：不回报。
+        rig.sink.sayBluetoothAddress(nil)
+        try await rig.breakSession(0, frame: 1)
+        rig.clock.advance(by: .milliseconds(200))
+        try await rig.waitUntilStreaming(onSession: 2, "第一次重连成功")
+        XCTAssertEqual(
+            rig.trace.events.filter { $0.hasPrefix("bluetooth") }, ["bluetooth AA:BB:CC:DD:EE:01"])
+
+        // 再重连，这回报了另一个：回报，还是排在「连上了」前面。
+        rig.sink.sayBluetoothAddress("AA:BB:CC:DD:EE:02")
+        try await rig.breakSession(1, frame: 2)
+        rig.clock.advance(by: .milliseconds(200))
+        try await rig.waitUntilStreaming(onSession: 3, "第二次重连成功")
+        XCTAssertEqual(
+            Array(rig.trace.events.suffix(5)),
+            [
+                "connecting car:10930 #2", "microphone false", "bluetooth AA:BB:CC:DD:EE:02", "connected",
+                "streaming",
+            ])
         run.cancel()
     }
 

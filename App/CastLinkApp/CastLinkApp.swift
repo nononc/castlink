@@ -281,9 +281,13 @@ final class Startup: ObservableObject {
         let startsSourceEarly = true
         let previewOverride: Bool? = nil
         #endif
-        // 定位那一头建一个、两边各给一份：保活在通话时拿它顶着（实验功能「通话期间的处理」），设置页拿它知道
-        // 定位权限够不够、去问权限。
-        let location = LocationStandIn(notes: diagnostics?.notes)
+        // 定位那一头建一个、两边各给一份：设置里「投屏期间使用定位」开着的那一遍投屏，保活在开投时叫它把定位
+        // 开起来；设置页拿它知道定位权限够不够、去问权限。裁掉同机源的包里没有保活，这一头不建——设置里那一组
+        // 跟着不出现。
+        var location: CastLocationKeepAlive?
+        // [裁:CarPlay同机 开始]
+        location = CastLocationKeepAlive(notes: diagnostics?.notes)
+        // [裁:CarPlay同机 结束]
         var environment = LiveEnvironment.make(
             notes: diagnostics?.notes, carWiFi: carWiFi, wifiOverride: wifiOverride,
             testPicture: testPicture, startsSourceEarly: startsSourceEarly, location: location)

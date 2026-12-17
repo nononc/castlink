@@ -241,6 +241,12 @@ public protocol ProjectionSink: Sendable {
     /// 那条闲着的连接多半挡得过那一秒，先收场反而把页面踢掉一次。默认 false。
     /// 包在宿外面的包装层要把它原样转给里层。
     var wantsGoodbyeBeforeLinkLoss: Bool { get }
+    /// 这种接收端的会话录不录得了它那头的麦克风（`SinkSession.startMicrophone` 给得出流）。默认 false。
+    ///
+    /// 上层据此定通话和 Siri 的声音经不经这台接收端走：录不了的不交给它——交了的话内容源会答应手机「车上有
+    /// 麦克风」，可没有人录得出声音，Siri 听不到、通话对方听不到。亿连答 true（车机在握手里说没有麦克风的也
+    /// 照样请得动它录）。包在宿外面的包装层要把它原样转给里层。
+    var recordsMicrophone: Bool { get }
     /// 一次投屏开始了。编排器每一趟（`SessionCoordinator.run`）在头一次连接之前叫一次；中途重连——同一次
     /// 投屏里再连一条会话——不叫。
     ///
@@ -260,6 +266,7 @@ package protocol AVCRecoveryCheckingSink: ProjectionSink {
 
 extension ProjectionSink {
     public var wantsGoodbyeBeforeLinkLoss: Bool { false }
+    public var recordsMicrophone: Bool { false }
 
     public func castBegins() {}
 
@@ -350,6 +357,12 @@ public protocol SinkSession: Sendable {
     /// 记下来，下一次给这一台造内容源时带上（没有麦克风的车机上，语音助手要换一条路）。
     /// 默认实现恒为 nil。包在宿外面的包装层要把它原样转给里层。
     var receiverHasMicrophone: Bool? { get }
+    /// 这台接收端在握手里报的它自己的蓝牙地址（亿连车机握手时报的 `btAddress`），写成 `AA:BB:CC:DD:EE:FF`
+    /// （大写、冒号隔开）；没报、报的不是一个地址、或者这种接收端谈不上为 nil。会话建好（`connect` 返回）时就要
+    /// 读得出，之后不变。上层把它按接收端记下来，下一次给这一台造内容源时可以带上（车载界面的源拿它告诉手机
+    /// 「蓝牙上那台车机就是我」）。**只在本机存着用，不进诊断记录。**
+    /// 默认实现恒为 nil。包在宿外面的包装层要把它原样转给里层。
+    var receiverBluetoothAddress: String? { get }
     /// 这台接收端在握手里自己报的身份，照它在网络上宣告的那个样子（`DiscoveredPeer.identity` 的那一种：跨地址
     /// 不变）。没报、或者这种接收端谈不上为 nil。会话建好（`connect` 返回）时就要读得出，之后不变。上层拿它认
     /// 「没人宣告、试连到的那一台是哪一台」。默认实现恒为 nil。包在宿外面的包装层要把它原样转给里层。
@@ -432,6 +445,7 @@ extension SinkSession {
     public var pullStats: SinkPullStats? { nil }
     public var liveStats: SinkLiveStats? { nil }
     public var receiverHasMicrophone: Bool? { nil }
+    public var receiverBluetoothAddress: String? { nil }
     public var receiverIdentity: String? { nil }
     public func receiverAccepted() async {}
 

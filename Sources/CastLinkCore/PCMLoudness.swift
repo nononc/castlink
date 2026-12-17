@@ -15,6 +15,27 @@ public enum PCMLoudness: Sendable, Equatable {
     /// 16 位的样本里，最响的不超过这么多个最小刻度的包算「几乎是零」（满刻度 32767 的万分之二点几）。
     public static let faintPeak: Int32 = 8
 
+    /// 一包里最响的样本到了这么大，才算「够得上人声」：满刻度的 1/32，约 −30 dB。`audible` 的门槛（超过
+    /// `faintPeak`）只比数字静音高一点——没接麦克风的输入口上的底噪、车里的环境声都过得去，凭它分不出有没有
+    /// 人在说话；对着麦克风正常说话，最响的样本在几千以上。
+    public static let speechPeak: Int32 = 1024
+
+    /// 这一包里最响的样本有多大（绝对值，0…32768）。只是一个数，不留声音内容。样本是 16 位小端；末尾落单的
+    /// 一个字节按它自己的大小算（和 `of` 一样）。
+    public static func peak(of payload: Data) -> Int32 {
+        payload.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Int32 in
+            var peak: Int32 = 0
+            var index = 0
+            while index + 1 < raw.count {
+                let sample = Int16(bitPattern: UInt16(raw[index]) | UInt16(raw[index + 1]) << 8)
+                peak = max(peak, abs(Int32(sample)))
+                index += 2
+            }
+            if index < raw.count { peak = max(peak, Int32(raw[index])) }
+            return peak
+        }
+    }
+
     /// 看一包声音有多响：从头扫，碰到一个够响的样本就不再往下看——有声音的包几个样本就有结论，全程扫完的
     /// 只有静着的包。样本是 16 位小端；末尾落单的一个字节按它自己的大小算。
     public static func of(_ payload: Data) -> PCMLoudness {

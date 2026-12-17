@@ -350,6 +350,36 @@ final class ShortcutCastTests: XCTestCase {
         try await waitUntil("投屏收场时才收保活") { rig.keepAlive.calls.last == "didEnd" }
     }
 
+    /// 「在后台开始投屏」起的那一遍（App 一直在后台，控制器照前台的规矩办事）里，进程被系统暂停过、醒来手机
+    /// 没有回音，控制器对同一台车重新开始了一次（换了编号）：保活照「在后台」再问一次，记在新的编号下——和
+    /// 这一遍开投时、和听过「退到后台了」的那一种一样。真机上被暂停的正是这样起的投屏；不问的话，重新开始的
+    /// 那一段保没保着，记录里找不到。
+    func testARestartInsideABackgroundRunAsksTheKeepAliveAgainUnderTheNewNumber() async throws {
+        let rig = Rig()
+        try await rig.usedTheCarOnceAndStopped()
+        let answer = await rig.controller.castInBackgroundForShortcut()
+        XCTAssertEqual(answer, .started)
+        try await rig.waitUntilStreaming(frame: 1)
+        let notes = rig.world.notes
+        try await waitUntil("这一遍开投时问过保活") {
+            notes.notes(about: "cast.keepalive.background").map { $0["n"] } == ["2"]
+        }
+        let asked = rig.keepAlive.calls.filter { $0 == "background" }.count
+
+        let captures = rig.world.captures
+        let source = try XCTUnwrap(captures.latestSource)
+        source.answerAboutInterruption(.says(.phoneSilentAfterFreeze))
+        captures.latestCapture?.finish()
+        try await waitUntil("重新开始了一次") {
+            notes.notes(about: "cast.start").map { $0["by"] }.last == "freeze"
+        }
+        try await waitUntil("重新开始的那一趟也问了，记在新的编号下") {
+            notes.notes(about: "cast.keepalive.background").map { $0["n"] } == ["2", "3"]
+        }
+        XCTAssertEqual(rig.keepAlive.calls.filter { $0 == "background" }.count, asked + 1, "保活又被问了一次")
+        await rig.controller.stopCasting()
+    }
+
     /// 「在后台开始投屏」当场开了投屏、先点起来的那一段保活还没轮到下一格让开，人就点了停止：保活只由那一次
     /// 投屏收一回——停止不另替先点的那一段收（不记 `state=released`），那一段到下一格自己让开。
     func testStoppingACastTheRunJustStartedEndsTheKeepAliveOnce() async throws {

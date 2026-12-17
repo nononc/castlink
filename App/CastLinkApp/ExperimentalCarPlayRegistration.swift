@@ -154,21 +154,31 @@ enum ExperimentalCarPlayRegistration {
                 if experiments.isOn(Experiments.videoBackpressure) {
                     debugConfig.enablesVideoBackpressure = true
                 }
-                if experiments.isOn(Experiments.siriCarMic) {
-                    debugConfig.enablesSiriMicrophoneUplink = true
-                    debugConfig.forwardsSiriAudio = true
-                }
-                // 「通话期间的处理」选了「恢复后重新连接」：进程被冻过，醒来就请手机重新连一次。另一档
-                // （「通话时使用定位」）不归内容源管，在保活那一头（`LiveKeepAlive`）。
-                let remedy = Experiments.callFreezeRemedy(experiments.option(Experiments.callFreeze))
-                if remedy == .rebuild {
-                    debugConfig.recallsPhoneAfterFreeze = CarPlaySameDeviceConfig.freezeWorthRecalling
-                }
+            }
+            // 设置里「通话和 Siri 使用车机」在开投那一刻的值（控制器带过来的；声音不经投屏走的那一遍不带）：带了
+            // 的那一遍，通话连同 Siri 的下行转给接收端、上行用接收端的麦克风。只往「开」的方向配，调试启动参数
+            // 开了的照旧开着。
+            if request.carriesVoice {
+                debugConfig.forwardsVoiceAudio = true
+                debugConfig.enablesMicrophoneUplink = true
+            }
+            // 实验功能「向手机报告车机蓝牙地址」开着、这台接收端以前报过地址的那一遍，控制器把地址带过来：接在
+            // 报给手机的 `bluetoothIDs` 里设备标识的后面。
+            if let address = request.receiverBluetoothAddress {
+                debugConfig.otherBluetoothIDs = [address]
             }
             // 这一遍的声音经不经投屏走（`request.carriesAudio`——设置里「投屏时传输声音」在开投那一刻的值，
             // 控制器带过来的；关着的不向手机报投屏音频）。配成了什么记在 `carplay.same_device.started` 里。
             debugConfig.applyAudioSwitches(leavesAudioToThePhone: !request.carriesAudio)
             debugConfig.initialNightMode = request.startsInNightMode
+            // 设置里「恢复后重新连接」在开投那一刻的值（控制器带过来的；声音不经投屏走的那一遍不带）：带了的
+            // 那一遍，进程被冻过、醒来就请手机重新连一次。冻过多久才值得重建用源自己定的那个数。
+            if request.reconnectsAfterResume {
+                debugConfig.recallsPhoneAfterFreeze = CarPlaySameDeviceConfig.freezeWorthRecalling
+            }
+            // 那一项开没开，都看着进程有没有被冻过：手机在暂停期间自己把这一通收了、醒来请不回来的，同样早点
+            // 收场、由控制器重新开始（没开的只是不由我们挂断手机）。
+            debugConfig.watchesForFreeze = CarPlaySameDeviceConfig.freezeWorthRecalling
             // 每次投屏按这一次的接收端现读一次凭证，内存不长期留密码；每次记一笔固定的状态词（存着 / 没存过 /
             // 调试参数盖过的 / 读不出来），绝不记错误文本或凭证。
             // 蓝牙一键开投的那一次带着车机刚给的那一组（`wifiForThisCast`）：用它，手机这才会去连车机的网。

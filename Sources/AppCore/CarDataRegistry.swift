@@ -115,6 +115,8 @@ public struct CarDataRegistry: Sendable {
         case lastReceiver
         case interfaceSize
         case microphone
+        /// 它在握手里报的蓝牙地址（`ReceiverBluetoothStore`）。
+        case bluetoothAddress
         case autoConnect
         case bluetoothMarks
         case wifi
@@ -172,6 +174,8 @@ public struct CarDataRegistry: Sendable {
                 InterfaceSizeStore(store: store).remove(for: receiverKey)
             case .microphone:
                 ReceiverMicrophoneStore(store: store).remove(for: receiverKey)
+            case .bluetoothAddress:
+                ReceiverBluetoothStore(store: store).remove(for: receiverKey)
             case .autoConnect:
                 CarAutoConnectStore(store: store).remove(for: receiverKey)
             case .bluetoothMarks:
@@ -237,6 +241,8 @@ public struct CarDataRegistry: Sendable {
             return InterfaceSizeStore(store: store).contains(receiverKey)
         case .microphone:
             return ReceiverMicrophoneStore(store: store).contains(receiverKey)
+        case .bluetoothAddress:
+            return ReceiverBluetoothStore(store: store).contains(receiverKey)
         case .autoConnect:
             return CarAutoConnectStore(store: store).contains(receiverKey)
         case .bluetoothMarks:

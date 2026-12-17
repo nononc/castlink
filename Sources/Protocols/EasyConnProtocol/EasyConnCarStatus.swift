@@ -2,7 +2,8 @@ import Foundation
 
 /// 车机状态通知（C2P `0x10460`，载荷是 JSON；手机回 `0x10461`）。
 ///
-/// 真接收端上抓到过两种载荷：`{"bluetooth":4128}`，和声音焦点变化 `{"audioFocusChange":N}`。
+/// 真接收端上抓到过的载荷：车机蓝牙的状态 `{"bluetooth":N}`、声音焦点变化 `{"audioFocusChange":N}`、
+/// 前后台 `{"runStatus":N}`、麦克风开关 `{"micStatus":N}`。
 /// 不回的话车机侧记发送状态失败且不重试。
 public enum EasyConnCarStatus {
     public static let command: UInt32 = 0x0001_0460
@@ -58,6 +59,30 @@ public enum EasyConnCarStatus {
     /// 前后台状态的载荷（虚拟车机和用例用）。
     public static func encode(_ status: RunStatus) -> Data {
         Data(#"{"runStatus":\#(status.rawValue)}"#.utf8)
+    }
+
+    /// 车机的蓝牙这会儿连没连着手机（`{"bluetooth": N}`）。车机每次投屏起来、蓝牙状态每变一次都报。
+    ///
+    /// `connected` 是连着一台手机；`connectedSame` 是车机认出连着的就是投屏的这一台（要手机先把自己的蓝牙
+    /// 地址告诉它，我们不告诉，所以平常见到的是 `connected`）。
+    public enum Bluetooth: Int, Sendable, Equatable, CaseIterable {
+        case closed = 4128
+        case unconnected = 4129
+        case connected = 4130
+        case connectedSame = 4131
+    }
+
+    /// 从载荷里取车机蓝牙的状态。载荷不是 JSON 对象、没有这一项、或取值不认识，返回 nil。
+    public static func bluetooth(in body: Data) -> Bluetooth? {
+        guard let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+            let value = (object["bluetooth"] as? NSNumber)?.intValue
+        else { return nil }
+        return Bluetooth(rawValue: value)
+    }
+
+    /// 车机蓝牙状态的载荷（虚拟车机和用例用）。
+    public static func encode(_ state: Bluetooth) -> Data {
+        Data(#"{"bluetooth":\#(state.rawValue)}"#.utf8)
     }
 
     /// 车端自己发起的开关事件。通知可能早于录音请求；不是授权、开录成功或收到 PCM 的证明。

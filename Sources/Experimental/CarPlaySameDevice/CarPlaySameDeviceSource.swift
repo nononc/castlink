@@ -466,6 +466,7 @@ public final class CarPlaySameDeviceSource: InitialScreenAdjustable, Sendable {
             setupPIN: config.setupPIN,
             deviceName: config.deviceName,
             deviceID: config.deviceID,
+            otherBluetoothIDs: config.otherBluetoothIDs,
             capabilities: capabilities,
             authSetup: authSetup,
             media: mediaHooks,
@@ -738,6 +739,12 @@ public final class CarPlaySameDeviceSource: InitialScreenAdjustable, Sendable {
         if config.declaresAudio, config.enablesSiriMicrophoneUplink || config.forwardsSiriAudio {
             startedFields.append(DiagnosticNote.Field("siriCarMic", "1"))
         }
+        // `bluetoothIDs` 里另报了接收端的蓝牙地址的那一遍，记一共报几个（地址本身不记）；平常只报设备标识，不带
+        // 这一项。
+        if !config.otherBluetoothIDs.isEmpty {
+            startedFields.append(
+                DiagnosticNote.Field("bluetoothIDs", "\(1 + config.otherBluetoothIDs.count)"))
+        }
         // 「恢复后重新连接」开着的那一遍带上门槛（毫秒）；没开的不带这一项。
         if let recall = config.recallsPhoneAfterFreeze, recall.nanos > 0 {
             startedFields.append(DiagnosticNote.Field("recallAfterFreezeMs", "\(recall.nanos / 1_000_000)"))
@@ -746,6 +753,8 @@ public final class CarPlaySameDeviceSource: InitialScreenAdjustable, Sendable {
 
         let dropDelay = dropPhoneAfter
         let recallAfterFreeze = config.recallsPhoneAfterFreeze
+        // 没有配件那一头可说的（不走 iAP2 的激活器）用不着光看不挂。
+        let watchForFreeze = iap2Handle == nil ? nil : config.watchesForFreeze
         let clock = env.clock
         let mediaTask = Task { [weak self] in
             var loggedFirstVideo = false
@@ -769,15 +778,27 @@ public final class CarPlaySameDeviceSource: InitialScreenAdjustable, Sendable {
                         }
                         await self.state.attachDropPhoneTimer(generation: generation, token: token)
                     }
-                    // 「恢复后重新连接」：出过画面了才看——之前手机还没来，冻不冻都没有哪一通可重建。挂在第一帧
-                    // 交出去之前，这一通之后手机走了再来也不重挂（看的是我们的进程，不是哪一条连接）。
-                    if let recallAfterFreeze, recallAfterFreeze.nanos > 0, let self {
-                        let lookout = FreezeLookout(clock: clock, threshold: recallAfterFreeze) {
+                    // 看着我们的进程有没有被冻过：出过画面了才看——之前手机还没来，冻不冻都没有哪一通可重建。
+                    // 挂在第一帧交出去之前，这一通之后手机走了再来也不重挂（看的是我们的进程，不是哪一条连接）。
+                    //
+                    // 醒来先告诉配件那一头「刚被暂停过」：暂停期间手机多半已经把这一通、连同那条配件链路收了，
+                    // 接下来请它重连要是没有回音，要早点收场、从头另起。「恢复后重新连接」开着的再由我们挂断
+                    // 手机（它还连着的话声音从此对不上拍）；没开的不挂断——可手机自己走了、请不回来是同一回事，
+                    // 所以那一声照说。
+                    let hangUpAfter = recallAfterFreeze.flatMap { $0.nanos > 0 ? $0 : nil }
+                    let hangsUp = hangUpAfter != nil
+                    if let self, let watchAfter = hangUpAfter ?? watchForFreeze, watchAfter.nanos > 0 {
+                        let lookout = FreezeLookout(clock: clock, threshold: watchAfter) {
                             [weak self] frozen in
-                            notes?.note(
-                                "carplay.same_device.recall",
-                                ["reason": "frozen", "frozenMs": "\(frozen.nanos / 1_000_000)"])
-                            self?.hangUpOnPhoneSoon(generation: generation)
+                            let frozenMs = "\(frozen.nanos / 1_000_000)"
+                            if hangsUp {
+                                notes?.note(
+                                    "carplay.same_device.recall", ["reason": "frozen", "frozenMs": frozenMs])
+                            } else {
+                                notes?.note("carplay.same_device.woke", ["frozenMs": frozenMs])
+                            }
+                            self?.hangUpOnPhoneSoon(
+                                generation: generation, afterFreeze: iap2Handle, onlyTelling: !hangsUp)
                         }
                         await self.state.attachFreezeLookout(generation: generation, lookout)
                     }
@@ -802,8 +823,7 @@ public final class CarPlaySameDeviceSource: InitialScreenAdjustable, Sendable {
                     let ending =
                         iap2Handle?.endingBeforeFirstPicture ?? Self.classifyEnding(reason: safeReason)
                     self?.lastEndingBox.set(ending)
-                    self?.lastInterruptionBox.set(
-                        safeReason == "control_reconnect_timeout" ? .phoneDidNotReturn : nil)
+                    self?.lastInterruptionBox.set(Self.interruption(forActivatorReason: safeReason))
                     env.notes?.note("carplay.same_device.activator_ended", ["reason": safeReason])
                     await self?.stopIfCurrent(generation: generation, reason: "activator_ended")
                     return
@@ -848,6 +868,10 @@ public final class CarPlaySameDeviceSource: InitialScreenAdjustable, Sendable {
     public func setSinkSuspended(_ suspended: Bool) async {
         if let loopback = await state.currentLoopback() {
             await loopback.setSinkSuspended(suspended)
+        }
+        // 配件那一头也要知道：被暂停之后请手机重连的那个短时限，只数接收端连着的时间。
+        if let handle = await state.currentHandle() as? IAP2ActivationHandle {
+            await handle.setReceiverConnected(!suspended)
         }
     }
 
@@ -983,15 +1007,35 @@ public final class CarPlaySameDeviceSource: InitialScreenAdjustable, Sendable {
         await teardown(expectedGeneration: generation, reason: reason)
     }
 
-    private func dropPhoneIfCurrent(generation: UInt64) async {
+    /// - Parameter handle: 是被系统暂停、醒来之后挂的：挂之前先对这个句柄说一声（`noteRecallAfterFreeze`）——
+    ///   暂停得久的，手机早把那条配件链路收了，这一轮请不回来，要早点收场、从头另起。
+    /// - Parameter onlyTelling: 只说那一声、不挂断（「恢复后重新连接」没开的那一遍）。
+    private func dropPhoneIfCurrent(
+        generation: UInt64, afterFreeze handle: IAP2ActivationHandle? = nil, onlyTelling: Bool = false
+    ) async {
         guard let loopback = await state.currentLoopback(generation: generation) else { return }
-        await loopback.hangUpOnPhone()
+        await handle?.noteRecallAfterFreeze()
+        if !onlyTelling { await loopback.hangUpOnPhone() }
     }
 
     /// 闹钟的回调里（不能等）叫：另起一个任务把手机这一通挂断。拿代次守着——到它跑的时候这一遍已经收场、
     /// 或者已经是下一遍了，就什么都不做；挂断之后照平时「手机走了」那条路请它重新来。
-    private func hangUpOnPhoneSoon(generation: UInt64) {
-        Task { await self.dropPhoneIfCurrent(generation: generation) }
+    /// - Parameter afterFreeze: 是被系统暂停、醒来之后挂的（见 `dropPhoneIfCurrent`）。
+    /// - Parameter onlyTelling: 只对句柄说那一声、不挂断。
+    private func hangUpOnPhoneSoon(
+        generation: UInt64, afterFreeze handle: IAP2ActivationHandle? = nil, onlyTelling only: Bool = false
+    ) {
+        Task { await self.dropPhoneIfCurrent(generation: generation, afterFreeze: handle, onlyTelling: only) }
+    }
+
+    /// 配件那一头为什么完的 → 出过画面之后算哪一种中断。请手机重连等到了时限是「手机没再连回来」；被暂停之后
+    /// 请它、几秒没来的另算一种，上层据此从头另起。别的不是中断。
+    static func interruption(forActivatorReason reason: String) -> ContentSourceInterruption? {
+        switch reason {
+        case "control_reconnect_timeout": return .phoneDidNotReturn
+        case "no_return_after_freeze": return .phoneSilentAfterFreeze
+        default: return nil
+        }
     }
 
     private func teardown(expectedGeneration: UInt64?, reason: String) async {
@@ -1024,7 +1068,7 @@ public final class CarPlaySameDeviceSource: InitialScreenAdjustable, Sendable {
                 await resources.handle.deactivate()
                 let preserveActivityOnEnding =
                     reason == "activator_ended"
-                    && (lastInterruptionBox.value == .phoneDidNotReturn
+                    && (lastInterruptionBox.value != nil
                         || lastEndingBox.value == .wifiCredentialsFailed
                         || lastEndingBox.value == .wifiRejoinTimedOut
                         || lastEndingBox.value == .wifiRejoinedWithoutConnection
@@ -1338,6 +1382,10 @@ extension CarPlaySameDeviceSource {
 
         func currentLoopback() -> CarPlayLoopbackSource? {
             active?.loopback
+        }
+
+        func currentHandle() -> (any SameDeviceActivationHandle)? {
+            active?.handle
         }
 
         func currentLoopback(generation: UInt64) -> CarPlayLoopbackSource? {

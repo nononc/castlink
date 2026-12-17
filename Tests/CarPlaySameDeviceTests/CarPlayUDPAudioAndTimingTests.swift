@@ -701,7 +701,8 @@ final class CarPlayUDPAudioAndTimingTests: XCTestCase {
         await phoneMicSocket.close()
     }
 
-    /// 实验开关 `siriCarMic` 对应的 `forwardsSiriAudio` / `enablesSiriMicrophoneUplink`：
+    /// 只管 Siri 的那一对开关 `forwardsSiriAudio` / `enablesSiriMicrophoneUplink`（原先由实验功能「Siri 使用车机
+    /// 麦克风」打开，那一项并进设置里的「通话和 Siri 使用车机」之后没有哪里再开它）：
     /// 只放行 Siri 语音识别流（`speechRecognition`）的上行与下行，通话流（`telephony`）保持原样不转发、不上行；
     /// 且 `applyAudioSwitches(leavesAudioToThePhone: true)` 会将四项语音与车麦开关全部关掉。
     func testSiriCarMicConfigOnlyForwardsAndUplinksSpeechRecognitionLeavingTelephonyAlone() async throws {
@@ -853,7 +854,7 @@ final class CarPlayUDPAudioAndTimingTests: XCTestCase {
         await phoneMicSocket.close()
     }
 
-    /// 仅开实验开关 `siriCarMic`（不开 `-CastLinkCarMicUplink` / `-CastLinkForwardVoiceAudio` 两个全局调试开关）：
+    /// 仅开只管 Siri 的那一对（不开 `forwardsVoiceAudio` / `enablesMicrophoneUplink` 那两个不分通话和 Siri 的）：
     /// `CarPlaySameDeviceSource` 端到端应记 `siriCarMic=1`、发出 Siri 麦克风请求并将车机 PCM 送达手机。
     func testCarPlaySameDeviceSourceSiriCarMicOnlyUplinksEndToEndWithoutDebugFlags() async throws {
         let clock = VirtualClock()
@@ -890,7 +891,7 @@ final class CarPlayUDPAudioAndTimingTests: XCTestCase {
         _ = try await source.start(prefer: .hd1080p30, env: env)
 
         let started = notes.snapshot().first { $0.topic == "carplay.same_device.started" }
-        XCTAssertEqual(started?["siriCarMic"], "1", "仅开 siriCarMic 时应记 siriCarMic=1")
+        XCTAssertEqual(started?["siriCarMic"], "1", "仅开只管 Siri 的那一对时应记 siriCarMic=1")
 
         let reqInbox = CarPlayTestStreamInbox(source.microphoneRequests())
         let initialReq = try await reqInbox.next(description: "麦克风初始状态应为 nil")
@@ -910,7 +911,7 @@ final class CarPlayUDPAudioAndTimingTests: XCTestCase {
             connectionID: streamConnectionID, phonePort: Int(phoneMicSocket.localPort))
         XCTAssertNotNil(receiverAudioPort)
 
-        let asked = try await reqInbox.next(description: "仅开 siriCarMic 时 Siri SETUP 应发出 24 kHz 请求")
+        let asked = try await reqInbox.next(description: "仅开只管 Siri 的那一对时 Siri SETUP 应发出 24 kHz 请求")
         XCTAssertEqual(asked, MicrophoneRequest(sampleRate: 24000))
 
         let chunk = Data((0..<960).map { UInt8(($0 &* 5 &+ 3) & 0xFF) })
@@ -929,6 +930,147 @@ final class CarPlayUDPAudioAndTimingTests: XCTestCase {
         await opened.event?.close()
         await opened.control.close()
         await phoneMicSocket.close()
+    }
+
+    /// 设置里「通话和 Siri 使用车机」配出来的那一组（`forwardsVoiceAudio` + `enablesMicrophoneUplink`，不开 Siri 那一对），
+    /// 照真手机打电话时开的那一路来：流 100、`telephony`、48 kHz 单声道（设备记录里每一通都是这个采样率）。
+    /// 端到端应记 `voiceAudio=1`、这一路的下行转给接收端并带上行（`forwards=1 micUplink=1`）、向上层要 48 kHz 的
+    /// 麦克风、把车机的 PCM 送到手机。
+    func testCarPlaySameDeviceSourceCarCallAudioUplinksATelephonyStreamAt48kEndToEnd() async throws {
+        let clock = VirtualClock()
+        let fabric = InMemoryFabric()
+        let datagramNet = InMemoryDatagramNetwork()
+        let receiverDatagrams = datagramNet.host("192.168.43.2")
+        let phoneDatagrams = datagramNet.host("192.168.43.1")
+        let phoneMicSocket = try phoneDatagrams.bind(port: 0, options: DatagramOptions())
+        let phoneMicInbox = CarPlayTestStreamInbox(phoneMicSocket.incoming)
+        let notes = UDPNoteRecorder()
+
+        let accessory = CarPlayCrypto.generateEd25519()
+        let controller = CarPlayCrypto.generateEd25519()
+        let controllerID = Data("iphone-call-e2e".utf8)
+        let config = CarPlaySameDeviceConfig(
+            deviceName: "CastLink-CallE2E",
+            advertisesAirPlayService: false,
+            forwardsVoiceAudio: true,
+            forwardsSiriAudio: false,
+            enablesMicrophoneUplink: true,
+            enablesSiriMicrophoneUplink: false,
+            accessoryLTSK: accessory.privateKey,
+            accessoryLTPK: accessory.publicKey,
+            knownControllers: [controllerID: controller.publicKey])
+
+        let source = CarPlaySameDeviceSource(
+            identityStore: StaticImportedIdentityStore(),
+            activator: NoopSameDeviceActivator(),
+            config: config,
+            localIPv4Fallback: "192.168.43.1")
+        let env = RuntimeEnv(
+            clock: clock, random: DeterministicRandom(), fabric: fabric,
+            datagrams: receiverDatagrams, notes: notes)
+        _ = try await source.start(prefer: .hd1080p30, env: env)
+
+        let started = notes.snapshot().first { $0.topic == "carplay.same_device.started" }
+        XCTAssertEqual(started?["voiceAudio"], "1", "通话和 Siri 的下行都转给接收端")
+        XCTAssertNil(started?["siriCarMic"], "只管 Siri 的那一对没开")
+
+        let reqInbox = CarPlayTestStreamInbox(source.microphoneRequests())
+        let initialReq = try await reqInbox.next(description: "麦克风初始状态应为 nil")
+        XCTAssertNil(initialReq)
+
+        let phoneEnv = RuntimeEnv(
+            clock: clock, random: DeterministicRandom(), fabric: fabric.host("192.168.43.1"),
+            datagrams: phoneDatagrams)
+        var opened = try await VirtualCarPlayPhone.open(
+            env: phoneEnv, controlEndpoint: config.controlEndpoint, host: "carplay-receiver",
+            controllerID: controllerID, controllerLTSK: controller.privateKey,
+            accessoryLTPK: accessory.publicKey, streamConnectionID: 1, wantsAudio: false,
+            answersCommands: true, onCommand: { _ in })
+        let streamConnectionID: UInt64 = 0xCAFE_BABE_0003
+        let receiverAudioPort = try await opened.askForMicrophone(
+            host: "carplay-receiver", audioType: "telephony", sampleRate: 48000,
+            connectionID: streamConnectionID, phonePort: Int(phoneMicSocket.localPort))
+        XCTAssertNotNil(receiverAudioPort, "通话流应答得出声音口")
+
+        let asked = try await reqInbox.next(description: "通话流 SETUP 后应发出 48 kHz 麦克风请求")
+        XCTAssertEqual(asked, MicrophoneRequest(sampleRate: 48000))
+
+        // 48 kHz 单声道的 20 毫秒是 960 个采样、1920 字节。
+        let chunkA = Data((0..<1920).map { UInt8(($0 &* 7 &+ 5) & 0xFF) })
+        let chunkB = Data((0..<1920).map { UInt8(($0 &* 3 &+ 1) & 0xFF) })
+        source.deliverMicrophoneAudio(MicrophoneAudio(sampleRate: 48000, pcm: chunkA))
+        source.deliverMicrophoneAudio(MicrophoneAudio(sampleRate: 48000, pcm: chunkB))
+        let inlet = PhoneMicrophoneInlet(sharedSecret: opened.secret, connectionID: streamConnectionID)
+        let first = try inlet.open(try await phoneMicInbox.next(description: "通话上行第 1 包").data)
+        let second = try inlet.open(try await phoneMicInbox.next(description: "通话上行第 2 包").data)
+        XCTAssertEqual(first.littleEndianPCM, chunkA)
+        XCTAssertEqual(second.littleEndianPCM, chunkB)
+        XCTAssertEqual([first.timestamp, second.timestamp], [0, 960], "时间戳按 48 kHz 的采样数走")
+        // 这一路起来时记的那一笔（上行的包到了手机，它一定已经起来了）。
+        let line = notes.snapshot().first {
+            $0.topic == "carplay.udp_audio.started" && $0["audioType"] == "telephony"
+        }
+        XCTAssertEqual(line?["forwards"], "1", "通话的下行转给接收端")
+        XCTAssertEqual(line?["micUplink"], "1", "通话的上行用接收端的麦克风")
+
+        await source.stop()
+        let released = try await reqInbox.next(description: "停投后应通知释放麦克风")
+        XCTAssertNil(released)
+        opened.eventTask?.cancel()
+        await opened.event?.close()
+        await opened.control.close()
+        await phoneMicSocket.close()
+    }
+
+    /// 实验功能「向手机报告车机蓝牙地址」配出来的那一样（`otherBluetoothIDs`）：同机源启动时记一共报几个蓝牙标识
+    /// （地址本身不记），手机来问 `/info` 时设备标识排头一个、车机的地址接在后面。平常（没配）只报设备标识、
+    /// 启动那一笔里没有这一项。
+    func testCarPlaySameDeviceSourceReportsTheCarBluetoothAddressAfterItsOwnDeviceID() async throws {
+        let carMAC = "AA:BB:CC:DD:EE:01"
+        for others in [[carMAC], []] {
+            let fabric = InMemoryFabric()
+            let notes = UDPNoteRecorder()
+            let accessory = CarPlayCrypto.generateEd25519()
+            var config = CarPlaySameDeviceConfig(
+                deviceName: "CastLink-BT", advertisesAirPlayService: false,
+                accessoryLTSK: accessory.privateKey, accessoryLTPK: accessory.publicKey)
+            config.otherBluetoothIDs = others
+            let source = CarPlaySameDeviceSource(
+                identityStore: StaticImportedIdentityStore(), activator: NoopSameDeviceActivator(),
+                config: config, localIPv4Fallback: "192.168.43.1")
+            let env = RuntimeEnv(
+                clock: VirtualClock(), random: DeterministicRandom(), fabric: fabric, notes: notes)
+            _ = try await source.start(prefer: .hd1080p30, env: env)
+
+            let started = notes.snapshot().first { $0.topic == "carplay.same_device.started" }
+            XCTAssertEqual(started?["bluetoothIDs"], others.isEmpty ? nil : "2")
+
+            let control = try await fabric.connect(to: config.controlEndpoint)
+            try await control.send(VirtualCarPlayPhone.request("GET", "/info", cseq: 1))
+            let inbox = CarPlayTestStreamInbox(control.incoming)
+            var received = Data()
+            var response: RTSPMessage.Response?
+            for _ in 0..<8 {
+                received.append(try await inbox.next(description: "GET /info 应答"))
+                if let (parsed, _) = try RTSPMessage.parseResponse(received) {
+                    response = parsed
+                    break
+                }
+            }
+            inbox.cancel()
+            guard case .dict(let info) = try BinaryPlist.parse(try XCTUnwrap(response).body) else {
+                return XCTFail("GET /info 应返回字典")
+            }
+            XCTAssertEqual(info["deviceID"], .string(config.deviceID))
+            XCTAssertEqual(
+                info["bluetoothIDs"], .array(([config.deviceID] + others).map { .string($0) }))
+            let everything = notes.snapshot().map { note in
+                note.topic + " " + note.fields.map { "\($0.name)=\($0.value)" }.joined(separator: " ")
+            }
+            XCTAssertFalse(everything.contains { $0.contains(carMAC) }, "地址不进诊断记录")
+            await control.close()
+            await source.stop()
+        }
     }
 
     func testCarPlaySameDeviceSourceDisablesMicrophoneUplinkByDefault() async {

@@ -108,7 +108,7 @@ Sources/Experimental/CarPlaySameDevice/CarPlaySameDeviceSource.swift: Task { [we
 Sources/Experimental/CarPlaySameDevice/CarPlaySameDeviceSource.swift: Task { [weak self, weak loopback] in
 Sources/Experimental/CarPlaySameDevice/CarPlaySameDeviceSource.swift: Task { await iap2Handle.notifyControlConnected() }
 Sources/Experimental/CarPlaySameDevice/CarPlaySameDeviceSource.swift: Task { await iap2Handle.notifyControlConnected() }
-Sources/Experimental/CarPlaySameDevice/CarPlaySameDeviceSource.swift: Task { await self.dropPhoneIfCurrent(generation: generation) }
+Sources/Experimental/CarPlaySameDevice/CarPlaySameDeviceSource.swift: Task { await self.dropPhoneIfCurrent(generation: generation, afterFreeze: handle, onlyTelling: only) }
 Sources/Experimental/CarPlaySameDevice/CarPlaySameDeviceSource.swift: _ = await Task { await signal.wait() }.value
 Sources/Experimental/CarPlaySameDevice/CarPlaySameDeviceSource.swift: let activatorTask = Task { [weak self] in
 Sources/Experimental/CarPlaySameDevice/CarPlaySameDeviceSource.swift: let mediaTask = Task { [weak self] in

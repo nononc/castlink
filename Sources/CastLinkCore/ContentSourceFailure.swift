@@ -34,6 +34,11 @@ public enum ContentSourceInterruption: Sendable, Equatable, CaseIterable {
     /// 手机断开了车载界面（投着的时候网络闪了一下、系统自己收了会话），再请了几次、等到时限都没有连回来。
     /// 用户可以试：确认手机连着 Wi‑Fi，然后重试。
     case phoneDidNotReturn
+    /// 我们的进程被系统暂停过（通话较长），醒来请手机重新连，几秒了它没有来：暂停期间手机已经把这一通收了，
+    /// 在原来这条配件链路上再请多少次它都不来（链路那一层照样回确认）。从头另起一个内容源（新的链路、重新
+    /// 识别）它才来——真机上暂停 107 秒之后请了 33 秒没来，重新开投 6 秒就连上了。上层据此对同一台接收端
+    /// 重新开始一次，不算失败；重新开始不了的（接收端这一刻没连着）照 `phoneDidNotReturn` 办。
+    case phoneSilentAfterFreeze
 }
 
 /// 内容源一帧画面都没出就结束时，它自己知道的原因：起来之后结束的由 `ProjectionSource.endingBeforeFirstPicture()`

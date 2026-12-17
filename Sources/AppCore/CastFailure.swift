@@ -207,7 +207,8 @@ public struct CastFailure: Sendable, Equatable {
     public static func sourceInterrupted(_ interruption: ContentSourceInterruption) -> CastFailure {
         let reason: Reason
         switch interruption {
-        case .phoneDidNotReturn: reason = .phoneDidNotReturn
+        // 被暂停之后手机没有回音的那一种：重新开始不了、要当失败说给用户时，和「手机没再连回来」是同一句。
+        case .phoneDidNotReturn, .phoneSilentAfterFreeze: reason = .phoneDidNotReturn
         }
         return CastFailure(stage: .media, reason: reason, detail: "ContentSourceInterruption.\(interruption)")
     }

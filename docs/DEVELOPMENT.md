@@ -353,8 +353,8 @@ Tools/xcode/build-ios.sh        # 针对 iOS 构建应用，不签名
 | `-CastLinkNoSafeArea` | `/info` 里不带安全区（开 `cornerMasks` 已自动关安全区） | 否（`#if DEBUG`） | 丙 | 同机源 | `debug.display param=safeArea status=applied value=0` |
 | `-CastLinkCornerMasks` | `/info` 里要圆角遮罩（同时关安全区） | 否（`#if DEBUG`） | 乙（已进：`cornerMasks`） | 同机源 | `debug.display param=cornerMasks status=applied value=1`；与实验开关 OR 合并 |
 | `-CastLinkNoPhysicalSize` | `/info` 里完全不写屏幕物理尺寸（探测用） | 否（`#if DEBUG`） | 丙 | 同机源 | `debug.display param=physicalSize status=applied value=0` |
-| `-CastLinkCarMicUplink` | 打开「车机麦克风上行送手机」整条链路（覆盖 Siri 与通话流；单用此参数时不硬请，车机无麦时不适用） | 否（`#if DEBUG`） | 乙（已进：`siriCarMic`，实验开关仅管 Siri 且含硬请） | 同机源 | `debug.display` 与 `debug.microphone` 各记 `param=carMicUplink`；与实验开关 OR 合并 |
-| `-CastLinkForwardVoiceAudio` | 通话 / Siri 下行语音解并转给接收端 | 否（`#if DEBUG`） | 乙（已进：`siriCarMic`，实验开关仅管 Siri） | 同机源 | `debug.display param=voiceAudio status=applied value=1`；与实验开关 OR 合并 |
+| `-CastLinkCarMicUplink` | 打开「车机麦克风上行送手机」整条链路（覆盖 Siri 与通话流；单用此参数时不硬请，车机无麦时不适用） | 否（`#if DEBUG`） | 乙（已转正：设置项「通话和 Siri 使用车机」，默认开启且含硬请） | 同机源 | `debug.display` 与 `debug.microphone` 各记 `param=carMicUplink`；与设置项 OR 合并 |
+| `-CastLinkForwardVoiceAudio` | 通话 / Siri 下行语音解并转给接收端 | 否（`#if DEBUG`） | 乙（已转正：设置项「通话和 Siri 使用车机」，默认开启） | 同机源 | `debug.display param=voiceAudio status=applied value=1`；与设置项 OR 合并 |
 | `-CastLinkPosixSockets` | 传输层换回 `PosixTransportFabric`（对照 `NWTransportFabric` Wi‑Fi 闪断表现） | 否（`#if DEBUG`） | 甲 | 苹果平台 | `debug.network fabric=posix` |
 | `-CastLinkNoGoodbyeBeforeLinkLoss` | 踢断 Wi‑Fi 重连前不先让亿连会话正常告别（对照组） | 否（`#if DEBUG`） | 甲 | 亿连 | `debug.network goodbyeBeforeLinkLoss=off` |
 | `-CastLinkNoLateClose` | 失败的亿连会话当场关连接、不留晚关（对照组） | 否（`#if DEBUG`） | 甲 | 亿连 | `debug.network lateClose=off` |

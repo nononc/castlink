@@ -14,7 +14,6 @@ final class BackgroundKeepAliveTests: XCTestCase {
         private var playing = false
         private var willPlay = true
         private var yielding = false
-        private var ringing = false
         private var duringPlay: (@Sendable () -> Void)?
 
         func play(rebuild: Bool) -> Bool {
@@ -33,9 +32,7 @@ final class BackgroundKeepAliveTests: XCTestCase {
 
         func isPlaying() -> Bool { lock.withLock { playing } }
 
-        func shouldYield() -> Bool { lock.withLock { yielding || ringing } }
-
-        func callInProgress() -> Bool { lock.withLock { ringing } }
+        func shouldYield() -> Bool { lock.withLock { yielding } }
 
         func stop() {
             lock.withLock {
@@ -47,14 +44,9 @@ final class BackgroundKeepAliveTests: XCTestCase {
         var log: [String] { lock.withLock { calls } }
         /// 系统把它停了（会话被关、被打断……）。
         func silence() { lock.withLock { playing = false } }
-        /// 没人叫它播，它自己又在播了（打断过去之后系统替我们接着播的那一种）。
-        func resumeOnItsOwn() { lock.withLock { playing = true } }
         func refuse(_ refusing: Bool) { lock.withLock { willPlay = !refusing } }
         /// 手机在通话（声音从听筒或蓝牙通话出去，或者会话在录音）。
         func inCall(_ calling: Bool) { lock.withLock { yielding = calling } }
-        /// 系统说有电话（响铃、接通都算）：这时也该让着。和上面那一种分开——语音助手走蓝牙通话的那条声道时
-        /// 是「该让着」而不是「有电话」。
-        func onThePhone(_ calling: Bool) { lock.withLock { ringing = calling } }
         /// 下一次 `play` 进行到一半时做这件事（只管一次）。
         func whilePlaying(_ work: @escaping @Sendable () -> Void) { lock.withLock { duringPlay = work } }
     }
@@ -67,15 +59,6 @@ final class BackgroundKeepAliveTests: XCTestCase {
         func turn(_ on: Bool) { lock.withLock { self.on = on } }
     }
 
-    /// 假的替身：记下每一次叫它顶上、叫它走。
-    private final class FakeStandIn: KeepAliveStandIn, @unchecked Sendable {
-        private let lock = NSLock()
-        private var calls: [String] = []
-        func begin() { lock.withLock { calls.append("begin") } }
-        func end() { lock.withLock { calls.append("end") } }
-        var log: [String] { lock.withLock { calls } }
-    }
-
     private struct Rig {
         let playback = FakePlayback()
         let clock = VirtualClock()
@@ -83,16 +66,15 @@ final class BackgroundKeepAliveTests: XCTestCase {
         let keepAlive: BackgroundKeepAlive
         /// 设置里的开关：用例里随时拨。
         let allowed = Switch(true)
-        /// 让着的那一段顶上来的替身，和实验功能里选没选它（默认没选）。
-        let standIn = FakeStandIn()
-        let wantsStandIn = Switch(false)
+        /// 该让着通话的时候是不是照播（实验功能「通话时继续播放静音」）：用例里随时拨，默认不照播。
+        let throughCalls = Switch(false)
 
         init() {
             let allowed = allowed
-            let wantsStandIn = wantsStandIn
+            let throughCalls = throughCalls
             keepAlive = BackgroundKeepAlive(
                 playback: playback, clock: clock, notes: notes, isAllowed: { allowed.isOn },
-                standIn: standIn, wantsStandIn: { wantsStandIn.isOn })
+                playsThroughCalls: { throughCalls.isOn })
         }
 
         /// 记下的每一条，写成 `status=… reason=… n=…` 的样子。
@@ -499,6 +481,57 @@ final class BackgroundKeepAliveTests: XCTestCase {
         XCTAssertEqual(world.playback.log, ["play", "play(rebuild)", "play"])
     }
 
+    /// 媒体服务重置落在不能播的那一段（进出蓝牙通话之后的冷却），之后旧播放器还报着「在播」：重置之后旧播放器
+    /// 作废了，它说在不在播都不算数——能播的头一眼就新建，不因为「还在播」放过去。
+    func testAMediaResetDuringTheHandsFreeCooldownRebuildsEvenIfTheOldPlayerStillSaysItIsPlaying() {
+        let world = Rig()
+        world.keepAlive.start()
+        world.keepAlive.disturbed(.routeChanged(.involvesHandsFree))
+        world.keepAlive.disturbed(.mediaServicesReset)
+        XCTAssertEqual(world.playback.log, ["play"], "冷却里不去播")
+
+        world.clock.advance(by: .seconds(6))
+
+        XCTAssertEqual(world.playback.log, ["play", "play(rebuild)"], "冷却过了的头一眼新建")
+        world.clock.advance(by: .seconds(4))
+        XCTAssertEqual(world.playback.log, ["play", "play(rebuild)"], "新建过一次就够了")
+    }
+
+    /// 通话中照播、媒体服务重置落在间隔里（刚照播过一次，重置这一下被间隔挡住）：间隔过了的头一眼新建，
+    /// 旧播放器还报着「在播」也一样。
+    func testAMediaResetInsideTheThroughCallGapIsRebuiltOnceTheGapIsOver() {
+        let world = Rig()
+        world.throughCalls.turn(true)
+        world.keepAlive.start()
+        world.playback.inCall(true)
+        world.playback.silence()
+        world.keepAlive.disturbed(.interruptionBegan)
+        world.keepAlive.disturbed(.mediaServicesReset)
+        XCTAssertEqual(world.playback.log, ["play", "play"], "间隔里不去播")
+
+        world.clock.advance(by: .seconds(6))
+
+        XCTAssertEqual(world.playback.log, ["play", "play", "play(rebuild)"])
+    }
+
+    /// 一次平常的重新播正播到一半，媒体服务重置了、而它自己那一下被挡住没播成（通话中照播的间隔已经被正播着的
+    /// 这一次占了）：正播着的这一次用的是旧播放器，它播完不能把「要新建」一起清掉。
+    func testAPlayThatWasUnderWayWhenTheMediaServicesResetDoesNotCancelTheRebuild() {
+        let world = Rig()
+        world.throughCalls.turn(true)
+        world.keepAlive.start()
+        world.playback.inCall(true)
+        world.playback.silence()
+        let keepAlive = world.keepAlive
+        world.playback.whilePlaying { keepAlive.disturbed(.mediaServicesReset) }
+        world.clock.advance(by: .seconds(2))
+        XCTAssertEqual(world.playback.log, ["play", "play"], "重置那一下被间隔挡住")
+
+        world.clock.advance(by: .seconds(6))
+
+        XCTAssertEqual(world.playback.log, ["play", "play", "play(rebuild)"], "间隔过了的头一眼新建")
+    }
+
     // MARK: - 打断通知里另带的两样：只记不判
 
     /// 「开始」带着系统说的原因：记在让着的那一笔里（`why=`），避免仅记开始/结束时无法区分打断原因。
@@ -694,6 +727,265 @@ final class BackgroundKeepAliveTests: XCTestCase {
                 "status=held reason=call",
             ])
         XCTAssertEqual(world.playback.log, ["play"])
+    }
+
+    // MARK: - 通话的时候照播（实验功能「通话时继续播放静音」）
+
+    /// 来电把静音打断：开着这一项的不等「结束」，当场重新播。这一笔带 `call=1`，这次打断就算过去了——之后每
+    /// 一眼只是看一眼。
+    func testPlayingThroughCallsAnInterruptionDuringACallIsReplayedAtOnce() {
+        let world = Rig()
+        world.throughCalls.turn(true)
+        world.keepAlive.start()
+        world.playback.inCall(true)
+        world.playback.silence()
+
+        world.keepAlive.disturbed(.interruptionBegan, detail: .init(why: "default"))
+
+        XCTAssertEqual(world.playback.log, ["play", "play"])
+        XCTAssertEqual(
+            world.recorded,
+            ["status=started", "status=revived reason=interruption_began n=1 interruptedMs=0 call=1"])
+
+        world.clock.advance(by: .seconds(20))
+        XCTAssertEqual(world.playback.log, ["play", "play"], "在播着：不再去动它")
+    }
+
+    /// 不是通话的打断（语音助手、导航播报——播放那一头没说该让着）：开着这一项也照旧让着，等「结束」。
+    func testPlayingThroughCallsLeavesAnInterruptionThatIsNotACallAlone() {
+        let world = Rig()
+        world.throughCalls.turn(true)
+        world.keepAlive.start()
+        world.playback.silence()
+
+        world.keepAlive.disturbed(.interruptionBegan)
+        world.clock.advance(by: .seconds(14))
+
+        XCTAssertEqual(world.playback.log, ["play"])
+        XCTAssertEqual(world.recorded, ["status=started", "status=held reason=interruption"])
+    }
+
+    /// 通话当中静音没在播（打断那一下没赶上、被系统又停了一次）：每 2 秒的那一眼照样重新播，不记「让着」。
+    func testPlayingThroughCallsTheWatchReplaysDuringACall() {
+        let world = Rig()
+        world.throughCalls.turn(true)
+        world.keepAlive.start()
+        world.playback.inCall(true)
+        world.playback.silence()
+
+        world.clock.advance(by: .seconds(2))
+
+        XCTAssertEqual(world.playback.log, ["play", "play"])
+        XCTAssertEqual(world.recorded, ["status=started", "status=revived reason=watchdog n=1 call=1"])
+    }
+
+    /// 通话中系统不让播：记一笔没成，隔 5 秒再试，不是每 2 秒去激活一次声音会话；中间那几眼什么都不记
+    /// （隔着不是让着）。
+    func testAThroughCallRevivalThatFailsIsTriedAgainOnlyEveryFiveSeconds() {
+        XCTAssertEqual(BackgroundKeepAlive.throughCallReplayGap, .seconds(5))
+        let world = Rig()
+        world.throughCalls.turn(true)
+        world.keepAlive.start()
+        world.playback.inCall(true)
+        world.playback.silence()
+        world.playback.refuse(true)
+
+        world.keepAlive.disturbed(.interruptionBegan)
+        XCTAssertEqual(world.playback.log, ["play", "play"], "打断一开始就试了一次")
+        world.clock.advance(by: .seconds(4))
+        XCTAssertEqual(world.playback.log, ["play", "play"], "5 秒之内的那两眼不去试")
+        world.clock.advance(by: .seconds(2))
+        XCTAssertEqual(world.playback.log, ["play", "play", "play"], "过了 5 秒的头一眼（第 6 秒）再试一次")
+
+        world.playback.refuse(false)
+        world.clock.advance(by: .seconds(6))
+        XCTAssertEqual(world.playback.log, ["play", "play", "play", "play"], "第 12 秒那一眼播起来了")
+        XCTAssertEqual(
+            world.recorded,
+            [
+                "status=started",
+                "status=revive_failed reason=interruption_began n=1 interruptedMs=0 call=1",
+                "status=revive_failed reason=watchdog n=2 interruptedMs=6000 call=1",
+                "status=revived reason=watchdog n=3 interruptedMs=12000 call=1",
+            ])
+    }
+
+    /// 通话中播起来了、紧接着又被系统停掉：不当场再播，也隔 5 秒——系统每次都马上停掉的话，不至于一条通知
+    /// 一次地连着去激活声音会话。
+    func testAThroughCallReplayThatIsStoppedAgainAtOnceIsNotRepeatedWithinFiveSeconds() {
+        let world = Rig()
+        world.throughCalls.turn(true)
+        world.keepAlive.start()
+        world.playback.inCall(true)
+        world.playback.silence()
+        world.keepAlive.disturbed(.interruptionBegan)
+        XCTAssertEqual(world.playback.log, ["play", "play"], "头一次当场播起来了")
+
+        world.playback.silence()
+        world.keepAlive.disturbed(.interruptionBegan)
+        world.clock.advance(by: .seconds(4))
+        XCTAssertEqual(world.playback.log, ["play", "play"], "又被停掉：5 秒之内不再播")
+        world.clock.advance(by: .seconds(2))
+
+        XCTAssertEqual(world.playback.log, ["play", "play", "play"], "过了 5 秒的头一眼（第 6 秒）再播")
+        XCTAssertEqual(
+            world.recorded,
+            [
+                "status=started",
+                "status=revived reason=interruption_began n=1 interruptedMs=0 call=1",
+                "status=revived reason=watchdog n=2 interruptedMs=6000 call=1",
+            ])
+    }
+
+    /// 两头同时到（每 2 秒的那一眼正播到一半，系统又报了一次「被打断」——两样不在一个线程上）：间隔是放行的
+    /// 那一下就占下的，只有一头去播。
+    func testTwoThroughCallReplaysArrivingTogetherPlayOnlyOnce() {
+        let world = Rig()
+        world.throughCalls.turn(true)
+        world.keepAlive.start()
+        world.playback.inCall(true)
+        world.playback.silence()
+        let keepAlive = world.keepAlive
+        world.playback.whilePlaying { keepAlive.disturbed(.interruptionBegan) }
+
+        world.clock.advance(by: .seconds(2))
+
+        XCTAssertEqual(world.playback.log, ["play", "play"], "正播到一半时来的那一次不再去播")
+        XCTAssertEqual(world.recorded, ["status=started", "status=revived reason=watchdog n=1 call=1"])
+    }
+
+    /// 通话中系统一直不让播：头 20 次逐条记，之后每 10 次留一条——全记的话一通长电话就把这一次投屏里保活
+    /// 这个主题的额度用完，后面的记录留不下。打断的「结束」没等到（每一笔都带 `interruptedMs=`）也照这个额度。
+    func testThroughCallAttemptsAreNotedTwentyTimesThenEveryTenth() {
+        XCTAssertEqual(BackgroundKeepAlive.throughCallNotesKept, 20)
+        let world = Rig()
+        world.throughCalls.turn(true)
+        world.keepAlive.start()
+        world.playback.inCall(true)
+        world.playback.silence()
+        world.playback.refuse(true)
+        world.keepAlive.disturbed(.interruptionBegan)
+
+        // 打断那一下试了第 1 次，之后每 6 秒一次（第 6、12……秒）：4 分钟里又试了 40 次。
+        world.clock.advance(by: .seconds(240))
+
+        XCTAssertEqual(world.playback.log.count, 42, "开的那一下 + 41 次")
+        let attempts = world.recorded.filter { $0.hasSuffix("call=1") }
+        XCTAssertEqual(attempts.count, 22, "头 20 次 + 第 30、40 次")
+        XCTAssertEqual(
+            Array(attempts.suffix(3)),
+            [
+                "status=revive_failed reason=watchdog n=20 interruptedMs=114000 call=1",
+                "status=revive_failed reason=watchdog n=30 interruptedMs=174000 call=1",
+                "status=revive_failed reason=watchdog n=40 interruptedMs=234000 call=1",
+            ])
+        XCTAssertEqual(world.recorded.count, 23, "除了开的那一笔，别的都没记")
+    }
+
+    /// 额度按一次保活数：停了再开，又从头逐条记。
+    func testTheThroughCallNoteBudgetStartsOverWithEachRun() {
+        let world = Rig()
+        world.throughCalls.turn(true)
+        world.keepAlive.start()
+        world.playback.inCall(true)
+        world.playback.silence()
+        world.playback.refuse(true)
+        world.keepAlive.disturbed(.interruptionBegan)
+        world.clock.advance(by: .seconds(150))
+        XCTAssertEqual(world.playback.log.count, 27, "上一次保活里试了 26 次，已经过了逐条记的那 20 次")
+        world.keepAlive.stop()
+        let before = world.recorded.count
+
+        world.playback.refuse(false)
+        world.keepAlive.start()
+        world.playback.silence()
+        world.playback.refuse(true)
+        world.clock.advance(by: .seconds(12))
+
+        XCTAssertEqual(
+            Array(world.recorded.dropFirst(before)),
+            [
+                "status=started call=1",
+                "status=revive_failed reason=watchdog n=1 call=1",
+                "status=revive_failed reason=watchdog n=2 call=1",
+            ])
+    }
+
+    /// 通话当中声音的去向进出蓝牙通话：开着这一项的不冷却，没在播就当场重新播。
+    func testPlayingThroughCallsAHandsFreeRouteChangeDoesNotQuietTheWatch() {
+        let world = Rig()
+        world.throughCalls.turn(true)
+        world.keepAlive.start()
+        world.playback.inCall(true)
+        world.playback.silence()
+
+        world.keepAlive.disturbed(.routeChanged(.involvesHandsFree))
+
+        XCTAssertEqual(world.playback.log, ["play", "play"])
+        XCTAssertEqual(world.recorded, ["status=started", "status=revived reason=route n=1 call=1"])
+    }
+
+    /// 投屏开始的那一刻正在通话：开着这一项的直接播，不记「让着」；这一笔也带 `call=1`。
+    func testPlayingThroughCallsACastStartingDuringACallPlays() async {
+        let world = Rig()
+        world.throughCalls.turn(true)
+        world.playback.inCall(true)
+
+        await world.keepAlive.castWillStart()
+
+        XCTAssertEqual(world.playback.log, ["play"])
+        XCTAssertEqual(world.recorded, ["status=started call=1"])
+    }
+
+    /// 投屏开始的那一刻正在通话、系统不让播：记 `failed call=1`，照样算开着；也从这一下起隔 5 秒才再试。
+    func testACastStartingDuringACallThatTheSystemRefusesIsRetriedAfterFiveSeconds() async {
+        let world = Rig()
+        world.throughCalls.turn(true)
+        world.playback.inCall(true)
+        world.playback.refuse(true)
+
+        await world.keepAlive.castWillStart()
+        XCTAssertTrue(world.keepAlive.isRunning)
+        world.clock.advance(by: .seconds(4))
+        XCTAssertEqual(world.playback.log, ["play"], "5 秒之内的那两眼不去试")
+        world.playback.refuse(false)
+        world.clock.advance(by: .seconds(2))
+
+        XCTAssertEqual(world.playback.log, ["play", "play"])
+        XCTAssertEqual(world.recorded, ["status=failed call=1", "status=revived reason=watchdog n=1 call=1"])
+    }
+
+    /// 通话当中 App 进了后台、静音没在播：开着这一项的当场重新播，答「保着」。
+    func testPlayingThroughCallsEnteringTheBackgroundDuringACallReplays() async {
+        let world = Rig()
+        world.throughCalls.turn(true)
+        world.keepAlive.start()
+        world.playback.inCall(true)
+        world.playback.silence()
+
+        let alive = await world.keepAlive.appDidEnterBackgroundWhileCasting()
+
+        XCTAssertTrue(alive)
+        XCTAssertEqual(world.playback.log, ["play", "play"])
+        XCTAssertEqual(world.recorded, ["status=started", "status=revived reason=background n=1 call=1"])
+    }
+
+    /// 这一项每到要判断的时候现问：通话当中关掉，下一眼起照旧让着。
+    func testTurningPlayingThroughCallsOffDuringACallGoesBackToYielding() {
+        let world = Rig()
+        world.throughCalls.turn(true)
+        world.keepAlive.start()
+        world.playback.inCall(true)
+        world.playback.silence()
+        world.clock.advance(by: .seconds(2))
+        XCTAssertEqual(world.playback.log, ["play", "play"])
+
+        world.throughCalls.turn(false)
+        world.playback.silence()
+        world.clock.advance(by: .seconds(10))
+
+        XCTAssertEqual(world.playback.log, ["play", "play"], "关掉之后通话中不再去播")
+        XCTAssertEqual(world.recorded.last, "status=held reason=call")
     }
 
     // MARK: - 重新播的当口正好停了
@@ -1000,509 +1292,6 @@ final class BackgroundKeepAliveTests: XCTestCase {
 
         XCTAssertFalse(world.keepAlive.isRunning)
         XCTAssertEqual(world.playback.log, ["play", "stop"])
-    }
-
-    // MARK: - 让着的那一段找替身顶着
-
-    /// 电话打了 10 秒还没挂：替身顶上（记一笔，带着这会儿因为什么让着）；电话挂了、静音播起来，替身走
-    /// （记一笔顶了多久）。
-    func testACallLongerThanTenSecondsBringsInTheStandInUntilSilencePlaysAgain() {
-        let world = Rig()
-        world.wantsStandIn.turn(true)
-        world.keepAlive.start()
-        world.playback.inCall(true)
-        world.playback.silence()
-
-        // 第 2 秒那一眼发现没在播、正在通话：从这时起让着。
-        world.clock.advance(by: .seconds(2))
-        XCTAssertEqual(world.recorded.last, "status=held reason=call")
-        world.clock.advance(by: .milliseconds(9900))
-        XCTAssertEqual(world.standIn.log, [], "让着还不到 10 秒：不叫")
-
-        world.clock.advance(by: .milliseconds(100))
-        XCTAssertEqual(world.standIn.log, ["begin"])
-        XCTAssertEqual(world.recorded.last, "status=standin reason=call")
-
-        // 通话又过了半分钟：还是它顶着，不重复叫。
-        world.clock.advance(by: .seconds(30))
-        XCTAssertEqual(world.standIn.log, ["begin"])
-        XCTAssertEqual(world.playback.log, ["play"], "通话中照旧不去播")
-
-        world.playback.inCall(false)
-        world.clock.advance(by: .seconds(2))
-        XCTAssertEqual(world.playback.log, ["play", "play"])
-        XCTAssertEqual(world.standIn.log, ["begin", "end"], "静音播起来了：替身走")
-        XCTAssertEqual(
-            Array(world.recorded.suffix(2)),
-            ["status=revived reason=watchdog n=1", "status=standin_ended ms=32000"])
-    }
-
-    /// 语音助手、导航播报打断几秒就过去：不到 10 秒静音又播起来了，替身一次都不叫，等它的那只闹钟也撤了。
-    func testAShortInterruptionNeverBringsInTheStandIn() {
-        let world = Rig()
-        world.wantsStandIn.turn(true)
-        world.keepAlive.start()
-
-        world.keepAlive.disturbed(.interruptionBegan)
-        world.playback.silence()
-        world.clock.advance(by: .seconds(5))
-        world.keepAlive.disturbed(.interruptionEnded)
-        XCTAssertEqual(world.recorded.last, "status=revived reason=interruption n=1")
-
-        XCTAssertEqual(world.clock.pendingCount, 1, "只剩每 2 秒的那一眼")
-        world.clock.advance(by: .seconds(30))
-        XCTAssertEqual(world.standIn.log, [])
-        XCTAssertFalse(world.recorded.contains { $0.hasPrefix("status=standin") })
-    }
-
-    /// 实验功能里没选这一档（默认）：电话打多久都不叫替身，也不为它挂闹钟——现在的做法不变。
-    func testWithoutTheOptionTheStandInIsNeverCalled() {
-        let world = Rig()
-        world.keepAlive.start()
-        world.playback.inCall(true)
-        world.playback.silence()
-
-        world.clock.advance(by: .seconds(2))
-        XCTAssertEqual(world.recorded.last, "status=held reason=call")
-        XCTAssertEqual(world.clock.pendingCount, 1, "只有每 2 秒的那一眼")
-        world.clock.advance(by: .seconds(120))
-
-        XCTAssertEqual(world.standIn.log, [])
-        XCTAssertEqual(world.recorded, ["status=started", "status=held reason=call"])
-    }
-
-    /// 让着的原因中途换了（被打断 → 进出蓝牙通话 → 确认在通话）：还是同一段，10 秒从头一条算起，替身只叫一次。
-    func testChangingReasonsWhileHoldingNeitherRestartsTheWaitNorCallsTheStandInTwice() {
-        let world = Rig()
-        world.wantsStandIn.turn(true)
-        world.keepAlive.start()
-        world.playback.inCall(true)
-
-        world.keepAlive.disturbed(.interruptionBegan)
-        world.playback.silence()
-        world.clock.advance(by: .seconds(6))
-        world.keepAlive.disturbed(.routeChanged(.involvesHandsFree))
-        XCTAssertEqual(world.recorded.last, "status=held reason=hfp")
-        world.clock.advance(by: .milliseconds(3900))
-        XCTAssertEqual(world.standIn.log, [])
-
-        world.clock.advance(by: .milliseconds(100))
-        XCTAssertEqual(world.standIn.log, ["begin"], "从头一条「让着」算起满 10 秒")
-        // 记的是顶上那一刻因为什么让着：冷却里的那一眼先看到的是「还被打断着」。
-        XCTAssertEqual(
-            world.recorded.filter { $0.hasPrefix("status=standin") }, ["status=standin reason=interruption"])
-
-        // 冷却过了、等「结束」也等过了头：每一眼问到的都是「还在通话」，接着让，替身不动。
-        world.clock.advance(by: .seconds(30))
-        XCTAssertEqual(world.recorded.last, "status=held reason=call")
-        XCTAssertEqual(world.standIn.log, ["begin"])
-    }
-
-    /// 通话中开的投：一开始就让着，满 10 秒替身顶上；电话挂了静音播起来，替身走。
-    func testACastStartedDuringACallBringsInTheStandInToo() async {
-        let world = Rig()
-        world.wantsStandIn.turn(true)
-        world.playback.inCall(true)
-
-        await world.keepAlive.castWillStart()
-        world.clock.advance(by: .milliseconds(9900))
-        XCTAssertEqual(world.standIn.log, [])
-        world.clock.advance(by: .milliseconds(100))
-        XCTAssertEqual(world.standIn.log, ["begin"])
-
-        world.playback.inCall(false)
-        world.clock.advance(by: .seconds(2))
-        XCTAssertTrue(world.playback.isPlaying())
-        XCTAssertEqual(world.standIn.log, ["begin", "end"])
-    }
-
-    /// 投屏结束：替身顶着的叫它走；还在等那 10 秒的把闹钟撤了，之后不再叫。
-    func testTheCastEndingSendsTheStandInAwayOrCallsOffTheWait() async {
-        let standing = Rig()
-        standing.wantsStandIn.turn(true)
-        await standing.keepAlive.castWillStart()
-        standing.playback.inCall(true)
-        standing.playback.silence()
-        standing.clock.advance(by: .seconds(12))
-        XCTAssertEqual(standing.standIn.log, ["begin"])
-
-        await standing.keepAlive.castDidEnd()
-        XCTAssertEqual(standing.standIn.log, ["begin", "end"])
-        XCTAssertEqual(
-            Array(standing.recorded.suffix(2)), ["status=standin_ended ms=0", "status=stopped revives=0"])
-        XCTAssertEqual(standing.clock.pendingCount, 0)
-
-        let waiting = Rig()
-        waiting.wantsStandIn.turn(true)
-        await waiting.keepAlive.castWillStart()
-        waiting.playback.inCall(true)
-        waiting.playback.silence()
-        waiting.clock.advance(by: .seconds(6))
-        XCTAssertEqual(waiting.recorded.last, "status=held reason=call")
-
-        await waiting.keepAlive.castDidEnd()
-        XCTAssertEqual(waiting.clock.pendingCount, 0, "等替身的那只闹钟也撤了")
-        waiting.clock.advance(by: .seconds(60))
-        XCTAssertEqual(waiting.standIn.log, [])
-    }
-
-    /// 同一次投屏里的第二通电话：替身再来一回。上一通留下的那只闹钟不算数——第二通同样要让满 10 秒。
-    func testASecondCallDuringTheSameCastBringsTheStandInBack() {
-        let world = Rig()
-        world.wantsStandIn.turn(true)
-        world.keepAlive.start()
-
-        for _ in 0..<2 {
-            world.playback.inCall(true)
-            world.playback.silence()
-            world.clock.advance(by: .seconds(14))
-            world.playback.inCall(false)
-            world.clock.advance(by: .seconds(2))
-        }
-        XCTAssertEqual(world.standIn.log, ["begin", "end", "begin", "end"])
-
-        // 第三通只打了 6 秒：不叫。
-        world.playback.inCall(true)
-        world.playback.silence()
-        world.clock.advance(by: .seconds(6))
-        world.playback.inCall(false)
-        world.clock.advance(by: .seconds(20))
-        XCTAssertEqual(world.standIn.log, ["begin", "end", "begin", "end"])
-    }
-
-    /// 电话挂了可是静音没播起来（系统还不让）：这一段没有静音在播，替身接着顶着，播起来了才走。
-    func testTheStandInStaysWhileSilenceStillCannotPlay() {
-        let world = Rig()
-        world.wantsStandIn.turn(true)
-        world.keepAlive.start()
-        world.playback.inCall(true)
-        world.playback.silence()
-        world.clock.advance(by: .seconds(12))
-        XCTAssertEqual(world.standIn.log, ["begin"])
-
-        world.playback.inCall(false)
-        world.playback.refuse(true)
-        world.clock.advance(by: .seconds(6))
-        XCTAssertEqual(world.standIn.log, ["begin"], "没播起来：不走")
-
-        world.playback.refuse(false)
-        world.clock.advance(by: .seconds(2))
-        XCTAssertEqual(world.standIn.log, ["begin", "end"])
-    }
-
-    /// 声音的去向进出蓝牙通话（电话挂断之后补来的那一条、车机切了一下通话声道），静音其实一直在播：这不是
-    /// 「没有静音在播」的那一段，替身不该来——来了就一直顶到投屏结束（之后每一眼看到的都是「在播」，没有人去
-    /// 叫它走）。
-    func testAHandsFreeRouteChangeWhileSilenceKeepsPlayingNeverBringsInTheStandIn() {
-        let world = Rig()
-        world.wantsStandIn.turn(true)
-        world.keepAlive.start()
-
-        world.keepAlive.disturbed(.routeChanged(.involvesHandsFree))
-        XCTAssertEqual(world.recorded.last, "status=held reason=hfp")
-        XCTAssertTrue(world.playback.isPlaying(), "前提：静音没被停")
-        world.clock.advance(by: .seconds(60))
-
-        XCTAssertEqual(world.standIn.log, [], "静音一直在播：不叫替身")
-        XCTAssertEqual(world.clock.pendingCount, 1, "只剩每 2 秒的那一眼，等替身的闹钟撤了")
-        XCTAssertFalse(world.recorded.contains { $0.hasPrefix("status=standin") })
-    }
-
-    /// 接着上一条：那一次「让着」留下的记号不能把后面真的那通电话挡住——电话来了照样从它开始算 10 秒。
-    func testACallAfterAHoldThatSilenceOutlastedStillBringsInTheStandIn() {
-        let world = Rig()
-        world.wantsStandIn.turn(true)
-        world.keepAlive.start()
-        world.keepAlive.disturbed(.routeChanged(.involvesHandsFree))
-        world.clock.advance(by: .seconds(20))
-        XCTAssertEqual(world.standIn.log, [])
-
-        // 第 20 秒来了电话：被打断、静音停了、声音走蓝牙通话。
-        world.playback.inCall(true)
-        world.keepAlive.disturbed(.interruptionBegan)
-        world.keepAlive.disturbed(.routeChanged(.involvesHandsFree))
-        world.playback.silence()
-        world.clock.advance(by: .milliseconds(9900))
-        XCTAssertEqual(world.standIn.log, [])
-        world.clock.advance(by: .milliseconds(100))
-        XCTAssertEqual(world.standIn.log, ["begin"], "从这通电话开始让着算起满 10 秒")
-
-        world.playback.inCall(false)
-        world.keepAlive.disturbed(.routeChanged(.backToMediaBluetooth))
-        XCTAssertEqual(world.standIn.log, ["begin", "end"])
-    }
-
-    /// 替身顶着的时候静音自己又在播了（没经过规则去播）：下一眼看到在播，替身就走。
-    func testTheStandInLeavesOnceSilenceIsFoundPlayingAgain() {
-        let world = Rig()
-        world.wantsStandIn.turn(true)
-        world.keepAlive.start()
-        world.playback.inCall(true)
-        world.playback.silence()
-        world.clock.advance(by: .seconds(12))
-        XCTAssertEqual(world.standIn.log, ["begin"])
-
-        world.playback.inCall(false)
-        world.playback.resumeOnItsOwn()
-        world.clock.advance(by: .seconds(2))
-
-        XCTAssertEqual(world.standIn.log, ["begin", "end"])
-        XCTAssertEqual(world.playback.log, ["play"], "规则没有去播")
-        XCTAssertEqual(world.recorded.last, "status=standin_ended ms=2000")
-    }
-
-    /// 等替身的闹钟到点的那一刻静音正好在播（下一眼还没来得及看到）：不叫。
-    func testTheStandInIsNotCalledIfSilenceIsPlayingWhenTheWaitIsOver() {
-        let world = Rig()
-        world.wantsStandIn.turn(true)
-        world.keepAlive.start()
-        world.playback.inCall(true)
-        world.playback.silence()
-        world.clock.advance(by: .seconds(2))
-        XCTAssertEqual(world.recorded.last, "status=held reason=call")
-
-        // 让着的第 9.5 秒静音自己又在播了；闹钟在第 10 秒（钟上第 12 秒）到点，比下一眼（第 12 秒那一眼排在它后面）早。
-        world.clock.advance(by: .milliseconds(9500))
-        world.playback.inCall(false)
-        world.playback.resumeOnItsOwn()
-        world.clock.advance(by: .seconds(10))
-
-        XCTAssertEqual(world.standIn.log, [])
-    }
-
-    /// 系统说有电话（响铃就算）：只等 3 秒就叫替身。系统给后台的那一段大约 30 秒、不保证，电话又是打断静音的事
-    /// 里唯一会一打好几分钟的——不值得再等满 10 秒。
-    func testAPhoneCallBringsInTheStandInAfterThreeSeconds() {
-        let world = Rig()
-        world.wantsStandIn.turn(true)
-        world.keepAlive.start()
-
-        world.playback.onThePhone(true)
-        world.playback.silence()
-        world.keepAlive.disturbed(.interruptionBegan)
-        world.clock.advance(by: .milliseconds(2900))
-        XCTAssertEqual(world.standIn.log, [], "响铃还不到 3 秒：不叫")
-        world.clock.advance(by: .milliseconds(100))
-        XCTAssertEqual(world.standIn.log, ["begin"])
-
-        // 响了 5 秒没接、挂了：静音播起来，替身走。
-        world.playback.onThePhone(false)
-        world.keepAlive.disturbed(.interruptionEnded)
-        XCTAssertEqual(world.standIn.log, ["begin", "end"])
-        XCTAssertEqual(world.clock.pendingCount, 1, "只剩每 2 秒的那一眼")
-    }
-
-    /// 别的事打断着（语音助手）的时候来了电话：下一眼看到有电话，还剩得比 3 秒久的那只闹钟换成 3 秒。
-    func testACallArrivingDuringAnotherHoldCutsTheRestOfTheWaitToThreeSeconds() {
-        let world = Rig()
-        world.wantsStandIn.turn(true)
-        world.keepAlive.start()
-        world.keepAlive.disturbed(.interruptionBegan)
-        world.playback.silence()
-        world.clock.advance(by: .seconds(4))
-
-        // 第 4 秒来了电话（没有另一条「被打断」来报）；第 6 秒那一眼看到它，从那时起 3 秒。
-        world.playback.onThePhone(true)
-        world.clock.advance(by: .milliseconds(4900))
-        XCTAssertEqual(world.standIn.log, [], "第 8.9 秒：还没到")
-        XCTAssertEqual(world.clock.pendingCount, 2, "那一眼和等替身的闹钟各一只：换过的那只撤了")
-        world.clock.advance(by: .milliseconds(100))
-        XCTAssertEqual(world.standIn.log, ["begin"], "第 9 秒：比原来的第 10 秒早")
-    }
-
-    /// 电话来得晚，原来的 10 秒眼看就到了：不往后推。
-    func testACallNearTheEndOfTheWaitDoesNotPushTheStandInLater() {
-        let world = Rig()
-        world.wantsStandIn.turn(true)
-        world.keepAlive.start()
-        world.keepAlive.disturbed(.interruptionBegan)
-        world.playback.silence()
-        world.clock.advance(by: .seconds(8))
-
-        world.playback.onThePhone(true)
-        world.clock.advance(by: .milliseconds(1900))
-        XCTAssertEqual(world.standIn.log, [])
-        world.clock.advance(by: .milliseconds(100))
-        XCTAssertEqual(world.standIn.log, ["begin"], "还是第 10 秒")
-        world.clock.advance(by: .seconds(5))
-        XCTAssertEqual(world.standIn.log, ["begin"], "换下来的闹钟不再响一次")
-    }
-
-    /// 上一段「让着」和这一段是同一个原因（都是进出蓝牙通话）：不另记一条，可是这一段照样从它开始算 10 秒。
-    /// 只在「另记一条」的时候才开始一段的话，这一段要等到换了原因（冷却过了、认出在通话）才开始，晚五六秒。
-    func testAHoldForTheSameReasonAsTheLastOneStillStartsItsOwnTenSeconds() {
-        let world = Rig()
-        world.wantsStandIn.turn(true)
-        world.keepAlive.start()
-        world.keepAlive.disturbed(.routeChanged(.involvesHandsFree))
-        world.clock.advance(by: .seconds(20))
-        XCTAssertEqual(world.recorded, ["status=started", "status=held reason=hfp"])
-
-        // 第 20 秒：声音又走了蓝牙通话，这一回静音真的停了。
-        world.playback.inCall(true)
-        world.playback.silence()
-        world.keepAlive.disturbed(.routeChanged(.involvesHandsFree))
-        XCTAssertEqual(world.recorded, ["status=started", "status=held reason=hfp"], "同一个原因：不另记")
-        world.clock.advance(by: .milliseconds(9900))
-        XCTAssertEqual(world.standIn.log, [])
-        world.clock.advance(by: .milliseconds(100))
-        XCTAssertEqual(world.standIn.log, ["begin"], "从这一回开始让着算起满 10 秒")
-    }
-
-    /// 替身那一头的两条不变式，拿一串定了种子的随机折腾来核（单线程、手拨的钟，每一遍都一样）：
-    /// - 替身顶着的时候静音一定没在播（每 2 秒的那一眼看过之后）；
-    /// - 开着、在通话、没有静音，连着这样满 14 秒（10 秒加两眼），替身一定在。
-    /// 另外一顶一走交替、停了之后不在顶着、不留闹钟。
-    func testThroughRandomDisturbancesTheStandInIsThereExactlyWhenSilenceIsNot() {
-        var checkedWhileStandingIn = 0
-        var owed = 0
-        var owedOnThePhone = 0
-        for round in 0..<120 {
-            let world = Rig()
-            world.wantsStandIn.turn(true)
-            world.keepAlive.start()
-            var seed = UInt64(round * 7919 + 3)
-            var silentInCallSince: Int64?
-            var silentOnThePhoneSince: Int64?
-            for step in 0..<300 {
-                seed = seed &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
-                switch (seed >> 33) % 13 {
-                case 0:
-                    world.playback.inCall(true)
-                    world.playback.silence()
-                    world.keepAlive.disturbed(.interruptionBegan)
-                case 1: world.clock.advance(by: .seconds(2))
-                case 2:
-                    world.playback.inCall(false)
-                    world.keepAlive.disturbed(.interruptionEnded)
-                case 3: world.keepAlive.disturbed(.routeChanged(.involvesHandsFree))
-                case 4: world.clock.advance(by: .seconds(11))
-                case 5:
-                    world.keepAlive.stop()
-                    world.keepAlive.start()
-                case 6:
-                    world.playback.silence()
-                    world.keepAlive.disturbed(.routeChanged(.other))
-                case 7: world.keepAlive.disturbed(.routeChanged(.backToMediaBluetooth))
-                case 8: world.playback.refuse(seed & 1 == 0)
-                case 9: world.keepAlive.disturbed(.mediaServicesReset)
-                case 10: world.playback.inCall(seed & 2 == 0)
-                case 11: world.playback.onThePhone(seed & 4 == 0)
-                default: world.playback.resumeOnItsOwn()
-                }
-                world.clock.advance(by: .seconds(2))
-                let log = world.standIn.log
-                let standingIn = log.last == "begin"
-                for (index, call) in log.enumerated() {
-                    XCTAssertEqual(call, index % 2 == 0 ? "begin" : "end", "第 \(round) 轮：没有一顶一走交替")
-                }
-                if standingIn {
-                    checkedWhileStandingIn += 1
-                    XCTAssertFalse(world.playback.isPlaying(), "第 \(round) 轮第 \(step) 步：静音在播，替身却顶着")
-                }
-                if !world.keepAlive.isRunning { XCTAssertFalse(standingIn) }
-                if world.keepAlive.isRunning, !world.playback.isPlaying(), world.playback.shouldYield() {
-                    if let since = silentInCallSince {
-                        if world.clock.now().nanos - since >= 14_000_000_000 {
-                            owed += 1
-                            XCTAssertTrue(standingIn, "第 \(round) 轮第 \(step) 步：通话里没有静音满 14 秒，替身没来")
-                        }
-                    } else {
-                        silentInCallSince = world.clock.now().nanos
-                    }
-                } else {
-                    silentInCallSince = nil
-                }
-                // 系统说有电话的：连着没有静音满 8 秒（那一眼看到电话最多晚 2 秒，加 3 秒，再加两眼的空当）就该在。
-                if world.keepAlive.isRunning, !world.playback.isPlaying(), world.playback.callInProgress() {
-                    if let since = silentOnThePhoneSince {
-                        if world.clock.now().nanos - since >= 8_000_000_000 {
-                            owedOnThePhone += 1
-                            XCTAssertTrue(standingIn, "第 \(round) 轮第 \(step) 步：有电话、没有静音满 8 秒，替身没来")
-                        }
-                    } else {
-                        silentOnThePhoneSince = world.clock.now().nanos
-                    }
-                } else {
-                    silentOnThePhoneSince = nil
-                }
-            }
-            world.keepAlive.stop()
-            XCTAssertNotEqual(world.standIn.log.last, "begin", "第 \(round) 轮：停了之后替身还顶着")
-            XCTAssertEqual(world.clock.pendingCount, 0, "第 \(round) 轮：停了之后还有闹钟")
-        }
-        // 前提：这一串折腾里两种情形都真的出现过很多回（数是定的：种子不变）。
-        XCTAssertGreaterThan(checkedWhileStandingIn, 1000)
-        XCTAssertGreaterThan(owed, 500)
-        XCTAssertGreaterThan(owedOnThePhone, 200)
-    }
-
-    /// 几个线程同时折腾（被打断、恢复、路由变化、拨钟、停了又开）：替身那一头看到的永远是一顶一走交替，最后
-    /// 停下来时一定不在顶着、不留闹钟。每一轮先单线程把替身叫上来，再放开——所以这几条不靠碰巧撞上才核得到。
-    func testUnderConcurrentDisturbancesTheStandInStillAlternatesAndIsGoneAfterTheStop() {
-        final class StrictStandIn: KeepAliveStandIn, @unchecked Sendable {
-            private let lock = NSLock()
-            private var on = false
-            private var outOfTurn = 0
-            func begin() {
-                lock.withLock {
-                    if on { outOfTurn += 1 }
-                    on = true
-                }
-            }
-            func end() {
-                lock.withLock {
-                    if !on { outOfTurn += 1 }
-                    on = false
-                }
-            }
-            var state: (on: Bool, outOfTurn: Int) { lock.withLock { (on, outOfTurn) } }
-        }
-        for round in 0..<12 {
-            let playback = FakePlayback()
-            let clock = VirtualClock()
-            let standIn = StrictStandIn()
-            let keepAlive = BackgroundKeepAlive(
-                playback: playback, clock: clock, notes: RecordingNotes(), standIn: standIn)
-            keepAlive.start()
-            playback.inCall(true)
-            playback.silence()
-            clock.advance(by: .seconds(12))
-            XCTAssertTrue(standIn.state.on, "前提：放开之前替身已经顶着")
-
-            DispatchQueue.concurrentPerform(iterations: 6) { worker in
-                var seed = UInt64(round * 131 + worker * 17 + 1)
-                for _ in 0..<200 {
-                    seed = seed &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
-                    switch (seed >> 33) % 10 {
-                    case 0:
-                        playback.inCall(true)
-                        playback.silence()
-                        keepAlive.disturbed(.interruptionBegan)
-                    case 1: clock.advance(by: .seconds(3))
-                    case 2:
-                        playback.inCall(false)
-                        keepAlive.disturbed(.interruptionEnded)
-                    case 3: keepAlive.disturbed(.routeChanged(.involvesHandsFree))
-                    case 4: clock.advance(by: .seconds(11))
-                    case 5:
-                        keepAlive.stop()
-                        keepAlive.start()
-                    case 6:
-                        playback.silence()
-                        keepAlive.disturbed(.routeChanged(.other))
-                    case 7: keepAlive.disturbed(.routeChanged(.backToMediaBluetooth))
-                    case 8: playback.refuse(seed & 1 == 0)
-                    default: clock.advance(by: .milliseconds(500))
-                    }
-                }
-            }
-            keepAlive.stop()
-            let seen = standIn.state
-            XCTAssertEqual(seen.outOfTurn, 0, "第 \(round) 轮：连着两次顶上、或者没顶着就叫走")
-            XCTAssertFalse(seen.on, "第 \(round) 轮：停了之后替身还顶着")
-            XCTAssertEqual(clock.pendingCount, 0, "第 \(round) 轮：停了之后还有闹钟")
-        }
     }
 
     // MARK: - 投屏开始时没播起来也算开着；回到前台叫一声

@@ -77,11 +77,26 @@ public enum Experiments {
     public static let videoBackpressure = "videoBackpressure"
     public static let ignoreActivation = "ignoreActivation"
     public static let quietWhenSilent = "quietWhenSilent"
-    public static let siriCarMic = "siriCarMic"
+    /// 「向手机报告车机蓝牙地址」：把车机的蓝牙地址写进报给手机的 `bluetoothIDs`——正规的车载会话里车机报的是
+    /// 它自己的蓝牙地址，手机据此在会话期间停用和这台车机的蓝牙通话、蓝牙音乐；我们平时报的是自己编的那个设备
+    /// 标识，手机不知道蓝牙上那台车机和投屏是同一台车，两边同时连着：手机把通话交给投屏，车机却经蓝牙知道有
+    /// 电话、占着自己的麦克风和喇叭，通话两头没有声音（真机上如此）。
+    ///
+    /// 地址从哪来：开投那一刻手机正用着的蓝牙音频设备（上车后就是车机；系统给的端口标识里带着地址，
+    /// `BluetoothAudioPort`），当场带上并按车机记着；那一刻手机的声音不在蓝牙上的，用这台车机名下记着的——以前
+    /// 看到过的，或者它在握手里自己给过的（`ReceiverBluetoothStore`；真机上那台亿连车机握手里不给）。
+    ///
+    /// 默认关：手机对我们这种会话照不照做没在真机上验过；开投那一刻手机用的要是蓝牙耳机，报上去的就是耳机。
+    /// 「投屏时传输声音」关着的那一遍不报——那时声音本来就靠车机蓝牙；「通话和 Siri 使用车机」关着的、接收端
+    /// 录不了麦克风的那一遍也不报——报了，电话交到车载会话里，这一头却不转它的声音。
+    public static let carBluetoothAddress = "carBluetoothAddress"
+    /// 「通话时继续播放静音」：保活用的静音在通话期间照播，不让着通话（`BackgroundKeepAlive` 的
+    /// `playsThroughCalls`）。让着的那一段没有静音在播，通话一长 App 就被系统挂起；现在靠「投屏期间使用定位」
+    /// 兜着，而在后台开始、之后 App 没到过前台的投屏里定位不起作用。通话中重新激活声音会话系统让不让、对通话
+    /// 有没有影响、App 是否因此不被挂起，都没在真机上验过，所以默认关。
+    public static let silenceThroughCalls = "silenceThroughCalls"
     /// 「车机热点信道」：请手机来连车机热点的那一包（`0x4301`）里带哪个信道（`wifiChannelNumber`）。
     public static let wifiChannel = "wifiChannel"
-    /// 「通话期间的处理」：通话把保活的静音打断、App 被系统冻住这件事怎么治（`CallFreezeRemedy`）。
-    public static let callFreeze = "callFreeze"
 
     /// 先后就是设置页上的先后。
     public static let all: [Experiment] = [
@@ -90,31 +105,10 @@ public enum Experiments {
         Experiment(cornerMasks, effect: .nextCast),
         Experiment(audioFeedbackV2, effect: .nextCast),
         Experiment(ignoreActivation, defaultOn: true, effect: .nextCast),
-        Experiment(siriCarMic, effect: .nextCast),
+        Experiment(carBluetoothAddress, effect: .nextCast),
+        Experiment(silenceThroughCalls, effect: .nextCast),
         Experiment(wifiChannel, choices: ["ch36", "ch149", "ch153", "ch157", "ch161"], effect: .nextCast),
-        Experiment(callFreeze, choices: ["off", "rebuild", "location"], effect: .nextCast),
     ]
-
-    /// 「通话期间的处理」的三档；档的名字就是存档里的词（和 `all` 里那一行写的三档是同一组，用例对着）。
-    ///
-    /// 治的是这件事：通话会打断保活用的那段静音，通话一长（系统给后台的那几十秒用完）App 被系统冻住。车载
-    /// 连接多半还在，可手机那一头的声音从此对不上拍——真机上两次都是醒来之后音乐断断续续一分多钟；冻得久到
-    /// 连接整个重建的那一次声音是好的。两种治法各占一档、互斥，拿真机对比。
-    public enum CallFreezeRemedy: String, Sendable, CaseIterable {
-        /// 现在的做法：不管。
-        case off
-        /// 醒来就重建车载连接：内容源认出进程被冻过，把手机这一通挂断、请它重新连一次（画面断几秒）。
-        case rebuild
-        /// 通话时拿定位顶着：静音让着通话的那一段开定位，系统不冻 App（要「始终」定位权限）。
-        case location
-    }
-
-    /// 「通话期间的处理」选的那一档。没选过（nil）、不是表里那一项的档的，一律是现在的做法（不管）。
-    public static func callFreezeRemedy(_ option: String?) -> CallFreezeRemedy {
-        guard let option, case .choice(let options)? = find(callFreeze)?.kind, options.contains(option)
-        else { return .off }
-        return CallFreezeRemedy(rawValue: option) ?? .off
-    }
 
     /// 「车机热点信道」选的那一档是几号信道：档的名字是 `ch` 接信道号。没选过（nil）、不是表里那一项的档的，
     /// 一律是现在的做法 36。

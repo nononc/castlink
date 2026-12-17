@@ -552,6 +552,36 @@ final class CastHistoryTests: XCTestCase {
         XCTAssertEqual(rows["结束"], "车机未重新连接，已自动结束")
     }
 
+    /// 一遍投屏在记录里分成两段的那两种（控制器对同一台车重新开始：`cast.end` 之后紧跟着一笔 `cast.start`）：
+    /// 前一段的「结束」说的是为什么重新开始，不算失败，也不把记下来的那个词原样摆给用户。
+    func testASegmentThatEndedBecauseTheCastStartedOverSaysWhy() throws {
+        for (cause, zh, en) in [
+            ("formatChanged", "车机更改了画面布局，已重新开始", "The car changed its layout; started again"),
+            (
+                "phoneSilentAfterFreeze", "被系统暂停后手机未重新连接，已重新开始",
+                "The phone didn’t reconnect after a pause; started again"
+            ),
+        ] {
+            let ended =
+                castStart(at: 0) + [
+                    note("cast.picture.first", at: 6, [("n", "1"), ("afterMs", "6000")]),
+                    note(
+                        "cast.end", at: 300,
+                        [
+                            ("n", "1"), ("cause", cause), ("frames", "8000"), ("afterMs", "300000"),
+                            ("restart", "1"),
+                        ]),
+                ]
+            let entry = try XCTUnwrap(chinese.castHistory(ended, now: start + 400, timeZone: utc).first)
+            XCTAssertFalse(entry.failed, cause)
+            let rows = Dictionary(uniqueKeysWithValues: entry.detail.rows.map { ($0.title, $0.value) })
+            XCTAssertEqual(rows["结束"], zh)
+            let inEnglish = try XCTUnwrap(
+                CastPresentation(copy: .english).castHistory(ended, now: start + 400, timeZone: utc).first)
+            XCTAssertTrue(inEnglish.detail.rows.contains { $0.value == en }, cause)
+        }
+    }
+
     /// 出过画面之后手机没了本地网络、编排器停下来等网络（`link.waiting` 之后 Wi‑Fi 真掉了才记得到）：
     /// 投屏那几行数一下几次，排在「车载界面断开」前面。掉网先被发送报错发现的（`session.interrupted`，监听后来才报断）
     /// 没有 `link.lost`，一样要数；开始时就没有网络、等来了的那一次不算。

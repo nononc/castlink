@@ -823,7 +823,7 @@ public struct CastCopy: Sendable, Equatable {
         )
     }
     public var audioSection: String { pick("声音", "Audio") }
-    /// 这一次投屏的声音此刻是什么情况（「详情」里「声音」一行；车机把声音切走了时首页那一行也说）。
+    /// 这一次投屏的声音此刻是什么情况（「详情」和诊断里的完整说法）。
     public func audioState(_ audio: SessionAudio) -> String {
         switch audio {
         case .playing: return pick("正在传输", "Sending")
@@ -831,7 +831,7 @@ public struct CastCopy: Sendable, Equatable {
         case .displaced: return pick("车机正在播放其他音源", "Car is playing another source")
         case .off(.sourceHasNone): return pick("未传输（投屏内容无声音）", "Not sent (the content has no audio)")
         case .off(.receiverTakesNone): return pick("未传输（此车机不支持声音）", "Not sent (not supported by this car)")
-        // 「投屏时传输声音」关着开的投：这一遍的声音没经投屏走（首页「声音」那一行也是这一句，中文不超过 17 个字）。
+        // 「投屏时传输声音」关着开的投：这一遍的声音没经投屏走。
         case .off(.leftToPhone):
             return pick("未传输（声音由手机自行播放）", "Not sent (the phone plays its own audio)")
         // 这一遍本该带声音，手机却一路声音都没开：不是「暂无声音」——
@@ -864,6 +864,62 @@ public struct CastCopy: Sendable, Equatable {
             "This cast continues with the setting it started with."
         )
     }
+    /// 设置里的「投屏期间使用定位」（`CastSettings.locationWhileCasting`）：开关上的字。
+    public var locationWhileCasting: String { pick("投屏期间使用定位", "Use Location While Casting") }
+    /// 页脚：为什么要它、开了做什么、几时不灵、几时算数。真机上验过的只有几通电话，写「以便」，不写成一定管用。状态栏上
+    /// 的定位标记要说：整个投屏期间都亮着，不说的话用户以为 App 在偷偷定位。在后台开始的投屏要说：系统只认
+    /// 「在前台用着、退到后台接着用」的定位，在后台新开的保不住——真机上从头到尾没到过前台的那一遍照样被暂停，
+    /// 开投之后打开过一次 App 的那一遍保住了。
+    public var locationWhileCastingFooter: String {
+        pick(
+            "通话较长时，系统可能暂停在后台运行的 CastLink，投屏画面随之停止；开启后在投屏期间使用定位，以便通话期间保持运行，状态栏会显示定位标记，不读取也不保存位置信息。在后台开始的投屏，需在开始后打开一次 CastLink，此项方可生效；更改将于下次投屏时生效。",
+            "During a long call the system may pause CastLink in the background, which stops the cast picture; when on, CastLink uses location while casting so that it can keep running during calls, shows the location indicator in the status bar, and never reads or stores the location. For a cast started in the background, this takes effect only after CastLink has been opened once during that cast; changes take effect on the next cast."
+        )
+    }
+    /// 「投屏期间使用定位」开着而没有定位权限：页脚上面多这一句——这一项这会儿不生效、去哪里改。有权限
+    /// （「使用 App 期间」就够）的没有这一句（nil）。
+    public func locationAccessWarning(_ access: LocationAccess) -> String? {
+        switch access {
+        case .always, .whenInUse:
+            return nil
+        case .undetermined:
+            return pick(
+                "尚未允许使用定位，此项暂不生效。",
+                "Location access hasn’t been allowed yet, so this has no effect.")
+        case .denied:
+            return pick(
+                "定位权限已关闭，此项不生效。请在系统设置中允许 CastLink 使用定位。",
+                "Location access is off, so this has no effect. Allow location for CastLink in Settings.")
+        }
+    }
+    /// 上一句是「尚未允许」时那个按钮上的字：点了弹系统的定位权限询问。
+    public var allowLocationAccess: String { pick("允许使用定位", "Allow Location Access") }
+    /// 设置里的「恢复后重新连接」（`CastSettings.reconnectsAfterResume`）：开关上的字。
+    public var reconnectAfterResume: String { pick("恢复后重新连接", "Reconnect After Resuming") }
+    /// 页脚：为什么要它（被暂停过、恢复之后投屏声音断续）、开了做什么、代价（画面断几秒）、几时算数。
+    public var reconnectAfterResumeFooter: String {
+        pick(
+            "通话较长时，系统可能暂停在后台运行的 CastLink，恢复运行后投屏声音会断续一段时间；开启后在恢复运行时重新连接车载界面，以消除声音断续，画面将中断数秒。更改将于下次投屏时生效。",
+            "During a long call the system may pause CastLink in the background, and cast audio stutters for a while after it resumes; when on, CastLink reconnects the in-car interface as it resumes to clear the stutter, and the picture stops for a few seconds. Changes take effect on the next cast."
+        )
+    }
+    /// 设置里的「通话和 Siri 使用车机」（`CastSettings.voiceThroughCar`）：开关上的字。
+    public var voiceThroughCar: String { pick("通话和 Siri 使用车机", "Use Car for Calls and Siri") }
+    /// 页脚：开了做什么（声音经车机播放、用车机的麦克风，车机说没有麦克风也照试）、几时不灵（手机还连着车机
+    /// 的蓝牙电话时：手机照样把通话交给投屏，车机却经蓝牙知道有电话、占着自己的麦克风和喇叭，通话两头都没有
+    /// 声音——真机上六通里五通如此；关掉车机的蓝牙电话、或者在通话界面改用蓝牙就好）、几时算数。
+    public var voiceThroughCarFooter: String {
+        pick(
+            "开启后通话和 Siri 的声音经车机播放，并使用车机麦克风，车机未声明支持麦克风时仍会尝试；手机同时连接车机蓝牙电话时，通话可能无声，需关闭车机的蓝牙电话功能或在通话界面改用蓝牙。更改将于下次投屏时生效。",
+            "When on, calls and Siri play through the car and use the car’s microphone, which is tried even if the car doesn’t report one; if the phone is also connected to the car’s Bluetooth for calls, a call may have no sound until you turn off Bluetooth calling on the car or switch the call to Bluetooth on the phone. Changes take effect on the next cast."
+        )
+    }
+    /// 靠投屏声音的那几项在「投屏时传输声音」关着时置灰，说明换成这一句。
+    public var needsSendsAudio: String { pick("需先开启「\(sendsAudio)」。", "Turn on \(sendsAudio) first.") }
+    /// 靠「通话和 Siri 使用车机」的那一项（实验功能「向手机报告车机蓝牙地址」）在它关着时置灰，说明换成这一句。
+    public var needsVoiceThroughCar: String {
+        pick("需先开启「\(voiceThroughCar)」。", "Turn on \(voiceThroughCar) first.")
+    }
     /// 首页的投屏画面预览：设置里的开关和页脚。
     public var previewToggle: String { pick("首页显示投屏画面", "Show Cast Picture on Home") }
     public var previewFooter: String {
@@ -886,6 +942,24 @@ public struct CastCopy: Sendable, Equatable {
     public var millisecondsUnit: String { pick("毫秒", "ms") }
     public var carAudio: String { pick("车机声音", "Car Audio") }
     public var audioTransmitting: String { pick("传输中", "Sending") }
+    /// 首页只有一条短状态。手机没有交来声音和手机自行播放是两回事。
+    func homeAudioState(_ audio: SessionAudio) -> String {
+        switch audio {
+        case .playing: return audioTransmitting
+        case .idle: return pick("暂无声音", "Idle")
+        case .displaced: return pick("其他音源", "Other source")
+        case .off(.sourceHasNone): return pick("内容无声", "Silent content")
+        case .off(.receiverTakesNone): return pick("车机不支持", "Unsupported")
+        case .off(.leftToPhone): return pick("留在手机", "On phone")
+        case .off(.phoneSendsNone): return pick("手机未提供", "Phone not sending")
+        }
+    }
+    var homeNoData: String { pick("无数据", "No data") }
+    var homeData: String { pick("有数据", "Data") }
+    var homeSilent: String { pick("静音", "Silent") }
+    var homeFaint: String { pick("电平低", "Low level") }
+    var homeNoMicrophone: String { pick("无车麦", "No mic") }
+    var homeMicrophoneFailed: String { pick("转发失败", "Failed") }
     /// 旁白里两样之间的停顿。
     public var spokenPause: String { pick("，", ", ") }
     /// 屏上那一句给旁白念的样子：「 · 」换成停顿，单位的缩写和斜杠写全，拿不到的「—」说「暂无」。
@@ -956,8 +1030,8 @@ public struct CastCopy: Sendable, Equatable {
         case .failed: return pick("转发失败", "forwarding failed")
         }
     }
-    public var liveMicrophoneOff: String { pick("麦克风关闭", "mic off") }
-    /// 转车机麦克风的那一项开着、而这台车机在握手里明说它没有麦克风：不请它录，这里说一句。
+    /// 接收端明说它没有麦克风、这一头也不硬请它录的那一种：这里说一句。（转着麦克风而手机没在要的时候什么
+    /// 都不写：那是每一遍投屏的平常样子。）
     public var liveMicrophoneNone: String { pick("车机报告无麦克风", "car reports no mic") }
     public var liveStatsFooter: String {
         pick(
@@ -1020,8 +1094,11 @@ public struct CastCopy: Sendable, Equatable {
     public var previewPortrait: String { pick("竖屏", "Portrait") }
     /// 回到首页那张卡，预览接着显示。
     public var previewDone: String { pick("完成", "Done") }
+    public var previewCollapse: String { pick("收起工具栏", "Collapse controls") }
+    public var previewExpand: String { pick("展开工具栏", "Expand controls") }
+    public var previewMoveHint: String { pick("拖动可移动工具栏", "Drag to move the controls.") }
     public var previewControlHint: String {
-        pick("只有蓝框内的触摸会传到车机", "Only touches inside the blue frame go to the car.")
+        pick("触摸画面可操作车机，工具栏除外", "Touch the picture to control the car. The toolbar stays local.")
     }
     public var previewWatchHint: String {
         pick("仅观看，触摸不会传到车机", "View only. Touches won’t go to the car.")
@@ -1374,9 +1451,11 @@ public struct CastCopy: Sendable, Equatable {
         case Experiments.videoBackpressure: return pick("画面积压时暂缓取帧", "Pause Frame Requests When Backlogged")
         case Experiments.ignoreActivation: return pick("车机未激活时继续投屏", "Keep Casting to an Unactivated Car")
         case Experiments.quietWhenSilent: return pick("无声时不发送声音数据", "Send No Audio Data While Silent")
-        case Experiments.siriCarMic: return pick("Siri 使用车机麦克风", "Use Car Microphone for Siri")
+        case Experiments.carBluetoothAddress:
+            return pick("向手机报告车机蓝牙地址", "Report Car Bluetooth Address to Phone")
+        case Experiments.silenceThroughCalls:
+            return pick("通话时继续播放静音", "Keep Silent Audio Playing During Calls")
         case Experiments.wifiChannel: return pick("车机热点信道", "Car Hotspot Channel")
-        case Experiments.callFreeze: return pick("通话期间的处理", "Call Handling")
         default: return nil
         }
     }
@@ -1410,25 +1489,26 @@ public struct CastCopy: Sendable, Equatable {
                 "手机无声时不再向车机发送静音数据，以减少发热。重新出声时，开头可能缺失少许。",
                 "While the phone is silent, no silent audio is sent to the car, to reduce heat. "
                     + "When sound resumes, its very beginning may be cut off.")
-        case Experiments.siriCarMic:
+        case Experiments.carBluetoothAddress:
             return pick(
-                "将车机麦克风声音传给手机，并经车机播放 Siri 回复。车机未声明支持时仍会尝试，无声音输入时将自动停止。",
-                "Send the car’s microphone to the phone and play Siri responses through the car. "
-                    + "Attempts recording even when the car does not advertise a microphone, "
-                    + "and stops automatically if no audio arrives.")
+                "将开始投屏时手机正在使用的蓝牙音频设备（通常为车机）的地址报告给手机，以便手机在投屏期间停用与该设备的蓝牙通话和蓝牙音乐。当时手机使用的是蓝牙耳机的，被停用的将是耳机。",
+                "Tells the phone the address of the Bluetooth audio device it is using when casting starts "
+                    + "(usually the car), so that the phone can stop using Bluetooth calls and Bluetooth audio "
+                    + "with that device while casting. If the phone is using Bluetooth headphones at that "
+                    + "moment, the headphones are what stops.")
+        case Experiments.silenceThroughCalls:
+            return pick(
+                "CastLink 在后台靠播放静音保持运行，通话会中断静音。开启后在通话期间继续播放，以验证能否避免通话较长时被系统暂停。"
+                    + "可能影响通话声音。",
+                "CastLink stays running in the background by playing silent audio, which a call interrupts. When on, "
+                    + "it keeps playing during calls, to verify whether this stops the system from pausing CastLink "
+                    + "during a long call. May affect call audio."
+            )
         case Experiments.wifiChannel:
             return pick(
                 "请手机连接车机热点时告知的信道。用于验证与车机热点实际所用信道一致时，能否缩短连接用时。",
                 "The channel given to the phone when it is asked to join the car’s hotspot. Used to verify whether "
                     + "the phone joins sooner when it matches the channel the hotspot actually uses.")
-        case Experiments.callFreeze:
-            return pick(
-                "通话较长时，系统可能暂停 CastLink，恢复后声音会断续一段时间。可选择恢复后重新连接车载界面（画面将中断数秒），"
-                    + "或在通话期间使用定位保持运行（需「始终」允许定位，耗电略增）。",
-                "During a long call the system may pause CastLink, and sound stutters for a while after it resumes. "
-                    + "Choose to reconnect the in-car interface once CastLink resumes (the picture stops for a "
-                    + "few seconds), or to keep running during calls by using location (needs Always location "
-                    + "access and uses slightly more battery).")
         default: return nil
         }
     }
@@ -1436,59 +1516,24 @@ public struct CastCopy: Sendable, Equatable {
     /// 某项实验功能因其他设置关闭而暂不可用时的说明。
     public func experimentDisabledNote(_ id: String) -> String? {
         switch id {
-        case Experiments.siriCarMic:
-            return pick("需先开启「\(sendsAudio)」。", "Turn on \(sendsAudio) first.")
+        case Experiments.carBluetoothAddress:
+            return needsSendsAudio
         default: return nil
         }
     }
-
-    /// 「通话期间的处理」选着「通话时使用定位」、而定位权限不是「始终」：那一行的说明整句换成这一句——这一档
-    /// 这会儿不生效、去哪里改。权限是「始终」的没有这一句（nil）。「使用 App 期间」「始终」照系统设置里的叫法写。
-    public func locationAccessNote(_ access: LocationAccess) -> String? {
-        switch access {
-        case .always:
-            return nil
-        case .undetermined:
-            return pick(
-                "尚未授予定位权限，此选项暂不生效。",
-                "Location access hasn’t been granted yet, so this option has no effect.")
-        case .whenInUse:
-            return pick(
-                "定位权限为「使用 App 期间」，通话时无法开启定位，此选项不生效。请在系统设置中改为「始终」。",
-                "Location access is set to While Using the App, so location can’t be turned on during calls "
-                    + "and this option has no effect. Change it to Always in Settings.")
-        case .denied:
-            return pick(
-                "定位权限已关闭，此选项不生效。请在系统设置中允许 CastLink 使用定位，并选择「始终」。",
-                "Location access is off, so this option has no effect. Allow location for CastLink in Settings "
-                    + "and choose Always.")
-        }
-    }
-    /// 上一句是「尚未授予」时那个按钮上的字：点了弹系统的定位权限询问。
-    public var allowLocationAccess: String { pick("允许使用定位", "Allow Location Access") }
 
     /// 「几选一」的那一种，各档在界面上的叫法。这一项没有这一档的是 nil。
     ///
     /// 「车机热点信道」：各档叫「信道 N」，头一档（现在的做法）后面带「（默认）」。
-    /// 「通话期间的处理」：头一档「关闭（默认）」，另两档各说做什么。
     public func experimentOption(_ id: String, _ option: String) -> String? {
-        guard case .choice(let options)? = Experiments.find(id)?.kind, options.contains(option)
+        guard id == Experiments.wifiChannel, case .choice(let options)? = Experiments.find(id)?.kind,
+            options.contains(option)
         else { return nil }
-        switch id {
-        case Experiments.wifiChannel:
-            let number = Experiments.wifiChannelNumber(option)
-            if option == options.first {
-                return pick("信道 \(number)（默认）", "Channel \(number) (Default)")
-            }
-            return pick("信道 \(number)", "Channel \(number)")
-        case Experiments.callFreeze:
-            switch Experiments.callFreezeRemedy(option) {
-            case .off: return pick("关闭（默认）", "Off (Default)")
-            case .rebuild: return pick("恢复后重新连接", "Reconnect After Resuming")
-            case .location: return pick("通话时使用定位", "Use Location During Calls")
-            }
-        default: return nil
+        let number = Experiments.wifiChannelNumber(option)
+        if option == options.first {
+            return pick("信道 \(number)（默认）", "Channel \(number) (Default)")
         }
+        return pick("信道 \(number)", "Channel \(number)")
     }
 
     public var about: String { pick("关于", "About") }
@@ -2167,9 +2212,19 @@ public struct CastCopy: Sendable, Equatable {
         let text = String(format: "%.1f", seconds)
         return pick("+\(text) 秒", "+\(text) s")
     }
+    /// 一遍投屏在记录里分成几段时，前一段是怎么收的：车机换了布局、或者 App 被系统暂停之后手机没有回音，
+    /// 控制器对同一台车重新开始（`cast.end cause=formatChanged` / `phoneSilentAfterFreeze`）。别的照平常的说法。
     func historyEnding(_ cause: String) -> String {
-        guard cause == "formatChanged" else { return endingText(cause) }
-        return pick("车机更改了画面布局，已重新开始", "The car changed its layout; started again")
+        switch cause {
+        case "formatChanged":
+            return pick("车机更改了画面布局，已重新开始", "The car changed its layout; started again")
+        case "phoneSilentAfterFreeze":
+            return pick(
+                "被系统暂停后手机未重新连接，已重新开始",
+                "The phone didn’t reconnect after a pause; started again")
+        default:
+            return endingText(cause)
+        }
     }
     /// 「请求手机连接」那一步发没发保存的车机热点名称和密码。
     var historyWiFiSent: String { pick("已发送热点", "Hotspot sent") }

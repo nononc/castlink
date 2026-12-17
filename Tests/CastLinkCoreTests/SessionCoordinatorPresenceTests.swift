@@ -118,6 +118,7 @@ final class SessionCoordinatorPresenceTests: XCTestCase {
         var id: SinkID { inner.id }
         var capabilities: SinkCapabilities { inner.capabilities }
         var wantsGoodbyeBeforeLinkLoss: Bool { inner.wantsGoodbyeBeforeLinkLoss }
+        var recordsMicrophone: Bool { inner.recordsMicrophone }
         func castBegins() { inner.castBegins() }
         func discover(env: RuntimeEnv) -> AsyncStream<DiscoveredPeer> { inner.discover(env: env) }
         func peerEvents(env: RuntimeEnv) -> AsyncThrowingStream<PeerEvent, any Error> {

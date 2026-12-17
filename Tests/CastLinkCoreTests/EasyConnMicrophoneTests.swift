@@ -106,10 +106,12 @@ final class EasyConnMicrophoneTests: XCTestCase {
     // 照录，所以留了一个造宿时给的口子（预览工具的 `--car-mic-anyway`）。
 
     /// 车机说没有：`0x200F0` 不发，没有流，记一笔「车机报没有，没请」；这条会话报出去的也是「没有麦克风」。
+    /// 握手里报的蓝牙地址这条会话也报得出（整理成大写、冒号隔开）。
     func testACarThatSaysItHasNoMicrophoneIsNotAskedToRecord() async throws {
         let rig = Rig(packets: 4, carSaysItHasAMicrophone: false)
         let session = try await rig.connect()
         XCTAssertEqual(session.receiverHasMicrophone, false)
+        XCTAssertEqual(session.receiverBluetoothAddress, "AA:BB:CC:DD:EE:FF")
         let started = await session.startMicrophone(sampleRate: 16_000)
         XCTAssertNil(started, "没有流")
         XCTAssertEqual(rig.microphoneNotes(), ["state=unsupported rate=16000"])
@@ -143,10 +145,13 @@ final class EasyConnMicrophoneTests: XCTestCase {
         }
     }
 
-    /// 造宿时给了「车机说没有也照请」（实验开关 `siriCarMic` / 测试台对照）：照请，车机照录，记 `carMic=no forced=1`。
+    /// 造宿时给了「车机说没有也照请」（App 的组合根一直给着 / 测试台对照）：照请，车机照录，记 `carMic=no forced=1`。
+    /// 这条会话报出去的不是「没有麦克风」而是「不知道」——上层据「明说没有」在实时状态里写「车机报告无麦克风」，
+    /// 和这里实际照样去请对不上。
     func testAskingAnywayStillRecordsFromACarThatSaysItHasNone() async throws {
         let rig = Rig(packets: 2, carSaysItHasAMicrophone: false, askingAnyway: true)
         let session = try await rig.connect()
+        XCTAssertNil(session.receiverHasMicrophone, "照请的不当「没有」报上去")
         let started = await session.startMicrophone(sampleRate: 16_000)
         let stream = try XCTUnwrap(started)
         let packets = try await Self.collect(stream, packets: 2)
@@ -422,7 +427,76 @@ final class EasyConnMicrophoneTests: XCTestCase {
         XCTAssertEqual(note["signalMs"], "20")
         XCTAssertEqual(note["firstMs"], "17")
         XCTAssertEqual(note["maxGapMs"], "40")
+        XCTAssertEqual(note["peak"], "29041", "整段里最响的那个样本（0x7171）")
+        XCTAssertEqual(note["loudMs"], "20", "够得上人声的只有最后那 20 ms")
         XCTAssertTrue(note.fields.allSatisfy { Int($0.value) != nil }, "不记原始内容或设备标识")
+    }
+
+    /// `signalMs` 的门槛只比数字静音高一点（样本超过 8，满刻度的万分之二点几）：没接麦克风的输入口上的底噪、
+    /// 车里的环境声都算「有信号」，凭它看不出车机有没有收到人声。真机上六次 Siri 都是「全程有信号」、可 Siri
+    /// 每次听几秒就收了。所以另记两样只看大小的数：整段最响的样本 `peak`，和够得上人声的时长 `loudMs`
+    /// （那一块里最响的样本到了满刻度的 1/32，约 −30 dB）。只有底噪的一段：`signalMs` 是满的，`peak` 很小、
+    /// `loudMs` 是 0。
+    func testNoiseFloorCountsAsSignalButNotAsLoudEnoughForSpeech() async throws {
+        let rig = Rig(packets: 0)
+        let session = try await rig.connect()
+        let recording = await session.startMicrophone(sampleRate: 16000)
+        let stream = try XCTUnwrap(recording)
+        let car = rig.car
+        try await waitUntil("开录已到车机") { await car.mirror.microphoneRequests == [16000] }
+        // 三块 20 ms：两块底噪（样本在 ±200 上下），一块刚够不上门槛的（最响 1023）。
+        let hum = Data((0..<320).flatMap { index -> [UInt8] in index % 2 == 0 ? [200, 0] : [0x38, 0xFF] })
+        let almost = Data((0..<320).flatMap { index -> [UInt8] in index == 7 ? [0xFF, 0x03] : [20, 0] })
+        for block in [hum, hum, almost] {
+            await car.sendC2P(0x10060, block)
+        }
+        try await rig.everyPacketAcknowledged("三块底噪已收到")
+        _ = try await Self.collect(stream, packets: 3)
+        await session.stopMicrophone()
+        await session.teardown()
+        let note = try XCTUnwrap(rig.notes.notes(about: "easyconn.mic.samples").first)
+        XCTAssertEqual(note["pcmMs"], "60")
+        XCTAssertEqual(note["signalMs"], "60", "底噪也算「有信号」")
+        XCTAssertEqual(note["peak"], "1023")
+        XCTAssertEqual(note["loudMs"], "0", "没有一块够得上人声")
+
+        // 正好到门槛的那一块算够响。
+        let edge = Rig(packets: 0)
+        let edgeSession = try await edge.connect()
+        let edgeStarted = await edgeSession.startMicrophone(sampleRate: 16000)
+        let edgeStream = try XCTUnwrap(edgeStarted)
+        let edgeCar = edge.car
+        try await waitUntil("开录已到车机") { await edgeCar.mirror.microphoneRequests == [16000] }
+        let exact = Data((0..<320).flatMap { index -> [UInt8] in index == 7 ? [0x00, 0x04] : [20, 0] })
+        await edgeCar.sendC2P(0x10060, almost)
+        await edgeCar.sendC2P(0x10060, exact)
+        try await edge.everyPacketAcknowledged("两块已收到")
+        _ = try await Self.collect(edgeStream, packets: 2)
+        await edgeSession.stopMicrophone()
+        await edgeSession.teardown()
+        let atEdge = try XCTUnwrap(edge.notes.notes(about: "easyconn.mic.samples").first)
+        XCTAssertEqual(atEdge["peak"], "1024")
+        XCTAssertEqual(atEdge["loudMs"], "20", "只有正好到门槛的那一块")
+
+        // 再来一段：负的那一头最响（-32768）也认，够响的那一块算进去。
+        let second = Rig(packets: 0)
+        let again = try await second.connect()
+        let started = await again.startMicrophone(sampleRate: 16000)
+        let loudStream = try XCTUnwrap(started)
+        let secondCar = second.car
+        try await waitUntil("开录已到车机") { await secondCar.mirror.microphoneRequests == [16000] }
+        let speech = Data(
+            (0..<320).flatMap { index -> [UInt8] in index == 100 ? [0x00, 0x80] : [0x00, 0x04] })
+        await secondCar.sendC2P(0x10060, hum)
+        await secondCar.sendC2P(0x10060, speech)
+        try await second.everyPacketAcknowledged("两块已收到")
+        _ = try await Self.collect(loudStream, packets: 2)
+        await again.stopMicrophone()
+        await again.teardown()
+        let loud = try XCTUnwrap(second.notes.notes(about: "easyconn.mic.samples").first)
+        XCTAssertEqual(loud["peak"], "32768")
+        XCTAssertEqual(loud["loudMs"], "20")
+        XCTAssertEqual(loud["signalMs"], "40")
     }
 
     func testCarInitiatedMicStatusIsNotARequestOrProofOfRecording() async throws {
@@ -436,6 +510,22 @@ final class EasyConnMicrophoneTests: XCTestCase {
         XCTAssertTrue(requested.isEmpty)
         XCTAssertTrue(rig.microphoneNotes().isEmpty)
         XCTAssertEqual(rig.notes.notes(about: "easyconn.mic.switch").map { $0["event"] }, ["on", "off"])
+        await session.teardown()
+    }
+
+    /// 车机报它的蓝牙连没连着手机（`0x10460` 里的 `bluetooth`）：变一次记一笔 `easyconn.car.bluetooth`，说的是
+    /// 哪一种；接连报同一种的不重记。为什么要记：手机的蓝牙电话连着车机时，通话的声音两头不通；想让手机在投屏
+    /// 期间自己停用那条蓝牙（实验功能「向手机报告车机蓝牙地址」），停没停成从这一笔看得出来。
+    func testTheCarsBluetoothStateIsNotedEachTimeItChanges() async throws {
+        let rig = Rig(packets: 0)
+        let session = try await rig.connect()
+        for state in [4130, 4130, 1234, 4129, 4129, 4131, 4128] {
+            await rig.car.sendCarStatus(Data("{\"bluetooth\":\(state)}".utf8))
+        }
+        try await rig.everyPacketAcknowledged("车端状态都已应答")
+        XCTAssertEqual(
+            rig.notes.notes(about: "easyconn.car.bluetooth").map { $0["state"] },
+            ["connected", "unconnected", "connectedSame", "closed"])
         await session.teardown()
     }
 

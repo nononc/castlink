@@ -168,7 +168,6 @@ public final class SilenceLoopPlayer: @unchecked Sendable {
     private let prepareSession: @Sendable () -> Failure?
     private let makeLoop: @Sendable () -> (any SilenceLoop)?
     private let yieldNow: @Sendable () -> Bool
-    private let callNow: @Sendable () -> Bool
     private let notes: (any DiagnosticNotes)?
 
     private let lock = NSLock()
@@ -184,7 +183,6 @@ public final class SilenceLoopPlayer: @unchecked Sendable {
             prepareSession: { SilenceLoopPlayer.prepareSystemSession() },
             makeLoop: { SilenceLoopPlayer.makeSystemLoop() },
             shouldYield: { SilenceLoopPlayer.systemShouldYield() },
-            callInProgress: { SilenceLoopPlayer.systemCallInProgress() },
             notes: notes)
     }
 
@@ -192,13 +190,11 @@ public final class SilenceLoopPlayer: @unchecked Sendable {
         prepareSession: @escaping @Sendable () -> Failure?,
         makeLoop: @escaping @Sendable () -> (any SilenceLoop)?,
         shouldYield: @escaping @Sendable () -> Bool,
-        callInProgress: @escaping @Sendable () -> Bool = { false },
         notes: (any DiagnosticNotes)?
     ) {
         self.prepareSession = prepareSession
         self.makeLoop = makeLoop
         yieldNow = shouldYield
-        callNow = callInProgress
         self.notes = notes
     }
 
@@ -238,11 +234,6 @@ public final class SilenceLoopPlayer: @unchecked Sendable {
     /// 各个口的种类。
     public func shouldYield() -> Bool {
         yieldNow()
-    }
-
-    /// 系统说现在有没有电话（响铃、接通、保留着的都算；`SystemCalls`）。只问「有没有」。
-    public func callInProgress() -> Bool {
-        callNow()
     }
 
     private func startLocked(rebuild: Bool) -> Failure? {
@@ -302,10 +293,6 @@ public final class SilenceLoopPlayer: @unchecked Sendable {
             outputs: kinds(of: session.currentRoute.outputs), callInProgress: SystemCalls.anyInProgress())
     }
 
-    private static func systemCallInProgress() -> Bool {
-        SystemCalls.anyInProgress()
-    }
-
     private static func prepareSystemSession() -> Failure? {
         let session = AVAudioSession.sharedInstance()
         let category = category(of: session)
@@ -335,7 +322,6 @@ public final class SilenceLoopPlayer: @unchecked Sendable {
     /// macOS 上没有声音会话要配，也没有通话要让。
     private static func prepareSystemSession() -> Failure? { nil }
     private static func systemShouldYield() -> Bool { false }
-    private static func systemCallInProgress() -> Bool { false }
     #endif
 }
 

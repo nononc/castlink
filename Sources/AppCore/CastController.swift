@@ -49,6 +49,26 @@ public struct SourceRequest: Sendable, Equatable {
     /// `CarPlaySameDeviceConfig.applyAudioSwitches(leavesAudioToThePhone:)` 配）。同一遍里换布局重来、先起没接上
     /// 重新起的那几个带的都是开投时的这个值；投着的时候拨开关，下一次投屏才变。
     public let carriesAudio: Bool
+    /// 这一遍投屏里进程被系统挂起过、醒来时要不要主动请手机重新连一次：开投那一刻设置里「恢复后重新连接」的值
+    /// （`CastSettings.reconnectsAfterResume`），而且这一遍的声音经投屏走（`carriesAudio`）——重新连是为了治醒来
+    /// 之后投屏声音断续，声音留给手机的那一遍没有这回事。车载界面的源照它配
+    /// `CarPlaySameDeviceConfig.recallsPhoneAfterFreeze`。同一遍里换布局重来的那一趟带的是开投时的值。
+    public let reconnectsAfterResume: Bool
+    /// 这一遍投屏里通话和 Siri 的声音经不经接收端走：开投那一刻设置里「通话和 Siri 使用车机」的值
+    /// （`CastSettings.voiceThroughCar`），而且这一遍的声音经投屏走（`carriesAudio`）、这种接收端录得了麦克风
+    /// （`ProjectionSink.recordsMicrophone`）。true 时车载界面的源把
+    /// 通话、Siri 的下行转给接收端，上行用接收端的麦克风（`CarPlaySameDeviceConfig.forwardsVoiceAudio` /
+    /// `enablesMicrophoneUplink`）；控制器同一遍里把接收端的麦克风转给内容源。同一遍里换布局重来的那一趟带的
+    /// 是开投时的值。
+    public let carriesVoice: Bool
+    /// 报给手机的接收端蓝牙地址（`AA:BB:CC:DD:EE:FF`）：实验功能「向手机报告车机蓝牙地址」在开投那一刻开着、
+    /// 而且这一遍通话和 Siri 的声音经它走（`carriesVoice`），才带；别的为 nil——报了，手机不再用这台车机的蓝牙
+    /// 通话，电话交到车载会话里得有人转它的声音。带的是开投那一刻手机正用着的蓝牙音频设备的地址
+    /// （`CastEnvironment.bluetoothAudioPortUIDs`）；手机的声音那一刻不在蓝牙上的，带这台接收端名下记着的
+    /// （`ReceiverBluetoothStore`：以前看到过的，或者它在握手里自己报过的）。车载界面的源把它写进 `bluetoothIDs`
+    /// （`CarPlaySameDeviceConfig.otherBluetoothIDs`）。同一遍里换布局重来的那一趟带的是开投时的值。只在内存里传，
+    /// 不进任何记录。
+    public let receiverBluetoothAddress: String?
     /// 浏览器模式用户手动开投：允许配置的 Wi‑Fi 与手机当前网络不一致（或手机当前无 Wi‑Fi），
     /// 不拦 `wifi_subnet_mismatch` / `wifi_name_mismatch`，改为让系统切至目标 Wi‑Fi 并最多等 30 秒。
     /// 自动连接（`by=auto`）及车机模式为 false。
@@ -60,7 +80,9 @@ public struct SourceRequest: Sendable, Equatable {
     public init(
         receiverKey: String, receiverHasMicrophone: Bool? = nil, wifiForThisCast: CarWiFiCredentials? = nil,
         joinsWiFiFirst: Bool = false, receiverEndpoint: String? = nil, probesWithoutCredentials: Bool = false,
-        carriesAudio: Bool = true, allowsWiFiSwitch: Bool = false, startsInNightMode: Bool = false
+        carriesAudio: Bool = true, allowsWiFiSwitch: Bool = false, startsInNightMode: Bool = false,
+        reconnectsAfterResume: Bool = true, carriesVoice: Bool = false,
+        receiverBluetoothAddress: String? = nil
     ) {
         self.receiverKey = receiverKey
         self.receiverHasMicrophone = receiverHasMicrophone
@@ -71,6 +93,9 @@ public struct SourceRequest: Sendable, Equatable {
         self.carriesAudio = carriesAudio
         self.allowsWiFiSwitch = allowsWiFiSwitch
         self.startsInNightMode = startsInNightMode
+        self.reconnectsAfterResume = reconnectsAfterResume
+        self.carriesVoice = carriesVoice
+        self.receiverBluetoothAddress = receiverBluetoothAddress
     }
 
     /// 同一次投屏，已经在车机的网络上了。只有定位结果和所处阶段变了；不重读投屏中途改过的设置。
@@ -79,7 +104,9 @@ public struct SourceRequest: Sendable, Equatable {
             receiverKey: ReceiverInterfaceSize.key(for: peer), receiverHasMicrophone: receiverHasMicrophone,
             wifiForThisCast: wifiForThisCast, joinsWiFiFirst: false, receiverEndpoint: peer.id,
             probesWithoutCredentials: probesWithoutCredentials, carriesAudio: carriesAudio,
-            allowsWiFiSwitch: allowsWiFiSwitch, startsInNightMode: startsInNightMode)
+            allowsWiFiSwitch: allowsWiFiSwitch, startsInNightMode: startsInNightMode,
+            reconnectsAfterResume: reconnectsAfterResume, carriesVoice: carriesVoice,
+            receiverBluetoothAddress: receiverBluetoothAddress)
     }
 }
 
@@ -134,6 +161,11 @@ public struct CastEnvironment: Sendable {
     /// 把接收端那头的麦克风声音（车机的麦克风）转给内容源（车载界面里的语音助手、电话）。默认不转：连问都
     /// 不问内容源要不要，和没有这回事一样。眼下只有调试启动参数会打开它（方案在试）。
     public var relaysMicrophone = false
+    /// 手机这一刻的声音出口里蓝牙音频设备那几个端口的标识（系统给的，形如 `AA:BB:CC:DD:EE:FF-tacl`，见
+    /// `BluetoothAudioPort`）。实验功能「向手机报告车机蓝牙地址」开着、通话和 Siri 的声音又经接收端走的那一遍，
+    /// 控制器在开投那一刻读一次：手机正用着的那台蓝牙音频设备多半就是这台车机，把它的地址报给手机。那一项
+    /// 关着的不读。不给就只用接收端在握手里自己报的。
+    public var bluetoothAudioPortUIDs: (@Sendable () -> [String])?
     /// 「蓝牙上听到的车机一键开投」（`CastController.castToCarHeardOverBluetooth`）算不算数。默认不算，App 的
     /// 组合根打开（入口是首页「蓝牙听到车机」那一组）；整条链还没在实车上验过。
     public var allowsBluetoothCast = false
@@ -495,6 +527,7 @@ public actor CastController {
     private let memory: ReceiverMemory
     private let interfaceSizes: InterfaceSizeStore
     private let microphones: ReceiverMicrophoneStore
+    private let bluetoothAddresses: ReceiverBluetoothStore
     /// 「这一台再出现时不自动连」里说得出确定原因的那两种（见 `AutoConnectHoldOffs`；只在内存里）。
     private var holdOffs = AutoConnectHoldOffs()
     /// 每台车机的自动连接开关（默认开）。
@@ -1054,6 +1087,18 @@ public actor CastController {
         /// 这一遍开投那一刻「投屏时传输声音」开没开（`SourceRequest.carriesAudio`）。这一遍里不变：换布局重来的
         /// 那一趟照它，不重读设置。
         let carriesAudio: Bool
+        /// 这一遍开投那一刻「投屏期间使用定位」开没开（开投时告诉保活的那一声，`CastKeepAlive.castUsesLocation`）。
+        /// 这一遍里不变：换布局重来的那一趟照它，不重读设置。
+        var usesLocation = false
+        /// 这一遍造内容源时带的「醒来要不要请手机重新连一次」（`SourceRequest.reconnectsAfterResume`）。这一遍里
+        /// 不变：换布局重来的那一趟照它。
+        var reconnectsAfterResume = false
+        /// 这一遍造内容源时带的「通话和 Siri 的声音经不经接收端走」（`SourceRequest.carriesVoice`）和报给手机的
+        /// 接收端蓝牙地址（`SourceRequest.receiverBluetoothAddress`）。这一遍里不变：换布局重来的那一趟照它们。
+        var carriesVoice = false
+        var bluetoothAddressForPhone: String?
+        /// 这一遍已经记过 `cast.receiver.bluetooth` 那一笔了（重连出来的每条会话都会再报一次地址，只记头一回）。
+        var bluetoothAddressNoted = false
         /// 内容源交出来的声音按路记着（给人看的实时状态用）。
         let audioLanes: AudioLaneMeter
         /// 连着的那条会话是什么时候没的；连着的时候、头一次连上之前为 nil。
@@ -1083,6 +1128,7 @@ public actor CastController {
         case pace(SinkPace)
         /// 刚建好的那条会话上，接收端说了自己有没有麦克风。
         case microphone(Bool)
+        case bluetoothAddress(String)
         /// 刚建好的那条会话上，接收端在握手里报了自己的身份（照它在网络上宣告的那个样子）。
         case identity(String)
         /// 内容源交出了这一次投屏的第一帧画面。
@@ -1098,6 +1144,7 @@ public actor CastController {
         memory = ReceiverMemory(store: environment.store)
         interfaceSizes = InterfaceSizeStore(store: environment.store)
         microphones = ReceiverMicrophoneStore(store: environment.store)
+        bluetoothAddresses = ReceiverBluetoothStore(store: environment.store)
         carAutoConnect = CarAutoConnectStore(store: environment.store)
         carRecords = CarDataRegistry(store: environment.store, carWiFi: environment.carWiFi)
         rememberedCars = RememberedCars(store: environment.store)
@@ -4070,6 +4117,7 @@ public actor CastController {
         // 下面有几句要叫到外头去（连通性监听、保活），不把它们的工夫留给这一次投屏。
         session.task.cancel()
         environment.keepAlive?.observeAudio(forCast: nil)
+        environment.keepAlive?.castUsesLocation(false)
         castEndedForLiveStats()
         castEndedForReceiverReturn()
         environment.runtime.connectivity?.castUses(nil)
@@ -4297,11 +4345,26 @@ public actor CastController {
         let inheritsDisplacedAudio =
             automatic && audioWasDisplacedJustNow(on: stand?.awaited ?? knownAs ?? peer)
         audioDisplacedAtLastEnding = nil
+        // 通话和 Siri 的声音经不经接收端走：照这一刻的「通话和 Siri 使用车机」，而且这一遍的声音经投屏走、这种
+        // 接收端录得了麦克风（录不了的交过去，手机以为车上有麦克风，可没有人录得出声音）。
+        let carriesVoice =
+            state.settings.voiceThroughCar && state.settings.sendsAudio && sink.recordsMicrophone
+        // 报不报车机的蓝牙地址：实验功能那一项这一刻开着，而且通话和 Siri 的声音经它走的才报——报了，手机就
+        // 不再用这台车机的蓝牙通话，电话交给车载会话；这一头不转通话的声音的话，那通电话就没有声音了。
+        let bluetoothAddressForPhone =
+            carriesVoice && publishedExperiments.isOn(Experiments.carBluetoothAddress)
+            ? bluetoothAddressToReport(for: knownAs ?? peer, number: nextSessionNumber) : nil
         // 这一遍的声音经不经投屏走，照这一刻的「投屏时传输声音」：投着的时候再拨，下一次开投才读到。
         run(
             option, to: peer, via: sink, number: nextSessionNumber,
             startedBy: automatic ? (becauseHeard ? "heard" : "auto") : "user",
             carriesAudio: state.settings.sendsAudio,
+            // 这一遍要不要开着定位，同样照这一刻的「投屏期间使用定位」：保活那一头不自己去读存着的设置——它办到
+            // 那一步时已经过了一小会儿，这当中拨了开关会改到已经开始的这一遍。
+            usesLocation: state.settings.locationWhileCasting,
+            // 醒来要不要请手机重新连一次：照这一刻的「恢复后重新连接」，而且这一遍的声音经投屏走。
+            reconnectsAfterResume: state.settings.reconnectsAfterResume && state.settings.sendsAudio,
+            carriesVoice: carriesVoice, bluetoothAddressForPhone: bluetoothAddressForPhone,
             inheritsDisplacedAudio: inheritsDisplacedAudio,
             keepAliveReady: keepAliveLane?.castWillStart(), wifiForThisCast: wifiForThisCast,
             joinsWiFiFirst: joinsWiFiFirst, probing: probing,
@@ -4319,10 +4382,22 @@ public actor CastController {
     /// 把这个源投给这台接收端。
     /// - Parameter startedBy: 这一次是谁发起的，记进现场记录：`user`（用户点的）、`auto`（上次的车机出现时
     ///   自动连的）、`heard`（蓝牙里听到了一台认得出的车机，控制器自己经蓝牙要到热点起的）、`format`（接收端
-    ///   换了画面格式、内容源跟不上，控制器自己重新开始的）。
+    ///   换了画面格式、内容源跟不上，控制器自己重新开始的）、`freeze`（进程被系统暂停过、醒来手机没有回音，
+    ///   控制器自己重新开始的）。
     /// - Parameter carriesAudio: 这一遍的声音经不经投屏走（开投那一刻「投屏时传输声音」的值；换布局重来的那一趟
     ///   带的是原来那一趟的）。不经的：内容源不向手机要声音，接收端照「声音留给手机」办，快照里是
     ///   `.off(.leftToPhone)`。
+    /// - Parameter usesLocation: 这一遍要不要开着定位（开投那一刻「投屏期间使用定位」的值；换布局重来的那一趟
+    ///   带的是原来那一趟的）。出了 `cast.start` 那一笔就告诉保活（`CastKeepAlive.castUsesLocation`）。
+    /// - Parameter reconnectsAfterResume: 这一遍里进程被挂起过、醒来时要不要请手机重新连一次（开投那一刻
+    ///   「恢复后重新连接」的值，声音不经投屏走的那一遍为 false；换布局重来的那一趟带的是原来那一趟的）。造
+    ///   内容源时带上（`SourceRequest.reconnectsAfterResume`）。
+    /// - Parameter carriesVoice: 这一遍通话和 Siri 的声音经不经接收端走（开投那一刻「通话和 Siri 使用车机」的
+    ///   值，声音不经投屏走的那一遍为 false；换布局重来的那一趟带的是原来那一趟的）。造内容源时带上
+    ///   （`SourceRequest.carriesVoice`），并照它把接收端的麦克风转给内容源。
+    /// - Parameter bluetoothAddressForPhone: 这一遍报给手机的接收端蓝牙地址（实验功能「向手机报告车机蓝牙地址」
+    ///   开着、这台接收端报过地址的才有；换布局重来的那一趟带的是原来那一趟的）。造内容源时带上
+    ///   （`SourceRequest.receiverBluetoothAddress`）。
     /// - Parameter keepAliveReady: 保活那一头办完「要开始了」时结束的流；这一次投屏等它结束再去连接收端。
     ///   没接保活、或者是换布局重来的那一次（保活一直开着），为 nil。
     /// - Parameter receiverSaidNight: 这一遍投屏里接收端已经报过的昼夜（换布局重来的那一次从上一个内容源
@@ -4337,7 +4412,9 @@ public actor CastController {
     ///   换布局重来又是新的首连，同样要核对。
     private func run(
         _ option: SourceOption, to peer: DiscoveredPeer, via sink: any ProjectionSink,
-        number: Int, startedBy: String, carriesAudio: Bool, inheritsDisplacedAudio: Bool = false,
+        number: Int, startedBy: String, carriesAudio: Bool, usesLocation: Bool,
+        reconnectsAfterResume: Bool, carriesVoice: Bool, bluetoothAddressForPhone: String?,
+        inheritsDisplacedAudio: Bool = false,
         keepAliveReady: AsyncStream<Never>? = nil, receiverSaidNight: Bool? = nil,
         wifiForThisCast: CarWiFiCredentials? = nil, joinsWiFiFirst: Bool = false,
         probing: Bool = false, probeSettled: Bool = false,
@@ -4362,7 +4439,9 @@ public actor CastController {
             joinsWiFiFirst: joinsWiFiFirst,
             receiverEndpoint: peer.origin == .bluetooth ? nil : peer.id, probesWithoutCredentials: probing,
             carriesAudio: carriesAudio, allowsWiFiSwitch: switchesWiFi,
-            startsInNightMode: receiverSaidNight ?? phoneIsDark ?? false)
+            startsInNightMode: receiverSaidNight ?? phoneIsDark ?? false,
+            reconnectsAfterResume: reconnectsAfterResume, carriesVoice: carriesVoice,
+            receiverBluetoothAddress: bluetoothAddressForPhone)
         let sized: @Sendable (SourceRequest) -> any ProjectionSource = {
             [notes = environment.runtime.notes] request in
             SizedSource(
@@ -4379,6 +4458,8 @@ public actor CastController {
                 "audio": carriesAudio ? "carried" : "leftToPhone",
             ])
         environment.keepAlive?.observeAudio(forCast: number)
+        // 定位跟着实际的投屏走，不跟着保活的起止：快捷指令在后台等车的那一段也点着保活，那时没有投屏。
+        environment.keepAlive?.castUsesLocation(usesLocation)
         Self.noteExperiments(publishedExperiments, at: "cast", number: number, to: environment.runtime)
         // 「帧率上限」只有设置里全局的一条；投着的时候改了，下一次开始才生效。
         let settings = state.settings
@@ -4461,9 +4542,8 @@ public actor CastController {
             sink, by: settings, sourceProvidesAudio: content.capabilities.providesAudio,
             leavesAudioToThePhone: !carriesAudio, startingAt: lastPixels, fit: fit, firsts: firsts)
         let (runtime, policy) = (environment.runtime, environment.reconnect)
-        let relaysMicrophone =
-            (environment.relaysMicrophone || publishedExperiments.isOn(Experiments.siriCarMic))
-            && carriesAudio
+        // 接收端的麦克风转不转给内容源：这一遍通话和 Siri 的声音经接收端走的转（开投那一刻定的，这一遍里不变）。
+        let relaysMicrophone = (environment.relaysMicrophone || carriesVoice) && carriesAudio
         // 蓝牙一键开投的那一次：等网络的时限短一些，首连之前要先在网络上找到那台车机。
         let linkWaitAtStart =
             joinsWiFiFirst
@@ -4597,7 +4677,8 @@ public actor CastController {
                             onPresence: { report.yield(.presence($0)) },
                             onPace: { report.yield(.pace($0)) },
                             onReceiverMicrophone: { report.yield(.microphone($0)) },
-                            onReceiverIdentity: { report.yield(.identity($0)) })
+                            onReceiverIdentity: { report.yield(.identity($0)) },
+                            onReceiverBluetoothAddress: { report.yield(.bluetoothAddress($0)) })
                     }
                     group.addTask { await earlyEnding.untilTheCastShouldEnd() }
                     // 头一个有结果的：编排器跑完了，或者该结束了。不管哪一个，另一个都取消掉，再等编排器收完
@@ -4649,6 +4730,10 @@ public actor CastController {
                 peer: peer, waitsForFirstPicture: content.capabilities.firstPictureComesLater),
             source: source, probe: probe, firsts: firsts, task: task, coordinator: coordinator, audio: audio,
             frameRateCap: settings.maxFrameRate, carriesAudio: carriesAudio, audioLanes: audioLanes)
+        active?.usesLocation = usesLocation
+        active?.reconnectsAfterResume = reconnectsAfterResume
+        active?.carriesVoice = carriesVoice
+        active?.bluetoothAddressForPhone = bluetoothAddressForPhone
         active?.wifiToSave = wifiForThisCast
         active?.withoutCredentials = probing
         active?.standsIn = stand
@@ -5545,6 +5630,18 @@ public actor CastController {
                 environment.runtime.note(
                     "cast.receiver.microphone", ["n": "\(number)", "has": hasMicrophone ? "1" : "0"])
             }
+        case .bluetoothAddress(let address):
+            // 按接收端记下，下一次给它造内容源时可以带上。记录里只说记着了、变没变——地址本身不进记录。
+            let changed = bluetoothAddresses.remember(address, of: session.progress.peer)
+            if !session.bluetoothAddressNoted {
+                session.bluetoothAddressNoted = true
+                environment.runtime.note(
+                    "cast.receiver.bluetooth",
+                    [
+                        "n": "\(number)", "known": "1", "changed": changed ? "1" : "0",
+                        "reported": session.bluetoothAddressForPhone == nil ? "0" : "1",
+                    ])
+            }
         case .identity(let identity):
             theReceiverSaidWhoItIs(identity, in: &session)
             // 握手里报的编号就是这一次投屏认定的那一台的身份（宣告出来的和它是同一串；试连到的那一台刚照它认了）：
@@ -5711,9 +5808,18 @@ public actor CastController {
         // 这个编号的投屏到此为止（下面要是为换格式重来，重来的那一次是新的编号）。
         session.probeTimer?.cancel()
         session.joinWaitTimer?.cancel()
-        if let unfollowed, restart(session, for: unfollowed) { return }
+        if let unfollowed, restart(session, for: .format(unfollowed)) { return }
+        // 内容源说：我们的进程被系统暂停过，醒来请手机重连、几秒了它没有来。这不是失败——从头另起一个内容源
+        // 它才回得来。接收端这一刻连着的，对它重新开始一次；没连着的（熄火下车）没有哪一台可投，照下面
+        // 「手机没再连回来」那一种收场。（中断只在出过画面、又不是出错收场的时候才问得到。）
+        if interruption == .phoneSilentAfterFreeze, Self.isConnected(session.progress.phase),
+            restart(session, for: .phoneSilentAfterFreeze)
+        {
+            return
+        }
         active = nil
         environment.keepAlive?.observeAudio(forCast: nil)
+        environment.keepAlive?.castUsesLocation(false)
         castEndedForPreview()
         castEndedForLiveStats()
         castEndedForReceiverReturn()
@@ -5764,7 +5870,7 @@ public actor CastController {
         } else if let interruption {
             // 出过画面，内容源自己结束了，而且它说是断掉的：不是「投完了」。
             let failure = CastFailure.sourceInterrupted(interruption)
-            if interruption == .phoneDidNotReturn, !Self.isConnected(session.progress.phase) {
+            if !Self.isConnected(session.progress.phase) {
                 // 内容源说「手机没再连回来」，而这一刻接收端本来就没连着（熄火下车：车机下电，手机也离开了它的
                 // 网络）：和等车机等到了两分钟是同一种收场，不出失败卡——出过画面之后「等多久」只有控制器的
                 // 两分钟说了算，内容源自己的 30 秒时限只是先到了。
@@ -5842,6 +5948,33 @@ public actor CastController {
         stopDiscoveryIfIdleInBackground()
     }
 
+    /// 这一遍报给手机的车机蓝牙地址（实验功能「向手机报告车机蓝牙地址」开着、通话和 Siri 的声音经接收端走的
+    /// 那一遍才来问）。
+    ///
+    /// 先看手机这一刻的声音出口：正用着一台蓝牙音频设备的（上车后手机的蓝牙音乐、蓝牙通话连的就是车机），
+    /// 报它，并记到这台接收端名下；出口不在蓝牙上的（没连、这一刻声音在别处），报这台接收端名下记着的——以前
+    /// 看到过的，或者它在握手里自己报过的。都没有就不报。扫描到的、还没有稳定身份的那一台名下不记也查不到
+    /// （`ReceiverBluetoothStore`）：手机正用着的照样当场报，只是不留。
+    ///
+    /// 记一笔 `cast.phone.bluetooth`（有这个口子才记）：出口里有几个蓝牙端口、认没认出地址、和记着的比变没变、
+    /// 这一遍报没报。地址和端口标识都不进记录。
+    private func bluetoothAddressToReport(for car: DiscoveredPeer, number: Int) -> String? {
+        guard let readPorts = environment.bluetoothAudioPortUIDs else {
+            return bluetoothAddresses.address(of: car)
+        }
+        let ports = readPorts()
+        let inUse = ports.lazy.compactMap(BluetoothAudioPort.address(fromUID:)).first
+        let changed = inUse.map { bluetoothAddresses.remember($0, of: car, from: .phone) } ?? false
+        let reported = inUse ?? bluetoothAddresses.address(of: car)
+        environment.runtime.note(
+            "cast.phone.bluetooth",
+            [
+                "n": "\(number)", "ports": "\(ports.count)", "usable": inUse == nil ? "0" : "1",
+                "changed": changed ? "1" : "0", "reported": reported == nil ? "0" : "1",
+            ])
+        return reported
+    }
+
     /// 还没找到车，或发现了点名的那一行但握手前就被拒：自动再试仍要用这一组。已核对、已交给存储的不再补存。
     private func joiningToRepeat(after session: ActiveSession) -> RetryRound.Joining? {
         let peer = session.progress.peer
@@ -5857,13 +5990,22 @@ public actor CastController {
             awaitsConfirmation: pending)
     }
 
-    /// 接收端要的画面格式变了，而内容源不能在投屏中途改（车载界面的源就是这样；车机换一档布局就会碰到）：
-    /// 这不是失败。对同一台接收端、用同一种内容重新开始一次——新建的内容源按接收端现在要的格式出。
-    /// 界面上这段时间是「正在连接」。
+    /// 为什么对同一台接收端、用同一种内容重新开始一次（`restart`）。
+    private enum RestartReason {
+        /// 接收端要的画面格式变了，而内容源不能在投屏中途改（车载界面的源就是这样；车机换一档布局就会碰到）。
+        case format(SessionCoordinator.FormatChange)
+        /// 我们的进程被系统暂停过，醒来请手机重连，几秒了它没有来
+        /// （`ContentSourceInterruption.phoneSilentAfterFreeze`）：在旧的那条配件链路上它不会再来，新建的内容源
+        /// 起一条新的，手机才回得来。
+        case phoneSilentAfterFreeze
+    }
+
+    /// 这不是失败。对同一台接收端、用同一种内容重新开始一次——新建的内容源按接收端现在要的格式出、起一条新的
+    /// 配件链路。界面上这段时间是「正在连接」。和自动再试不一样：还是这一遍投屏，在后台也照办。
     ///
     /// 连着这样重来 `formatRestartLimit` 次、中间一帧画面都没出过，就不再试（返回 false，照常以失败结束）：
     /// 那多半是新格式内容源根本出不了，再试也是一样。
-    private func restart(_ session: ActiveSession, for change: SessionCoordinator.FormatChange) -> Bool {
+    private func restart(_ session: ActiveSession, for reason: RestartReason) -> Bool {
         let frames = session.probe.reading().totalFrames
         if session.firsts.hasSeenPicture { formatRestarts = 0 }
         let peer = session.progress.peer
@@ -5872,23 +6014,43 @@ public actor CastController {
             let option = environment.sources.first(where: { $0.id == session.sourceID })
         else { return false }
         formatRestarts += 1
-        // 换布局时保活不断，投屏记录会分段。下一段由 run 带着新编号重新观察。
+        // 换布局时保活不断，投屏记录会分段。下一段由 run 带着新编号重新观察。定位这一头中间不报「不要」：
+        // 多半是在后台重来的，关了在后台开不回来；重来的那一趟报的还是开投时的值。
         environment.keepAlive?.observeAudio(forCast: nil)
-        environment.runtime.note(
-            "cast.end",
-            [
-                "n": "\(session.number)", "cause": "formatChanged",
-                "from": Self.describe(change.from), "to": Self.describe(change.to), "frames": "\(frames)",
-                "afterMs": "\((environment.runtime.clock.now().nanos - session.startedAt.nanos) / 1_000_000)",
-                "restart": "\(formatRestarts)",
-            ])
+        let afterMs = (environment.runtime.clock.now().nanos - session.startedAt.nanos) / 1_000_000
+        switch reason {
+        case .format(let change):
+            environment.runtime.note(
+                "cast.end",
+                [
+                    "n": "\(session.number)", "cause": "formatChanged",
+                    "from": Self.describe(change.from), "to": Self.describe(change.to), "frames": "\(frames)",
+                    "afterMs": "\(afterMs)", "restart": "\(formatRestarts)",
+                ])
+        case .phoneSilentAfterFreeze:
+            environment.runtime.note(
+                "cast.end",
+                [
+                    "n": "\(session.number)", "cause": "phoneSilentAfterFreeze", "frames": "\(frames)",
+                    "afterMs": "\(afterMs)", "restart": "\(formatRestarts)",
+                ])
+        }
         active = nil
         castEndedForReceiverReturn()
         nextSessionNumber += 1
         // 接收端现在要的像素记进它那一份：画面多大由上层指定的接收端，重新开始的这一趟直接从它起步
         // （不然又从默认尺寸起步，观众连回来再报一遍，再重来一次）。
-        if interfaceSizes.rememberPixels(width: change.to.width, height: change.to.height, of: peer) {
+        if case .format(let change) = reason,
+            interfaceSizes.rememberPixels(width: change.to.width, height: change.to.height, of: peer)
+        {
             state.interfaceSizes = interfaceSizes.all()
+        }
+        // 记进现场记录的「谁起的」：换格式的那一种内容源要等接收端说了新格式才起；手机没有回音的那一种格式没变，
+        // 和平常开投一样（记着格式的接收端，内容源不等它连上就先起，手机早一点回来）。
+        let startedBy: String
+        switch reason {
+        case .format: startedBy = "format"
+        case .phoneSilentAfterFreeze: startedBy = "freeze"
         }
         // 新编排器会建一条全新的连接。既要继承点名的目标，也要认上一次握手才刚对上的编号。
         var stand = session.standsIn
@@ -5900,12 +6062,14 @@ public actor CastController {
         // 声音正被接收端别的音源占着的话，重新开始的这一次也先不出声（和自动连上时一样）。
         run(
             option, to: peer, via: sink, number: nextSessionNumber,
-            startedBy: "format", carriesAudio: session.carriesAudio,
+            startedBy: startedBy, carriesAudio: session.carriesAudio, usesLocation: session.usesLocation,
+            reconnectsAfterResume: session.reconnectsAfterResume, carriesVoice: session.carriesVoice,
+            bluetoothAddressForPhone: session.bluetoothAddressForPhone,
             inheritsDisplacedAudio: session.audio.snapshot == .displaced,
             receiverSaidNight: session.source.receiverDayNight, wifiForThisCast: session.wifiToSave,
             probing: session.withoutCredentials, probeSettled: session.probeSettled,
             allowsWiFiSwitch: session.allowsWiFiSwitch, standingIn: stand)
-        // 还是那一次投屏：谁起的、到点要不要向车机要，照原来的（`run` 按 `startedBy` 填的是「format」）。手机还没
+        // 还是那一次投屏：谁起的、到点要不要向车机要，照原来的（`run` 按 `startedBy` 填的不是「user」）。手机还没
         // 连进来就重来的，新的内容源说「那一句发出去了」时重新掐 3 秒；已经连进来过的不再掐。
         active?.startedByUser = session.startedByUser
         active?.asksCarWhenTheProbeTimesOut = session.asksCarWhenTheProbeTimesOut
@@ -5916,8 +6080,10 @@ public actor CastController {
         active?.hotspotWasTyped = session.hotspotWasTyped
         active?.carWasHeardOverBluetooth = session.carWasHeardOverBluetooth
         // 在后台重来的：保活那一问按新的编号再记一笔（进后台时问的那一笔记在上一个编号下，读记录的人
-        // 在新编号下找不到）。
-        if inBackground { askKeepAliveInBackground(castNumber: nextSessionNumber) }
+        // 在新编号下找不到）。「在后台开始投屏」起的那一遍也是在后台（控制器只是照前台的规矩办事），同样问。
+        if inBackground || actsInFrontWhileInBackground {
+            askKeepAliveInBackground(castNumber: nextSessionNumber)
+        }
         publish()
         return true
     }

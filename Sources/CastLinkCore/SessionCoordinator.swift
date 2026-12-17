@@ -719,6 +719,9 @@ public actor SessionCoordinator {
     ///   - onReceiverMicrophone: 每建好一条会话、而且接收端说得出自己有没有麦克风
     ///     （`SinkSession.receiverHasMicrophone` 不是 nil）时调一次，给的就是那个值；排在那条会话的
     ///     `.connected` 前面。说不出的不调。在编排器内同步调用，须轻量。
+    ///   - onReceiverBluetoothAddress: 每建好一条会话、而且接收端在握手里报了它的蓝牙地址
+    ///     （`SinkSession.receiverBluetoothAddress` 不是 nil）时调一次，紧跟在 `onReceiverMicrophone` 后面、
+    ///     `.connected` 前面。没报的不调。在编排器内同步调用，须轻量。
     ///   - onReceiverIdentity: 每建好一条会话、而且接收端在握手里报了自己的身份（`SinkSession.receiverIdentity`
     ///     不是 nil）时调一次，排在同一条会话的 `onReceiverMicrophone` 前面（那一项是按接收端记的，要先知道它
     ///     是谁）。没报的不调。在编排器内同步调用，须轻量。
@@ -749,7 +752,8 @@ public actor SessionCoordinator {
         onPresence: (@Sendable (SinkPresence) -> Void)? = nil,
         onPace: (@Sendable (SinkPace) -> Void)? = nil,
         onReceiverMicrophone: (@Sendable (Bool) -> Void)? = nil,
-        onReceiverIdentity: (@Sendable (String) -> Void)? = nil
+        onReceiverIdentity: (@Sendable (String) -> Void)? = nil,
+        onReceiverBluetoothAddress: (@Sendable (String) -> Void)? = nil
     ) async throws {
         // 一次 run 是一次投屏：声音的意愿从头来，结束时清掉。
         audioIntent = audioPaused ? .paused : audioDisplaced ? .displaced : .play
@@ -892,6 +896,7 @@ public actor SessionCoordinator {
         // 先说它是谁、再说它有没有麦克风：后一样是按接收端记的，试连到的那一台要先认成那台车机才记得到它名下。
         if let firstSaid { onReceiverIdentity?(firstSaid) }
         if let hasMicrophone = session.receiverHasMicrophone { onReceiverMicrophone?(hasMicrophone) }
+        if let address = session.receiverBluetoothAddress { onReceiverBluetoothAddress?(address) }
         onEvent?(.connected(session.negotiated))
         await adoptForAudio(session)
         if Task.isCancelled {
@@ -1105,6 +1110,7 @@ public actor SessionCoordinator {
             feed.nextSessionIsReady()
             if let identity = Self.identity(saidBy: session) { onReceiverIdentity?(identity) }
             if let hasMicrophone = session.receiverHasMicrophone { onReceiverMicrophone?(hasMicrophone) }
+            if let address = session.receiverBluetoothAddress { onReceiverBluetoothAddress?(address) }
             onEvent?(.connected(session.negotiated))
             // 发第一帧之前定好这条会话出不出声：声音被接收端别的音源占着、或上层要求停着的时候，
             // 新会话不能去声明声音（那会把接收端正在放的东西打断）。

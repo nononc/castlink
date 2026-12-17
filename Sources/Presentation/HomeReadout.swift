@@ -1,4 +1,5 @@
 import CastLinkAppCore
+import CastLinkCore
 import Foundation
 
 /// 首页的三列读数。每次开始订阅都重新取基准；实际成功发送的帧数与内容源交来的帧数分别计量。
@@ -25,10 +26,26 @@ public struct HomeReadout: Sendable, Equatable {
         }
     }
 
+    /// 有数据的通道才占一个图标。亮起表示这一路测到了信号，不表示车机已播出。
+    public struct AudioChannel: Equatable, Sendable {
+        public let lane: AudioFrame.Lane
+        public let hasSignal: Bool
+    }
+
+    public enum Microphone: Equatable, Sendable {
+        case waiting
+        case receiving(hasSignal: Bool)
+        case unavailable(String)
+        case warning(String)
+    }
+
     public struct Display: Equatable, Sendable {
         public let metrics: [Metric]
         public let audio: String
-        public let flowing: Bool
+        public let audioChannels: [AudioChannel]
+        public let microphone: Microphone?
+        public let spokenAudio: String
+        public var flowing: Bool { audioChannels.contains(where: \.hasSignal) }
         public let viewers: String?
     }
 
@@ -82,9 +99,13 @@ public struct HomeReadout: Sendable, Equatable {
 extension CastPresentation {
     /// 不沿用中断前的缓存。恢复传输后重新订阅，发送速率仍要等两份新样本。
     public var recoveringReadout: HomeReadout.Display {
+        emptyReadout(metrics: homeReadout(HomeReadout()).metrics, audio: copy.waitingForRecovery)
+    }
+
+    private func emptyReadout(metrics: [HomeReadout.Metric], audio: String) -> HomeReadout.Display {
         HomeReadout.Display(
-            metrics: homeReadout(HomeReadout()).metrics, audio: copy.waitingForRecovery,
-            flowing: false, viewers: nil)
+            metrics: metrics, audio: audio, audioChannels: [], microphone: nil,
+            spokenAudio: copy.carAudio + copy.spokenPause + copy.spoken(audio), viewers: nil)
     }
 
     public func homeReadout(_ readout: HomeReadout) -> HomeReadout.Display {
@@ -123,17 +144,47 @@ extension CastPresentation {
             metrics.append(.init(copy.sendBacklog, nil, ""))
         }
 
-        let flowing = stats?.audio.sendingSignal == true
-        let sound: String
-        if let audio = stats?.audio, flowing, audio.lanes.count == 1, audio.microphone == nil {
-            sound = copy.alongside(
-                copy.audioTransmitting, copy.kilohertz(Self.kilohertz(audio.lanes[0].sampleRate)))
-        } else if let audio = stats?.audio {
-            sound = audioLine(audio).map(\.text).joined(separator: LiveStatsLines.partSeparator)
-        } else {
-            sound = Self.missingValue
-        }
+        guard let stats else { return emptyReadout(metrics: metrics, audio: Self.missingValue) }
+        let audio = stats.audio
+        // lanes 包含这次投屏见过的所有通道；停传时即使源还在交包，也不点亮下行图标。
+        let active = audio.state == .playing ? audio.lanes.filter(\.flowing) : []
+        let status = homeAudioStatus(audio, active: active)
         return HomeReadout.Display(
-            metrics: metrics, audio: sound, flowing: flowing, viewers: stats?.viewers.map(copy.liveViewers))
+            metrics: metrics, audio: status,
+            audioChannels: active.map { .init(lane: $0.lane, hasSignal: $0.level == .audible) },
+            microphone: homeMicrophone(audio.microphone),
+            spokenAudio: spokenHomeAudio(audio, status: status), viewers: stats.viewers.map(copy.liveViewers))
+    }
+
+    private func homeAudioStatus(_ audio: LiveStats.Audio, active: [LiveStats.AudioLane]) -> String {
+        guard audio.state == .playing, !audio.sendingSignal else { return copy.homeAudioState(audio.state) }
+        guard !active.isEmpty else { return copy.homeNoData }
+        // 不能从未测到电平的压缩数据推断所有通道都在静音。
+        if active.contains(where: { $0.level == nil }) { return copy.homeData }
+        if active.contains(where: { $0.level == .faint }) { return copy.homeFaint }
+        return copy.homeSilent
+    }
+
+    private func homeMicrophone(_ mic: MicrophoneUplink?) -> HomeReadout.Microphone? {
+        switch mic {
+        case nil, .off?: return nil
+        case .on?: return .waiting
+        case .receiverHasNone?: return .unavailable(copy.homeNoMicrophone)
+        case .noData?: return .warning(copy.homeNoData)
+        case .receiving(_, let level, let delivery)?:
+            if delivery == .failed { return .warning(copy.homeMicrophoneFailed) }
+            return .receiving(hasSignal: level == .audible)
+        }
+    }
+
+    private func spokenHomeAudio(_ audio: LiveStats.Audio, status: String) -> String {
+        var details = audioLine(audio, nameSingleLane: true).map(\.text)
+        if audio.state == .playing && audio.lanes.isEmpty {
+            details[0] = status
+        } else if !audio.lanes.isEmpty && (audio.sendingSignal || audio.state == .idle) {
+            details.insert(status, at: 0)
+        }
+        return copy.carAudio + copy.spokenPause
+            + copy.spoken(details.joined(separator: LiveStatsLines.partSeparator))
     }
 }

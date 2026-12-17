@@ -871,6 +871,132 @@ final class SameDeviceControllerEndingIntegrationTests: XCTestCase {
             "停投之后不再看着：冻多久也不再记")
     }
 
+    /// 请不回来的那一种（真机上暂停 107 秒的那一回）：醒来请手机重连，它在暂停期间已经把这一通收了，在原来
+    /// 这条配件链路上请多少次都不来。以前要等满 30 秒才收场、还得靠自动再试（在后台不试）才重新投；现在 3 秒
+    /// 它没来连就收，控制器对
+    /// 同一台接收端当场重新开始一次——新的内容源起一条新的链路，手机回来，接着出画面。从头到尾是同一遍投屏，
+    /// 没有失败、不靠自动再试。
+    func testAfterALongFreezeASilentPhoneGetsAFreshSourceWithinTheSameCast() async throws {
+        let rig = try await startFreezeRig(recallsPhoneAfterFreeze: .seconds(5))
+        let noted: @Sendable (String) -> [DiagnosticNote] = { topic in
+            rig.notes.snapshot().filter { $0.topic == topic }
+        }
+
+        // 这台子上每秒都有一只「看有没有被冻过」的闹钟在重挂，分不出哪一只 1 秒的钟是谁的：一秒一秒地拨，每拨
+        // 一下让挂着的任务跑完。确切的秒数由激活器自己的用例看（`IAP2AccessorySessionTests`），这里看整条路。
+        @Sendable func passSeconds(atMost limit: Int, until done: @Sendable () async -> Bool) async -> Int? {
+            for second in 1...limit {
+                rig.clock.advance(by: .seconds(1))
+                for _ in 0..<12 {
+                    if await done() { return second }
+                    try? await Task.sleep(nanoseconds: 5_000_000)
+                }
+            }
+            return nil
+        }
+
+        // 1. 冻了两分钟：醒来挂断手机，满 1 秒去抖后那一句重请发出去。
+        rig.clock.suspendAndWake(for: .seconds(120))
+        let sawHungUp = await waitUntil {
+            noted("carplay.receiver.control").contains { $0["event"] == "hungUp" }
+        }
+        XCTAssertTrue(sawHungUp)
+        XCTAssertEqual(noted("carplay.same_device.recall").first?["frozenMs"], "119000")
+        let recalledAfter = await passSeconds(atMost: 4) {
+            let count = await rig.host.startSessionCount()
+            return count == 2 && !noted("carplay.iap2.reconnect_started").isEmpty
+        }
+        XCTAssertNotNil(recalledAfter, "那一句重请发出去了")
+
+        // 2. 手机一直不回来（链路层的确认它照回，和真机一样）：几秒就收，不等 30 秒；控制器当场对同一台接收端
+        // 重新开始。
+        let restartedAfter = await passSeconds(atMost: 8) {
+            noted("cast.start").count == 2 && noted("carplay.same_device.started").count == 2
+        }
+        XCTAssertNotNil(restartedAfter, "另起了一个内容源")
+        XCTAssertLessThanOrEqual(restartedAfter ?? 99, 5, "几秒之内，不是半分钟")
+        XCTAssertEqual(noted("carplay.iap2.no_return_after_freeze").first?["waitedMs"], "3000")
+        XCTAssertTrue(noted("carplay.iap2.control_reconnect_timeout").isEmpty)
+        XCTAssertEqual(
+            noted("carplay.same_device.activator_ended").map { $0["reason"] }, ["no_return_after_freeze"])
+        XCTAssertEqual(noted("cast.end").map { $0["cause"] }, ["phoneSilentAfterFreeze"])
+        XCTAssertEqual(noted("cast.start").map { $0["by"] }, ["user", "freeze"])
+        let restarting = await rig.controller.snapshot
+        XCTAssertNotNil(restarting.session, "还是这一遍投屏")
+        XCTAssertNil(restarting.lastFailure)
+        XCTAssertNil(restarting.lastEnding)
+        XCTAssertTrue(noted("cast.retry").isEmpty, "不靠自动再试")
+
+        // 3. 新的内容源走完识别、请手机来连；手机连上、送帧，接着出画面。看的是「识别完了、头一回请手机」那一笔
+        // （一个内容源一笔）——不数请了几句：旧的那一个到第 3 秒正好也该重发一句，和收场撞在同一拍，数不准。
+        XCTAssertEqual(noted("carplay.iap2.session_requested").count, 1, "前提：旧的那一个请过一回")
+        rig.clock.advance(by: .milliseconds(100))
+        let askedAgain = await waitUntil { noted("carplay.iap2.session_requested").count == 2 }
+        XCTAssertTrue(askedAgain, "新的链路上重新请了手机")
+        let framesBefore = rig.sink.videoFrameCount()
+        let phone2 = try await rig.connectPhone(2)
+        let resumed = await waitUntil {
+            guard case .streaming? = await rig.controller.snapshot.session?.phase else { return false }
+            return rig.sink.videoFrameCount() > framesBefore
+        }
+        XCTAssertTrue(resumed, "手机回来，接着出画面")
+        XCTAssertEqual(noted("cast.end").count, 1, "没有别的收场")
+
+        await phone2.close()
+        await rig.phone.close()
+        await rig.controller.stopCasting()
+    }
+
+    /// 「恢复后重新连接」没开的那一遍，也冻了两分钟，而且手机那一头在这期间自己把这一通收了（真机上没开这一项
+    /// 的三回：控制连接是对端断的，醒来请了 30 秒没有回音，以失败收场）。我们不主动挂断手机，可「被暂停之后请
+    /// 不回来」是同一回事：3 秒它没来连照样收，控制器照样对同一台接收端重新开始——不看这一项开没开。
+    func testWithoutTheOptionAPhoneThatLeftDuringTheFreezeAndStaysSilentStillGetsAFreshSource() async throws {
+        let rig = try await startFreezeRig(recallsPhoneAfterFreeze: nil, watchesForFreeze: .seconds(5))
+        let noted: @Sendable (String) -> [DiagnosticNote] = { topic in
+            rig.notes.snapshot().filter { $0.topic == topic }
+        }
+        @Sendable func passSeconds(atMost limit: Int, until done: @Sendable () async -> Bool) async -> Int? {
+            for second in 1...limit {
+                rig.clock.advance(by: .seconds(1))
+                for _ in 0..<12 {
+                    if await done() { return second }
+                    try? await Task.sleep(nanoseconds: 5_000_000)
+                }
+            }
+            return nil
+        }
+
+        // 手机自己走了，接着我们被冻了两分钟才醒。
+        await rig.phone.close()
+        let sawGone = await waitUntil {
+            noted("carplay.receiver.control").contains { $0["event"] == "ended" }
+        }
+        XCTAssertTrue(sawGone, "前提：手机那一头断开了")
+        rig.clock.suspendAndWake(for: .seconds(120))
+        let recalledAfter = await passSeconds(atMost: 4) {
+            let count = await rig.host.startSessionCount()
+            return count == 2 && !noted("carplay.iap2.reconnect_started").isEmpty
+        }
+        XCTAssertNotNil(recalledAfter, "那一句重请发出去了")
+        XCTAssertFalse(
+            noted("carplay.receiver.control").contains { $0["event"] == "hungUp" }, "没开这一项：不由我们挂断")
+        XCTAssertTrue(noted("carplay.same_device.recall").isEmpty)
+
+        let restartedAfter = await passSeconds(atMost: 8) {
+            noted("cast.start").count == 2 && noted("carplay.same_device.started").count == 2
+        }
+        XCTAssertNotNil(restartedAfter, "另起了一个内容源")
+        XCTAssertLessThanOrEqual(restartedAfter ?? 99, 5, "几秒之内，不是半分钟")
+        XCTAssertEqual(
+            noted("carplay.same_device.activator_ended").map { $0["reason"] }, ["no_return_after_freeze"])
+        XCTAssertEqual(noted("cast.start").map { $0["by"] }, ["user", "freeze"])
+        let restarting = await rig.controller.snapshot
+        XCTAssertNotNil(restarting.session, "还是这一遍投屏")
+        XCTAssertNil(restarting.lastFailure)
+        XCTAssertEqual(noted("carplay.same_device.woke").first?["frozenMs"], "119000", "醒来记了一笔")
+        await rig.controller.stopCasting()
+    }
+
     /// 没开这一项（默认）：冻多久醒来都不由我们这头挂断手机——现在的做法不变。
     func testWithoutTheOptionWakingFromAFreezeLeavesThePhoneAlone() async throws {
         let rig = try await startFreezeRig(recallsPhoneAfterFreeze: nil)
@@ -902,19 +1028,23 @@ final class SameDeviceControllerEndingIntegrationTests: XCTestCase {
     }
 
     /// 起一遍同机投屏、接进一部假手机、出了第一帧（控制器记了 `cast.picture.first`）的台子。
-    private func startFreezeRig(recallsPhoneAfterFreeze: TimeSpan?) async throws -> FreezeRig {
+    private func startFreezeRig(
+        recallsPhoneAfterFreeze: TimeSpan?, watchesForFreeze: TimeSpan? = nil
+    ) async throws -> FreezeRig {
         let clock = VirtualClock()
         let fabric = InMemoryFabric()
         let notes = IntegrationNoteRecorder()
         let accessory = CarPlayCrypto.generateEd25519()
         let controllerKey = CarPlayCrypto.generateEd25519()
         let controllerID = Data("iphone-freeze-recall-controller".utf8)
-        let config = CarPlaySameDeviceConfig(
+        var settings = CarPlaySameDeviceConfig(
             deviceName: "CastLink-FreezeRecall",
             recallsPhoneAfterFreeze: recallsPhoneAfterFreeze,
             accessoryLTSK: accessory.privateKey,
             accessoryLTPK: accessory.publicKey,
             knownControllers: [controllerID: controllerKey.publicKey])
+        settings.watchesForFreeze = watchesForFreeze
+        let config = settings
         let runtime = RuntimeEnv(
             clock: clock, random: DeterministicRandom(), fabric: fabric, notes: notes)
         let sink = IntegrationStubSink()
@@ -2581,6 +2711,7 @@ private actor IntegrationIAP2Host: IAP2ByteTransport {
                     case IAP2AccessoryMessages.startCarPlaySession:
                         startSessionSeen = true
                         startSessionCountValue += 1
+                        try acknowledge(packet)
                     default:
                         break
                     }
@@ -2606,6 +2737,16 @@ private actor IntegrationIAP2Host: IAP2ByteTransport {
         let frame = try IAP2LinkPacket(
             control: IAP2LinkPacket.Control.ack, sequence: nextSeq(),
             acknowledgement: 0x10, session: 1, payload: try message.encoded()
+        ).encoded()
+        continuation?.yield(frame)
+    }
+
+    /// 真手机在链路层对每一句 `0x4301` 都单独回一个确认（只有 9 字节包头、不带消息）——连暂停之后请不回来的
+    /// 那几回也照回（见 `IAP2AccessorySessionTests` 里那台假手机的说明）。
+    private func acknowledge(_ packet: IAP2LinkPacket) throws {
+        let frame = try IAP2LinkPacket(
+            control: IAP2LinkPacket.Control.ack, sequence: hostSeq, acknowledgement: packet.sequence,
+            session: 0, payload: Data()
         ).encoded()
         continuation?.yield(frame)
     }

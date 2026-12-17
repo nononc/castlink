@@ -30,6 +30,9 @@ final class AudioCapabilitySwitchesFullChainTests: XCTestCase {
     /// 旧版本存档里即便存着 `"usePhoneMicForVoice": "on"`，新版解码不崩、自动忽略该未知开关，
     /// 正常开投（声音经投屏走）时 `/info` 的 `audioFormats` 恒保留全部 4 项 `audioInputFormats`
     /// （含 `speechRecognition`），不记 `micInput`，声音照常建立。
+    ///
+    /// 顺带看设置里「通话和 Siri 使用车机」的两种：默认（开）时 Siri 的下行转给车机、启动那一笔记 `voiceAudio=1`；
+    /// 关着开的投不转、记 `voiceAudio=0`。
     func testLegacyUsePhoneMicForVoiceInSavedSettingsIsIgnoredAndInfoKeepsSiriAudioInput() async throws {
         /// `/info` 里带着输入格式的那几项，写成「类型 类目」。
         func inputs(_ info: [String: BinaryPlist.Value]) throws -> [String] {
@@ -53,21 +56,30 @@ final class AudioCapabilitySwitchesFullChainTests: XCTestCase {
         XCTAssertFalse(decoded.isOn("unknownLegacySwitch"), "不认识的旧开关名不崩且为关")
         XCTAssertTrue(decoded.pruned().summary().isEmpty, "存盘清理时已撤与未知开关被自动丢弃")
 
-        // 2. 带着这份旧存档正常开投（声音经投屏走）：/info 四项输入全在（含 speechRecognition），Siri 下行默认不转发。
+        // 2. 带着这份旧存档正常开投（声音经投屏走）、「通话和 Siri 使用车机」关着：/info 四项输入全在
+        //    （含 speechRecognition），Siri 下行不转发。
         let result = try await runFullChain(
-            sendsAudio: true, sendSiriReplyAudio: true, legacyExperiments: decoded)
+            sendsAudio: true, sendSiriReplyAudio: true, voiceThroughCar: false, legacyExperiments: decoded)
         XCTAssertEqual(result.carBluetoothAcquires, [], "「投屏时传输声音」开着：不请车机切蓝牙音乐")
         XCTAssertEqual(
             try inputs(result.infoDict),
             ["100 compatibility", "100 default", "100 telephony", "100 speechRecognition"],
             "旧版存着 usePhoneMicForVoice=on 时，新版 /info 的 Siri 一项仍必须带着 audioInputFormats")
         XCTAssertGreaterThanOrEqual(result.carVideoFrames, 1)
-        XCTAssertEqual(result.carAudioStarts, 0, "默认不把 Siri 下行语音转发给车机")
+        XCTAssertEqual(result.carAudioStarts, 0, "那一项关着：不把 Siri 下行语音转发给车机")
         XCTAssertEqual(result.carAudioFrames, 0)
         XCTAssertEqual(result.startedNote?["audio"], "1")
         XCTAssertNil(result.startedNote?["micInput"])
         XCTAssertEqual(result.startedNote?["voiceAudio"], "0")
         XCTAssertNotEqual(result.sessionAudio, .off(.phoneSendsNone), "手机开了音乐那一路：不是「手机没交声音」")
+
+        // 3. 什么都没拨过（那一项默认开）：同样的旧存档，/info 不变，Siri 下行转给了车机。
+        let byDefault = try await runFullChain(
+            sendsAudio: true, sendSiriReplyAudio: true, legacyExperiments: decoded)
+        XCTAssertEqual(try inputs(byDefault.infoDict), try inputs(result.infoDict))
+        XCTAssertGreaterThanOrEqual(byDefault.carAudioStarts, 1, "默认把 Siri 下行语音转发给车机")
+        XCTAssertEqual(byDefault.startedNote?["voiceAudio"], "1")
+        XCTAssertEqual(byDefault.carMicrophoneRequests, [], "假手机这一路没要麦克风：车机没被请去录")
     }
 
     /// 报了投屏音频、手机却一路声音都没开（实车上见过：开着「投屏时传输声音」，首页一直「暂无声音」，声音其实
@@ -167,6 +179,9 @@ final class AudioCapabilitySwitchesFullChainTests: XCTestCase {
         XCTAssertTrue(
             registration.contains("leavesAudioToThePhone: !request.carriesAudio"),
             "组合根造内容源时必须照 SourceRequest.carriesAudio 配「声音留给手机」")
+        XCTAssertTrue(
+            registration.contains("if request.carriesVoice {"),
+            "组合根造内容源时必须照 SourceRequest.carriesVoice 配通话和 Siri 的上下行")
         let live = try String(
             contentsOf: root.appendingPathComponent("App/CastLinkApp/LiveEnvironment.swift"), encoding: .utf8)
         for source in [registration, live] {
@@ -271,8 +286,9 @@ final class AudioCapabilitySwitchesFullChainTests: XCTestCase {
     /// 音频就开」；给 false 模拟手机未将声音交给投屏的情形。
     /// - yieldsMainAudio: 车机把声音切走时让不让手机暂停（内容源和亿连宿各一半；产品里默认开着）。
     /// - afterPicture: 假车机上有画面之后要做的事：假手机打通的那一通、假车机、控制器、假手机听到的命令。
+    /// - voiceThroughCar: 设置里「通话和 Siri 使用车机」开没开（存进设置，控制器开投时读；产品里默认开着）。
     private func runFullChain(
-        sendsAudio: Bool, sendSiriReplyAudio: Bool,
+        sendsAudio: Bool, sendSiriReplyAudio: Bool, voiceThroughCar: Bool = true,
         yieldsMainAudio: Bool = true, phoneOpensMusic: Bool? = nil,
         legacyExperiments: ExperimentChoices = ExperimentChoices(),
         afterPicture: (
@@ -308,10 +324,15 @@ final class AudioCapabilitySwitchesFullChainTests: XCTestCase {
         config.yieldsMainAudio = yieldsMainAudio
         let base = config
 
-        // 每次投屏照控制器带来的请求造一个：这一遍的声音经不经投屏走看 `request.carriesAudio`——和 App 的组合根
-        // （`ExperimentalCarPlayRegistration.makeSourceOption`）是同一句。
+        // 每次投屏照控制器带来的请求造一个：通话和 Siri 的声音经不经车机走看 `request.carriesVoice`，这一遍的声音
+        // 经不经投屏走看 `request.carriesAudio`——和 App 的组合根（`ExperimentalCarPlayRegistration.makeSourceOption`）
+        // 是同样的两句。
         let sourceOption = SourceOption(id: SourceID("carplay.same-device")) { (request: SourceRequest) in
             var forThisCast = base
+            if request.carriesVoice {
+                forThisCast.forwardsVoiceAudio = true
+                forThisCast.enablesMicrophoneUplink = true
+            }
             forThisCast.applyAudioSwitches(leavesAudioToThePhone: !request.carriesAudio)
             return CarPlaySameDeviceSource.liveIAP2(
                 identityStore: SwitchChainIdentityStore(),
@@ -325,7 +346,8 @@ final class AudioCapabilitySwitchesFullChainTests: XCTestCase {
         let sink = EasyConnReverseSink(audioCushion: nil, playsPromptsWhileDisplaced: yieldsMainAudio)
         let store = InMemoryKeyValueStore()
         SettingsStore(store: store).save(
-            CastSettings(sendsAudio: sendsAudio, experiments: legacyExperiments))
+            CastSettings(
+                sendsAudio: sendsAudio, experiments: legacyExperiments, voiceThroughCar: voiceThroughCar))
 
         let runtime = RuntimeEnv(
             clock: clock, random: DeterministicRandom(seed: 1),
@@ -430,11 +452,16 @@ final class AudioCapabilitySwitchesFullChainTests: XCTestCase {
                 try await socket.send(
                     pkt, to: DatagramEndpoint(host: Self.phoneAddress, port: udpPort))
             }
-            // 默认不转发 Siri 下行语音：发包后推一帧新视频并等其到达假车机作确定性栅栏，确认期间 0 音频到达。
+            // 不转发 Siri 下行语音的那一种：发包后推一帧新视频并等其到达假车机作确定性栅栏，确认期间 0 音频到达。
             try await media.send(
                 try VirtualCarPlayPhone.sealedRecord(delta, counter: 2, key: mediaKey))
             let sawThirdVideo = await waitUntil { await car.recorder.videoCount() >= 3 }
             XCTAssertTrue(sawThirdVideo)
+            // 转发的那一种（声音经投屏走、「通话和 Siri 使用车机」开着）：等假车机收到这一路的声音声明。
+            if sendsAudio, voiceThroughCar {
+                let forwarded = await waitUntil { await car.mirror.audioStarts >= 1 }
+                XCTAssertTrue(forwarded, "Siri 下行应转发给假车机")
+            }
         }
 
         let sessionAudio = await controller.snapshot.session?.audio

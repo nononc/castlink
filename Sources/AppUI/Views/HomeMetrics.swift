@@ -61,7 +61,7 @@ struct HomeMetrics: View {
                 }
             }
             colors.hairline.frame(height: 1)
-            sound
+            HomeAudioRow(readout: readout, title: copy.carAudio)
             if let viewers = readout.viewers {
                 colors.hairline.frame(height: 1)
                 Text(viewers).castFont(15).foregroundStyle(colors.info).frame(minHeight: 44)
@@ -108,37 +108,6 @@ struct HomeMetrics: View {
     private func spoken(_ metric: HomeReadout.Metric) -> String {
         let text = [metric.value, metric.unit].filter { !$0.isEmpty }.joined(separator: " ")
         return metric.label + copy.spokenPause + copy.spoken(text)
-    }
-
-    private var sound: some View {
-        let layout =
-            typeSize.isAccessibilitySize
-            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8)) : AnyLayout(HStackLayout(spacing: 10))
-        return layout {
-            Label(copy.carAudio, systemImage: "speaker.wave.2")
-                .castFont(16, weight: .medium)
-                .fixedSize(horizontal: !typeSize.isAccessibilitySize, vertical: true)
-            if !typeSize.isAccessibilitySize { Spacer(minLength: 0) }
-            HStack(spacing: 9) {
-                if readout.flowing && !typeSize.isAccessibilitySize && !wide {
-                    HStack(spacing: 2) {
-                        ForEach([8, 15, 20, 11, 16, 6], id: \.self) { height in
-                            Capsule().fill(colors.dot).frame(width: 2.5, height: CGFloat(height))
-                        }
-                    }
-                    .accessibilityHidden(true)
-                }
-                Text(readout.audio)
-                    .castFont(14.5, weight: .medium)
-                    .foregroundStyle(colors.info)
-                    .multilineTextAlignment(typeSize.isAccessibilitySize ? .leading : .trailing)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-        .padding(.vertical, 10)
-        .frame(maxWidth: .infinity, minHeight: wide ? 46 : 61, alignment: .leading)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(copy.carAudio + copy.spokenPause + copy.spoken(readout.audio))
     }
 }
 #endif

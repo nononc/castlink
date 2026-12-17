@@ -1,5 +1,4 @@
 import CastLinkAppCore
-import CastLinkPorts
 import Foundation
 
 /// 设置里「实验功能」那一组的一行：界面照它画，不自己去查表、拼字。
@@ -21,43 +20,20 @@ public struct ExperimentRow: Equatable, Identifiable, Sendable {
         case choice(options: [Option], selected: String)
     }
 
-    /// 选着的那一档这会儿不管用、而用户自己治得了的时候，给他的那个去处。
-    public enum Action: Equatable, Sendable {
-        /// 去问定位权限（系统的弹窗）。
-        case requestLocationAccess(title: String)
-        /// 去系统设置里这个 App 的那一页。
-        case openSystemSettings(title: String)
-
-        /// 按钮上的字。
-        public var title: String {
-            switch self {
-            case .requestLocationAccess(let title), .openSystemSettings(let title): return title
-            }
-        }
-    }
-
     public let id: String
     public let title: String
-    /// 那一句说明，后面接着「拨了之后什么时候算数」那一句。置灰的那一行是一句「为什么这会儿拨不了」；
-    /// 带着 `action` 的那一行是一句「选着的那一档这会儿为什么不管用」。
+    /// 那一句说明，后面接着「拨了之后什么时候算数」那一句。置灰的那一行是一句「为什么这会儿拨不了」。
     public let note: String
     public let control: Control
     /// 这会儿拨不拨得了。拨不了的那一行置灰，开关照存着的值画（存着的值不改）。
     public let isEnabled: Bool
-    /// 选着的那一档这会儿不管用时用户的去处（见 `Action`）；管用的、没什么可治的为 nil。有它的那一行，说明
-    /// 画成提醒的颜色，点进去的那一页上多一个按钮。
-    public let action: Action?
 
-    public init(
-        id: String, title: String, note: String, control: Control, isEnabled: Bool = true,
-        action: Action? = nil
-    ) {
+    public init(id: String, title: String, note: String, control: Control, isEnabled: Bool = true) {
         self.id = id
         self.title = title
         self.note = note
         self.control = control
         self.isEnabled = isEnabled
-        self.action = action
     }
 }
 
@@ -126,37 +102,29 @@ extension CastPresentation {
             title: copy.experimentsSection, value: turnedOn > 0 ? copy.experimentsTurnedOn(turnedOn) : nil)
     }
 
-    /// 「实验功能」那一页照整份设置画：当「投屏时传输声音」关闭时，依赖投屏声音的实验项置灰并说明原因。
-    ///
-    /// - Parameter locationAccess: 这个 App 的定位权限此刻是哪一种；不知道（组合根没接这件事、别的平台）为 nil。
-    ///   「通话期间的处理」选着「通话时使用定位」而权限不是「始终」时，那一档不生效（系统只许「始终」的 App 在
-    ///   后台新开定位）：那一行的说明整句换成「为什么不生效、去哪里改」，并带上去处（`ExperimentRow.action`）——
-    ///   还没问过的去问，别的去系统设置。不说的话用户选了、给了「使用 App 期间」，以为管用。
-    public func experimentRows(
-        _ settings: CastSettings, locationAccess: LocationAccess? = nil,
-        in table: [Experiment] = Experiments.all
-    ) -> [ExperimentRow] {
+    /// 「实验功能」那一页照整份设置画：别的设置关着、这会儿用不上的那一项置灰（开关照存着的值画、拨不动），
+    /// 说明整句换成原因（`whyUnavailable`）。
+    public func experimentRows(_ settings: CastSettings, in table: [Experiment] = Experiments.all)
+        -> [ExperimentRow]
+    {
         experimentRows(settings.experiments, in: table).map { row in
-            if row.id == Experiments.siriCarMic, !settings.sendsAudio {
-                return ExperimentRow(
-                    id: row.id, title: row.title,
-                    note: copy.experimentDisabledNote(row.id) ?? row.note,
-                    control: row.control, isEnabled: false)
-            }
-            if row.id == Experiments.callFreeze, let locationAccess,
-                case .choice(_, let selected) = row.control,
-                Experiments.callFreezeRemedy(selected) == .location,
-                let note = copy.locationAccessNote(locationAccess)
-            {
-                let action: ExperimentRow.Action =
-                    locationAccess == .undetermined
-                    ? .requestLocationAccess(title: copy.allowLocationAccess)
-                    : .openSystemSettings(title: copy.openSettings)
-                return ExperimentRow(
-                    id: row.id, title: row.title, note: note, control: row.control, action: action)
-            }
-            return row
+            guard let reason = whyUnavailable(row.id, under: settings) else { return row }
+            return ExperimentRow(
+                id: row.id, title: row.title, note: reason, control: row.control, isEnabled: false)
         }
+    }
+
+    /// 这一项在这份设置下用不用得上；用不上的给原因（一句「需先开启…」），用得上为 nil。
+    ///
+    /// 眼下只有「向手机报告车机蓝牙地址」有前提：声音要经投屏走（「投屏时传输声音」开着——关着的那一遍声音靠的
+    /// 就是车机蓝牙），而且通话和 Siri 的声音要经车机走（「通话和 Siri 使用车机」开着——报了地址，电话交到车载
+    /// 会话里，得有人转它的声音）。两样都关着时说前一样：前一样关着，后一样本身也是灰的。控制器开投时照同样
+    /// 的两条定报不报（`SourceRequest.receiverBluetoothAddress`）。
+    func whyUnavailable(_ id: String, under settings: CastSettings) -> String? {
+        guard id == Experiments.carBluetoothAddress else { return nil }
+        if !settings.sendsAudio { return copy.experimentDisabledNote(id) ?? copy.needsSendsAudio }
+        if !settings.voiceThroughCar { return copy.needsVoiceThroughCar }
+        return nil
     }
 
     /// 「实验功能」那一页现在该画哪几行（照表里的先后）、各是什么样。一项都没开也是这几行。

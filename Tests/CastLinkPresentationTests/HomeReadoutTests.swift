@@ -81,23 +81,45 @@ final class HomeReadoutTests: XCTestCase {
         XCTAssertEqual(ui.homeReadout(reading).metrics[1].value, "—")
     }
 
-    func testMultiLaneAudioAndMicrophoneNeverUseTheSingleLaneShortcut() {
+    func testHomeUsesOneShortStatusEvenWithSeveralLanesAndACarMicrophone() {
         var value = sample(25, second: 1)
         let lane = LiveStats.AudioLane(
             lane: .main, encoding: .pcm, sampleRate: 44_100, channels: 2, flowing: true, level: .audible)
         let alternate = LiveStats.AudioLane(
             lane: .alternate, encoding: .pcm, sampleRate: 48_000, channels: 2, flowing: false)
-        for (state, lanes) in [
-            (SessionAudio.playing, [lane]), (.playing, [lane, alternate]),
-            (.displaced, [lane, alternate]), (.idle, [alternate]),
+        for (state, lanes, zh, en) in [
+            (SessionAudio.playing, [lane], "传输中", "Sending"),
+            (.playing, [lane, alternate], "传输中", "Sending"),
+            (.displaced, [lane, alternate], "其他音源", "Other source"),
+            (.idle, [alternate], "暂无声音", "Idle"),
         ] {
             value.audio = .init(state: state, lanes: lanes, microphone: .on(sampleRate: 16_000))
             var readout = HomeReadout()
             readout.receive(value)
             let result = ui.homeReadout(readout)
-            XCTAssertEqual(result.audio, ui.liveStatsLines(value).lines[2].value)
+            XCTAssertEqual(result.audio, zh)
+            XCTAssertEqual(CastPresentation(copy: .english).homeReadout(readout).audio, en)
             XCTAssertEqual(result.flowing, state == .playing)
-            XCTAssertTrue(result.audio.contains("16 kHz"))
+            XCTAssertTrue(ui.liveStatsLines(value).lines[2].value.contains("16 kHz"), "诊断仍保留采样率")
+        }
+    }
+
+    func testHomeAudioDoesNotMistakeOldSamplesOrSilentPCMForSendingSignal() {
+        var value = sample(25, second: 1)
+        var lane = LiveStats.AudioLane(
+            lane: .mainHigh, encoding: .pcm, sampleRate: 48_000, channels: 2, flowing: true)
+        for (flowing, level, expected) in [
+            (true, PCMLoudness?.none, "有数据"), (true, .zero, "静音"), (true, .faint, "电平低"),
+            (false, .audible, "无数据"),
+        ] {
+            lane.flowing = flowing
+            lane.level = level
+            value.audio = .init(state: .playing, lanes: [lane])
+            var readout = HomeReadout()
+            readout.receive(value)
+            let card = ui.homeReadout(readout)
+            XCTAssertEqual(card.audio, expected)
+            XCTAssertFalse(card.flowing)
         }
     }
 
@@ -414,10 +436,10 @@ final class HomeReadoutTests: XCTestCase {
         XCTAssertEqual(card.metrics.map(\.value), ["314", "85", "50"])
         XCTAssertEqual(card.metrics.map(\.unit), ["帧", "帧", "KB"])
         XCTAssertEqual(card.metrics.map(\.warning), [false, true, true])
-        XCTAssertEqual(card.audio, "传输中 · 48 kHz")
+        XCTAssertEqual(card.audio, "传输中")
         XCTAssertEqual(card.viewers, ui.copy.liveViewers(2))
         let english = CastPresentation(copy: .english).homeReadout(readout)
-        XCTAssertEqual(english.audio, "Sending · 48 kHz")
+        XCTAssertEqual(english.audio, "Sending")
         XCTAssertEqual(english.metrics.map(\.label), ["Sent", "Dropped", "Queued"])
     }
 }

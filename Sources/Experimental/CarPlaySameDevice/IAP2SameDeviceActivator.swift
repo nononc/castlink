@@ -171,6 +171,20 @@ public final class IAP2SameDeviceActivator: SameDeviceActivator, Sendable {
         public var maxControlLostResumes: Int
         /// 出画后控制连接全断、补发 `0x4301` 等待手机回连的时限（默认 30 秒，超时干净结束源会话）。
         public var controlReconnectTimeout: TimeSpan
+        /// 被系统暂停、醒来之后请手机重连的那一轮（`IAP2ActivationHandle.noteRecallAfterFreeze`）：那一句发出去
+        /// 之后，本机在网上、接收端又连着的时间累计到这么久，手机的控制连接还没进来，就不再等满
+        /// `controlReconnectTimeout`，以 `no_return_after_freeze` 收场，让上层从头另起（默认 3 秒；`nil` 关闭）。
+        ///
+        /// 只看手机来没来连，不看配件链路上有没有字节：真机上手机对每一句 `0x4301` 都在链路层回一个 9 字节的
+        /// 确认，连请不回来的那几回也照回（暂停 107 秒的那一回，醒来之后 9 句请求收到 9 个确认，手机始终没来）——链路
+        /// 那一层照应不误，说明不了它会不会来。它来的时候，那一句发出去 0.07～0.24 秒就连进来了（暂停 10、83、
+        /// 187 秒的三回）；不来的四回等满 30 秒也没来。
+        public var freezeRecallTimeout: TimeSpan?
+        /// 内容源说了「刚被暂停过」（`noteRecallAfterFreeze`）之后，这么久之内手机走了的那一轮才算「被暂停之后」的
+        /// （默认 10 秒）。醒来不挂断手机的那一遍（没开「恢复后重新连接」），手机多半好好地连着；它很久以后才走
+        /// 的，是平常的那一种，照 `controlReconnectTimeout` 等。真机上手机在暂停期间自己收了那一通的，醒来 0.2 秒
+        /// 之内就看得到它断了。
+        public var freezeNoteLifetime: TimeSpan
         /// 出画后控制口全断重请期间，若本机 `en0` 已在线且稳定保持此时长仍无控制连接接入，允许再走一次
         /// 自动重关联刷新 `IsCarPlay: Y`（默认 4 秒，位于 3 秒首轮重发之后、避开正常秒回；`nil` 关闭）。
         public var reconnectReassociateDelay: TimeSpan?
@@ -215,7 +229,9 @@ public final class IAP2SameDeviceActivator: SameDeviceActivator, Sendable {
             reconnectReassociateDelay: TimeSpan? = .seconds(4),
             reconnectReassociateCooldown: TimeSpan = .seconds(60),
             maxReconnectReassociates: Int = 3,
-            wasOnReceiversWiFi: Bool = false
+            wasOnReceiversWiFi: Bool = false,
+            freezeRecallTimeout: TimeSpan? = .seconds(3),
+            freezeNoteLifetime: TimeSpan = .seconds(10)
         ) {
             self.synDelay = synDelay
             self.sessionStartTimeout = sessionStartTimeout
@@ -233,6 +249,8 @@ public final class IAP2SameDeviceActivator: SameDeviceActivator, Sendable {
             self.controlLostDebounce = controlLostDebounce
             self.maxControlLostResumes = maxControlLostResumes
             self.controlReconnectTimeout = controlReconnectTimeout
+            self.freezeRecallTimeout = freezeRecallTimeout
+            self.freezeNoteLifetime = freezeNoteLifetime
             self.reconnectReassociateDelay = reconnectReassociateDelay
             self.reconnectReassociateCooldown = reconnectReassociateCooldown
             self.maxReconnectReassociates = maxReconnectReassociates
@@ -545,6 +563,19 @@ public final class IAP2ActivationHandle: SameDeviceActivationHandle, Sendable {
         await runner?.notifyControlConnected()
     }
 
+    /// 内容源认出我们的进程刚被系统暂停过时说一声（「恢复后重新连接」开着的那一遍紧接着还要挂断手机、请它
+    /// 重连；没开的不挂断，只说这一声）：接下来 `Timings.freezeNoteLifetime` 之内开始的那一轮重请，手机几秒
+    /// 没来连就不等满 30 秒（`Timings.freezeRecallTimeout`）。
+    public func noteRecallAfterFreeze() async {
+        await runner?.noteRecallAfterFreeze()
+    }
+
+    /// 接收端这会儿连没连着（内容源把 `setSinkSuspended` 反过来转给这里）。没连着的那一段不计入上面那个短时限：
+    /// 那时候就算从头另起也没有哪一台可投，照旧等。
+    public func setReceiverConnected(_ connected: Bool) async {
+        await runner?.setReceiverConnected(connected)
+    }
+
     public func deactivate() async {
         await runner?.deactivate()
     }
@@ -617,6 +648,16 @@ extension IAP2ActivationHandle {
         private let initialWiFiSwitchTrigger: String?
         private var switchingWiFi = false
         private var rejoinTimeoutIsWiFiSwitch = false
+        /// 接下来这一轮重请是「被系统暂停、醒来之后」的那一种（`noteRecallAfterFreeze`）：手机几秒没来连就早收
+        /// （`Timings.freezeRecallTimeout`）。手机回来了就清掉。
+        private var recallFollowsFreeze = false
+        /// 那一声是什么时候说的（`Timings.freezeNoteLifetime` 从这里算）。
+        private var freezeNotedAt: Instant?
+        /// 被暂停之后的那一句重请发出去了、手机还没来连：「本机在网上、接收端连着」已经等了它多久。nil 是没有
+        /// 这样一句在等。每发一句（又被暂停一回、网回来补发）从零数起。
+        private var freezeRecallWaitedNanos: Int64?
+        /// 接收端这会儿连没连着（`setReceiverConnected`）。没人说过就当它连着。
+        private var receiverConnected = true
 
         init(
             parameters: IAP2AccessorySession.Parameters,
@@ -703,8 +744,23 @@ extension IAP2ActivationHandle {
             }
         }
 
+        func noteRecallAfterFreeze() {
+            guard !stopped else { return }
+            recallFollowsFreeze = true
+            freezeNotedAt = clock.now()
+            // 手机已经先走了、那一轮重请已经发出去在等的：从这一刻起数。
+            if !controlAccepted, reconnectTimeoutTask != nil { freezeRecallWaitedNanos = 0 }
+        }
+
+        func setReceiverConnected(_ connected: Bool) {
+            receiverConnected = connected
+        }
+
         func notifyControlAccepted() {
             guard !stopped else { return }
+            // 手机回来了：「刚被暂停过」只管那一轮重请，之后再走掉的照平常的时限等。
+            recallFollowsFreeze = false
+            freezeRecallWaitedNanos = nil
             controlLostTimer?.cancel()
             controlLostTimer = nil
             reassociateSettleTimer?.cancel()
@@ -765,6 +821,13 @@ extension IAP2ActivationHandle {
             guard !stopped, controlAccepted, stillGone() else { return }
             controlAccepted = false
             session.markControlDisconnectedForReconnect()
+            // 「刚被暂停过」只管醒来之后紧接着的这一轮：那一声说了很久手机才走的，这一轮是平常的那一种。
+            if recallFollowsFreeze, let noted = freezeNotedAt,
+                clock.now().nanos - noted.nanos > timings.freezeNoteLifetime.nanos
+            {
+                recallFollowsFreeze = false
+                freezeRecallWaitedNanos = nil
+            }
             startReconnectTimeoutIfNeeded()
             guard reconnectRounds < timings.maxControlLostResumes else {
                 if !reconnectExhaustedNoted {
@@ -798,6 +861,8 @@ extension IAP2ActivationHandle {
             let output = session.makeResendStartSession(localAddress: currentLocalAddress?())
             if !output.outboundFrames.isEmpty {
                 guard await sendAll(output.outboundFrames) else { return }
+                // 被暂停之后的那一句重请：从发出去起数手机多久没来连（`watchReconnectTimeout`）。
+                if recallFollowsFreeze { freezeRecallWaitedNanos = 0 }
                 for event in output.events {
                     if case .messageSent(let id, let bytes) = event {
                         notes?.note(
@@ -836,10 +901,14 @@ extension IAP2ActivationHandle {
         /// 启动出画后重连时限：统一按 1 秒步进累计活跃时长，避免个人热点模式下进程挂起醒来时
         /// 因单次 30 秒闹钟立刻到期而秒杀重连；注入 `currentWiFiAddress` 时同时
         /// 暂停累计本机 Wi‑Fi 断开的时间，网回来后补发一次 `0x4301` 再继续计时。
+        ///
+        /// 个人热点那一种不看 `currentWiFiAddress`：投屏用的网络是热点，而这个回调只认 Wi‑Fi 那块网卡，手机开着
+        /// 热点、没连别的 Wi‑Fi 时一直答 nil。照它判「不在网上」的话一拍都不数——30 秒的时限、被暂停之后的短
+        /// 时限都到不了，手机不回来就一直停在恢复中。这一种每一拍都数。
         private func startReconnectTimeoutIfNeeded() {
             guard reconnectTimeoutTask == nil else { return }
             let limitNanos = max(timings.controlReconnectTimeout.nanos, 0)
-            let wifiAddress = currentWiFiAddress
+            let wifiAddress = usesPersonalHotspot ? nil : currentWiFiAddress
             reconnectTimeoutTask = Task<Void, Never> { [weak self] in
                 guard let self else { return }
                 await self.watchReconnectTimeout(
@@ -861,8 +930,12 @@ extension IAP2ActivationHandle {
             while onlineElapsedNanos < limitNanos {
                 if stopped || session.isControlConnected || Task.isCancelled { return }
                 let step = min(stepNanos, limitNanos - onlineElapsedNanos)
+                let due = clock.now().adding(TimeSpan(nanos: step))
                 await clock.sleep(for: TimeSpan(nanos: step))
                 if stopped || session.isControlConnected || Task.isCancelled { return }
+                // 这一拍晚了才响 = 进程在这当中又被冻过（`Overslept`）。
+                let overslept = Overslept.lateness(due: due, now: clock.now()) != nil
+                var countedOnline = false
                 if let currentWiFiAddress {
                     if let latest = currentWiFiAddress() {
                         if !wasOnline {
@@ -876,12 +949,22 @@ extension IAP2ActivationHandle {
                             }
                         } else {
                             onlineElapsedNanos += step
+                            countedOnline = true
                         }
                     } else {
                         wasOnline = false
                     }
                 } else {
                     onlineElapsedNanos += step
+                    countedOnline = true
+                }
+                let away =
+                    countedOnline ? phoneStayedAwayAfterFreeze(adding: step, overslept: overslept) : nil
+                if let waited = away {
+                    if stopped || session.isControlConnected || Task.isCancelled { return }
+                    reconnectTimeoutTask = nil
+                    await handleNoReturnAfterFreeze(waitedNanos: waited)
+                    return
                 }
             }
             guard !stopped, !session.isControlConnected, !Task.isCancelled else { return }
@@ -889,10 +972,44 @@ extension IAP2ActivationHandle {
             await handleReconnectTimeout()
         }
 
+        /// 被暂停之后那一句重请发出去了、手机的控制连接至今没进来（进来了这一项就清掉了）、接收端又连着：把
+        /// 这一拍算进去；够了短时限就给一共等了多久，不够给 nil。
+        ///
+        /// 接收端没连着的那一拍不算——那时候从头另起也没有哪一台可投。配件链路上来不来字节不看（见
+        /// `Timings.freezeRecallTimeout`：手机在链路层照样确认每一句，可就是不来）。
+        ///
+        /// `overslept` 是这一拍晚了才响（进程在这当中又被冻过）：冻着的那一段里手机连进来的那一声还排在这只
+        /// 闹钟旁边没轮到跑。这一下不判，从醒来重新数。
+        private func phoneStayedAwayAfterFreeze(adding step: Int64, overslept: Bool) -> Int64? {
+            guard let limit = timings.freezeRecallTimeout, recallFollowsFreeze,
+                let waited = freezeRecallWaitedNanos
+            else { return nil }
+            if overslept {
+                freezeRecallWaitedNanos = 0
+                return nil
+            }
+            guard receiverConnected else { return nil }
+            freezeRecallWaitedNanos = waited + step
+            return waited + step >= limit.nanos ? waited + step : nil
+        }
+
+        /// 被暂停、醒来之后请手机重连，它没有来：手机在暂停期间已经把这一通收了，在原来这条配件链路上再请多少次
+        /// 它都不来（链路层的确认照回）。不等满 30 秒，就此收场——上层从头另起（新的链路、重新识别），它才来。
+        private func handleNoReturnAfterFreeze(waitedNanos: Int64) async {
+            guard !stopped, !session.isControlConnected else { return }
+            notes?.note(
+                "carplay.iap2.no_return_after_freeze",
+                ["waitedMs": "\(waitedNanos / 1_000_000)", "rounds": "\(reconnectRounds)"])
+            await finishWithReason("no_return_after_freeze")
+        }
+
         private func resendStartSessionOnWiFiReturn() async {
             let output = session.makeResendStartSession(localAddress: currentLocalAddress?())
             if !output.outboundFrames.isEmpty {
                 guard await sendAll(output.outboundFrames) else { return }
+                // 被暂停之后的那一轮：从补发的这一句起重新数（本机不在网上的时候手机来不了，之前数的说明不了
+                // 这一句它听不听；醒来时在别的网上、那一句压根没发过的，从这里才开始数）。
+                if recallFollowsFreeze { freezeRecallWaitedNanos = 0 }
                 for event in output.events {
                     if case .messageSent(let id, let bytes) = event {
                         notes?.note(
@@ -969,6 +1086,9 @@ extension IAP2ActivationHandle {
             // 画面成功恢复即清零连续重连轮数，长途驾驶多次偶发闪断各自独立计。
             reconnectRounds = 0
             reconnectExhaustedNoted = false
+            // 「刚被暂停过」也只管到这里（平常 `notifyControlAccepted` 先来、已经清过；只来这一句的照样清）。
+            recallFollowsFreeze = false
+            freezeRecallWaitedNanos = nil
             session.markControlConnected()
             startTimeoutTimer?.cancel()
             startTimeoutTimer = nil
@@ -1517,6 +1637,13 @@ extension IAP2ActivationHandle {
                 let step = min(stepNanos, targetNanos - stableNanos)
                 await clock.sleep(for: TimeSpan(nanos: step))
                 if stopped || controlAccepted || session.isControlConnected || Task.isCancelled { return }
+                // 被暂停之后的那一轮还在数手机多久没来（`phoneStayedAwayAfterFreeze`）：这期间不去让手机重连
+                // Wi‑Fi——它不来不是因为网（真机上这样的三回，重连过 Wi‑Fi 之后照样没来），重连只会把接收端那条
+                // 连接也带断一次。数满了就此收场，由上层从头另起。短时限关着的不数也不判，照平常的办。
+                if timings.freezeRecallTimeout != nil, recallFollowsFreeze, freezeRecallWaitedNanos != nil {
+                    stableNanos = 0
+                    continue
+                }
                 if let currentWiFiAddress {
                     let latest = currentWiFiAddress()
                     if let latest {
@@ -2104,7 +2231,8 @@ extension IAP2ActivationHandle {
             // 重请超时、名称不匹配或步 B 等重连超时即将结束会话：保留对应 activity，避免在到点与 cast.end 之间的几十毫秒里
             // 闪回「正在投屏」或放开编排器闪出「等待网络连接」。
             await deactivateInternal(
-                preserveRecallingPhone: reason == "control_reconnect_timeout",
+                preserveRecallingPhone: reason == "control_reconnect_timeout"
+                    || reason == "no_return_after_freeze",
                 preserveReconnectingWiFi: reason == "wifi_rejoin_timeout"
                     || reason == "wifi_rejoin_timeout_on_car_wifi"
                     || reason == "wifi_rejoin_timeout_on_same_car_wifi"

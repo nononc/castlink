@@ -2,7 +2,7 @@ import CastLinkPorts
 import Foundation
 
 /// 一通车载会话开着的时候看着：我们的进程是不是被冻过、冻了多久
-/// （`CarPlaySameDeviceConfig.recallsPhoneAfterFreeze`）。
+/// （`CarPlaySameDeviceConfig.watchesForFreeze`、`recallsPhoneAfterFreeze`）。
 ///
 /// 每秒一只闹钟。进程被冻住再醒来，过期的那一只晚到——晚了多久就是冻了多久（比真的最多少一秒；认法和
 /// `FreezeWatch` 一样，用的是 `Overslept`）。晚了 `threshold` 以上叫一声 `onWake`，然后照常接着看：一次投屏里

@@ -162,6 +162,7 @@ final class CastControllerExperimentsTests: XCTestCase {
         var id: SinkID { inner.id }
         var capabilities: SinkCapabilities { inner.capabilities }
         var wantsGoodbyeBeforeLinkLoss: Bool { inner.wantsGoodbyeBeforeLinkLoss }
+        var recordsMicrophone: Bool { inner.recordsMicrophone }
         var seenAtCastBegins: [ExperimentChoices] { lock.withLock { beganChoices } }
         var seenAtConnect: [ExperimentChoices] { lock.withLock { connectChoices } }
 

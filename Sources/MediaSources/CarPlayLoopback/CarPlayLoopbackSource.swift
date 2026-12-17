@@ -35,6 +35,8 @@ public final class CarPlayLoopbackSource: InitialScreenAdjustable, @unchecked Se
     private let deviceName: String
     /// `GET /info` / Bonjour 的 deviceID（MAC 风格）；由 accessoryID 派生，保证稳定一致。
     private let deviceID: String
+    /// `GET /info` 的 `bluetoothIDs` 里设备标识之外另报的蓝牙地址（`CarPlayReceiverInfo.Config.otherBluetoothIDs`）。
+    private let otherBluetoothIDs: [String]
     private let authSetup: (@Sendable (Data) throws -> Data)?
     private let media: CarPlayMediaHooks
     private let peerAdmission: PeerAdmission?
@@ -110,6 +112,8 @@ public final class CarPlayLoopbackSource: InitialScreenAdjustable, @unchecked Se
     /// - Parameter media: 声音和时钟同步交给外面去收（见 `CarPlayMediaHooks`）。默认没有：声音口是按字节流
     ///   连接的占位。
     /// - Parameter deviceID: `GET /info` 里报的 deviceID（MAC 地址的写法）。不给就由 `accessoryID` 派生。
+    /// - Parameter otherBluetoothIDs: `GET /info` 的 `bluetoothIDs` 里另报的蓝牙地址，接在设备标识后面（见
+    ///   `CarPlayReceiverInfo.Config.otherBluetoothIDs`）。默认没有。只写进应答，不进记录——记录里只说报了几个。
     /// - Parameter peerAdmission: 四个口上接进来的连接收不收（见 `PeerAdmission`、现成的几道在
     ///   `PeerAdmissions` 里），给它对端的地址。四个口开着的时候同一个网络里谁都连得进来；光连进来拿不到
     ///   画面（要先过配对验证），但能捣乱——画面口、事件口上「后来的顶掉先来的」，别人连一下，手机那条就被关了；
@@ -129,6 +133,7 @@ public final class CarPlayLoopbackSource: InitialScreenAdjustable, @unchecked Se
         knownControllers: [Data: Data], setupPIN: String = "3939",
         deviceName: String = "CastLink",
         deviceID: String? = nil,
+        otherBluetoothIDs: [String] = [],
         capabilities: SourceCapabilities = SourceCapabilities(
             codecs: [.h264, .h265], maxWidth: CarPlayReceiverInfo.maxDisplaySide,
             maxHeight: CarPlayReceiverInfo.maxDisplaySide, maxFPS: 60, providesAudio: true),
@@ -153,6 +158,7 @@ public final class CarPlayLoopbackSource: InitialScreenAdjustable, @unchecked Se
         self.setupPIN = setupPIN
         self.deviceName = deviceName
         self.deviceID = deviceID ?? Self.macStyleID(from: accessoryID)
+        self.otherBluetoothIDs = otherBluetoothIDs
         // 启动调用返回时只是听上了，画面要等手机连过来（`SourceCapabilities.firstPictureComesLater`）。
         // 画面帧的时间戳是收到那一刻运行环境的钟点（`runMedia` 里盖的）：`videoStampedOnArrival`。
         self.capabilities = capabilities.whoseFirstPictureComesLater().stampingVideoOnArrival()
@@ -470,7 +476,7 @@ public final class CarPlayLoopbackSource: InitialScreenAdjustable, @unchecked Se
         let settings = ControlSettings(
             mediaPort: Int(ports.media), eventPort: Int(ports.event), audioPort: Int(ports.audio),
             accessoryID: accessoryID, accessoryLTSK: accessoryLTSK, accessoryLTPK: accessoryLTPK,
-            paired: paired, setupPIN: setupPIN, deviceID: deviceID,
+            paired: paired, setupPIN: setupPIN, deviceID: deviceID, otherBluetoothIDs: otherBluetoothIDs,
             deviceName: deviceName, audioEnabled: capabilities.providesAudio, authSetup: authSetup,
             media: media, notes: env.notes, clock: env.clock,
             mainAudioSaid: { [weak self] audio, call in await self?.phoneSaid(audio, call: call) })
@@ -981,6 +987,7 @@ public final class CarPlayLoopbackSource: InitialScreenAdjustable, @unchecked Se
         let paired: PairedControllers
         let setupPIN: String
         let deviceID: String
+        let otherBluetoothIDs: [String]
         let deviceName: String
         let audioEnabled: Bool
         let authSetup: (@Sendable (Data) throws -> Data)?
@@ -1512,6 +1519,7 @@ public final class CarPlayLoopbackSource: InitialScreenAdjustable, @unchecked Se
                     heightPhysicalMM: display.heightPhysicalMM, cornerMasks: display.cornerMasks,
                     physicalSizeEnabled: display.declaresPhysicalSize)
                 config.vehicleIcons = Self.vehicleIcons
+                config.otherBluetoothIDs = settings.otherBluetoothIDs
                 // 这一通报给手机的屏是什么样，记一笔：手机按它定界面画多大（像素之外，毫米数最要紧）。
                 // 毫米数记真正写进应答的那两个整数（手机只认整数）。给的数和写进去的不是同一个时另记一项：
                 // 带小数、被取整了的记 askedMM / askedHeightMM；报不出去（不夹，宽按默认的报、高当没给）的记
@@ -1520,6 +1528,9 @@ public final class CarPlayLoopbackSource: InitialScreenAdjustable, @unchecked Se
                     ("call", desk.call(ofControl: ticket).map { "\($0.id)" } ?? "-"),
                     ("pixels", "\(format.width)x\(format.height)"), ("fps", "\(format.fps)"),
                 ]
+                // `bluetoothIDs` 里一共报了几个（平常只有设备标识那一个，不记）：地址本身不进记录。
+                let listed = CarPlayReceiverInfo.bluetoothIDs(config: config).count
+                if listed > 1 { fields.append(("bluetoothIDs", "\(listed)")) }
                 if display.declaresPhysicalSize {
                     let written = CarPlayReceiverInfo.writtenPhysicalSize(config: config)
                     fields.append(("widthMM", "\(written.widthMM)"))

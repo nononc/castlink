@@ -1250,6 +1250,44 @@ final class CarPlayLoopbackEndToEndTests: XCTestCase {
         await source.stop()
     }
 
+    /// 另外给了蓝牙地址（真正出声的那台车机的）：`/info` 的 `bluetoothIDs` 里设备标识照旧排头一个，给的接在
+    /// 后面，`deviceID` 不变；记录里只说一共报了几个，地址本身不进记录。
+    func testInfoListsOtherBluetoothIDsAfterTheDeviceIDAndKeepsThemOutOfTheNotes() async throws {
+        let fabric = InMemoryFabric()
+        let notes = RecordingNotes()
+        let env = RuntimeEnv(
+            clock: VirtualClock(), random: DeterministicRandom(), fabric: fabric, notes: notes)
+        let accessory = CarPlayCrypto.generateEd25519()
+        let explicitMAC = "02:43:4C:53:44:01"
+        let carMAC = "AA:BB:CC:DD:EE:01"
+        let source = CarPlayLoopbackSource(
+            accessoryID: Data("02434C53-4401-4C4C-8000-02434C534401".utf8),
+            accessoryLTSK: accessory.privateKey, accessoryLTPK: accessory.publicKey,
+            knownControllers: [:],
+            deviceID: explicitMAC, otherBluetoothIDs: [carMAC])
+        _ = try await source.start(prefer: .hd1080p30, env: env)
+
+        let control = try await env.fabric.connect(
+            to: TransportEndpoint("carplay-receiver:7000"))
+        try await control.send(VirtualCarPlayPhone.request("GET", "/info", cseq: 1))
+        let response = try await withTimeout("/info 的应答", seconds: 10) {
+            var reader = ResponseReader(transport: control)
+            return try await reader.next()
+        }
+        guard case .dict(let info) = try BinaryPlist.parse(response.body) else {
+            return XCTFail("/info 应为 plist 字典")
+        }
+        XCTAssertEqual(info["deviceID"], .string(explicitMAC))
+        XCTAssertEqual(info["bluetoothIDs"], .array([.string(explicitMAC), .string(carMAC)]))
+        XCTAssertEqual(notes.notes(about: "carplay.receiver.display").last?["bluetoothIDs"], "2")
+        let everything = notes.notes.map { note in
+            note.topic + " " + note.fields.map { "\($0.name)=\($0.value)" }.joined(separator: " ")
+        }
+        XCTAssertFalse(everything.contains { $0.contains(carMAC) }, "地址不进诊断记录")
+        await control.close()
+        await source.stop()
+    }
+
     func testContainsRandomAccess() {
         let idr = Data([0, 0, 0, 1, 0x65, 0x00])
         let delta = Data([0, 0, 0, 1, 0x41, 0x00])

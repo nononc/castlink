@@ -18,4 +18,14 @@ final class SinkGoodbyeDeclarationTests: XCTestCase {
         // 亿连的这一项构造时关得掉：只给调试用（看不先收场的话会话自己撑不撑得过断网的那一下）。
         XCTAssertFalse(EasyConnReverseSink(goodbyeBeforeLinkLoss: false).wantsGoodbyeBeforeLinkLoss)
     }
+
+    /// 哪种接收端录得了它那头的麦克风（`ProjectionSink.recordsMicrophone`）：只有亿连。答错的后果：录不了的答
+    /// 「录得了」，设置里「通话和 Siri 使用车机」开着（默认）时车载界面会答应手机「有麦克风」，可没有人录得出
+    /// 声音——Siri 听不到，通话对方听不到。
+    func testOnlyTheReceiverThatCanRecordSaysItRecordsAMicrophone() {
+        XCTAssertTrue(EasyConnReverseSink().recordsMicrophone, "亿连车机：请得动它录")
+        let browser = BrowserReceiverSink(makeListener: { _ in InMemoryBrowserListener() })
+        XCTAssertFalse(browser.recordsMicrophone, "车机浏览器：接收页没有往回送声音的路")
+        XCTAssertFalse(CarLifeSink().recordsMicrophone, "CarLife：没接麦克风")
+    }
 }

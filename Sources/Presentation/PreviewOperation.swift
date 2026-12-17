@@ -2,7 +2,7 @@ import CastLinkAppCore
 import CastLinkCore
 
 /// 在手机的预览上操作车载界面的那一页：从首页卡片预览下方的「全屏操作」点开，
-/// 整屏显示同一幅画面。「完成」留在右上，竖屏时「观看 / 操作」和切换方向放在下沿。
+/// 整屏显示同一幅画面。观看、操作、切换方向和完成都在一条可移动的胶囊里。
 ///
 /// 这里只管这一页此刻是什么样、几时该替用户把还按着的手指放开、几时自己收起。画它的是 `CastLinkAppUI`
 /// （`PreviewOperationView`），把触摸换成画面里的位置的是 `PreviewTouchMapper`，送进车载界面的是控制器。
@@ -36,11 +36,14 @@ public struct PreviewOperation: Sendable, Equatable {
     public private(set) var isBlockedByCar = false
     /// 正在操作时丢过画面。等到新画面后也先观看，用户重新选「操作」再接收触摸。
     public private(set) var needsConfirmation = false
+    /// 只管恢复后的短提示。撤提示不等于获得操作权，也不改变手势归属。
+    public private(set) var recoveryNoticeID: UInt?
     /// UIKit 拆掉旧手势层时可能晚于新层接收第一根手指；即使复用了槽号也不能交叉取消。
     public private(set) var gestureGeneration: UInt = 0
 
     /// 「车机屏幕正在操作」那一句留多久（计时在 `CastViewModel`）。
     public static let blockedNoticeSeconds = 2.0
+    public static let recoveryNoticeSeconds = 2.0
 
     public init() {}
 
@@ -51,6 +54,7 @@ public struct PreviewOperation: Sendable, Equatable {
         mode = .operating
         isBlockedByCar = false
         needsConfirmation = false
+        recoveryNoticeID = nil
     }
 
     /// 正在操作时画面中断，立刻撤下手势。原本选了「观看」的人恢复后仍只观看。
@@ -58,14 +62,18 @@ public struct PreviewOperation: Sendable, Equatable {
     public mutating func pictureInterrupted() -> Bool {
         guard isOpen, mode == .operating else { return false }
         needsConfirmation = true
-        return select(.watching)
+        let releases = select(.watching)
+        recoveryNoticeID = gestureGeneration
+        return releases
     }
 
     /// 「观看 / 操作」两段。
     /// - Returns: 要不要替用户把还按着的手指放开（从「操作」切走的那一下）。
     @discardableResult
     public mutating func select(_ mode: Mode) -> Bool {
-        guard isOpen, self.mode != mode else { return false }
+        guard isOpen else { return false }
+        recoveryNoticeID = nil
+        guard self.mode != mode else { return false }
         gestureGeneration &+= 1
         let releases = self.mode == .operating
         self.mode = mode
@@ -94,6 +102,7 @@ public struct PreviewOperation: Sendable, Equatable {
         isOpen = false
         isBlockedByCar = false
         needsConfirmation = false
+        recoveryNoticeID = nil
         return releases
     }
 
@@ -120,7 +129,7 @@ public struct PreviewOperationScreen: Sendable, Equatable {
     /// 车机的名字。不带分辨率，也不写「操作中」。
     public let title: String
     public let status: String
-    /// 画面下方的说明。蓝框和「触摸会传到车机」只能同时出现。
+    /// 画面的辅助说明。蓝框和「触摸会传到车机」只能同时出现。
     public let guidance: String
     public let watchTitle: String
     public let operateTitle: String
@@ -147,22 +156,8 @@ public struct PreviewOperationScreen: Sendable, Equatable {
     public let pictureLabel: String
 }
 
-/// 整屏操作那一页怎么摆在屏上：要的方向和手机此刻的方向不一样时，把这一整块（上面那一排 + 画面）转 90°。
-///
-/// 用户多半开着方向锁，所以横屏不靠转手机：手机竖着拿、要横屏，整块顺时针转 90°——画面的上边落在手机的右边，
-/// 人把手机逆时针放倒来看，和系统自己横过来时是同一个朝向（摄像头在左手边）。这样上面那一排里的按钮落在手机
-/// 底下那一头，离摄像头最远。手机本来就横着（没开方向锁）时不转；这时要竖屏，整块逆时针转回去。
-///
-/// **这一页整个摆在安全区里面，转过来也是。** 给进来的宽高是安全区里的（系统替界面让开摄像头、状态栏、底下
-/// 横条之后剩下的那一块），这一页的宽高就是它（转了就对调）、中心摆在它的中心，所以上面那一排的每个按钮都在
-/// 状态栏和摄像头下面、底下横条上面。再往里只让两样（`padding`）：
-/// - 上面那一排离安全区的边再让开 `barMargin`——系统在屏边上、状态栏那一条附近会吃掉点按；
-/// - 横放时把画面摆在屏的正中：两头外面系统占的不一样多（摄像头那一头多），少的那一头补到一样多。
-///
-/// 真机上竖放时那一排落在状态栏和摄像头那一条里，点不到。原来这里要的是
-/// 整个屏的宽高和「安全区四边各占多少」，自己把四边让出来；可界面那一头读到的四边全是 0（见
-/// `PreviewOperationView`），等于一点没让。现在出不出安全区不靠那四个数：没给、给成 0，只是横放时画面不在屏的
-/// 正中。
+/// 方向锁开着也能切横竖：把画面、触摸层和胶囊当作同一块转动。
+/// 坐标都相对于转向后的安全区。只转宽高，不把摄像头一侧的留白又扣到另一侧。
 public struct PreviewStageLayout: Sendable, Equatable {
     public struct Insets: Sendable, Equatable {
         public var top: Double
@@ -178,83 +173,50 @@ public struct PreviewStageLayout: Sendable, Equatable {
         }
     }
 
-    /// 上面那一排离安全区的边再让开多少。
-    public static let barMargin = 8.0
-    /// 上面那一排占多高（里面的按钮点按区 44 点，上下居中）。
-    public static let barHeight = 56.0
-    /// 竖放时的下操作栏。再往下是系统已经让出的安全区。
-    public static let handbarHeight = 54.0
-    public static let handbarBottom = 34.0
     public let isPortrait: Bool
-    public var hintGap: Double { isPortrait ? 24 : 11 }
 
     /// 这一页自己的宽高（转之前的）：横屏时宽的那一边是安全区的长边。
     public let width: Double
     public let height: Double
     /// 顺时针转多少度：0、90（手机竖着、要横屏）、−90（手机横着、要竖屏）。
     public let rotationDegrees: Double
-    /// 这一页自己坐标系里，在安全区里面四边各再让开多少。
-    public let padding: Insets
 
     /// - Parameters:
     ///   - safeWidth / safeHeight: 安全区里此刻的宽高（界面坐标）。
-    ///   - safeArea: 安全区外面四边系统各占了多少（界面坐标）。只拿来判断界面此刻横着还是竖着、横放时把画面
-    ///     摆在屏的正中；全给 0 这一页也不出安全区。
+    ///   - safeArea: 只用于判断系统界面方向；四边全给 0 也不出安全区。
     public init(
         safeWidth: Double, safeHeight: Double, safeArea: Insets = Insets(),
         orientation: PreviewOperation.Orientation
     ) {
         let interfaceIsLandscape =
             safeWidth + safeArea.leading + safeArea.trailing > safeHeight + safeArea.top + safeArea.bottom
-        let wantsLandscape = orientation == .landscape
-        isPortrait = !wantsLandscape
-        // 这一页自己坐标系里，四边外面系统各占了多少
-        let outside: Insets
-        if wantsLandscape == interfaceIsLandscape {
-            width = safeWidth
-            height = safeHeight
-            rotationDegrees = 0
-            outside = safeArea
-        } else {
-            width = safeHeight
-            height = safeWidth
-            if interfaceIsLandscape {
-                // 逆时针转：这一页的上边落在界面的左边
-                rotationDegrees = -90
-                outside = Insets(
-                    top: safeArea.leading, leading: safeArea.bottom, bottom: safeArea.trailing,
-                    trailing: safeArea.top)
-            } else {
-                // 顺时针转：这一页的上边落在界面的右边，左边落在界面的上边（摄像头那一边）
-                rotationDegrees = 90
-                outside = Insets(
-                    top: safeArea.trailing, leading: safeArea.top, bottom: safeArea.leading,
-                    trailing: safeArea.bottom)
-            }
-        }
-        var padding = Insets(top: Self.barMargin)
-        if wantsLandscape {
-            let side = max(outside.leading, outside.trailing)
-            padding.leading = side - outside.leading
-            padding.trailing = side - outside.trailing
-        }
-        self.padding = padding
+        isPortrait = orientation == .portrait
+        let turn = interfaceIsLandscape == isPortrait
+        width = turn ? safeHeight : safeWidth
+        height = turn ? safeWidth : safeHeight
+        rotationDegrees = turn ? (isPortrait ? -90 : 90) : 0
     }
 
-    /// v4 全屏画幅。边框在视频外侧，留在安全区内。显示层和收触摸的层共用这个矩形；
-    /// 切换观看、操作、短时中断都不重新分配空间。坐标相对转向后的安全区。
+    // 胶囊和两边各 2 点。空白足够就用，不够就悬浮，不会反过来挤小画面。
+    static let sideRoom = PreviewCapsule.railWidth + 2 * PreviewCapsule.inset
+    static let bottomRoom = PreviewCapsule.barHeight + 2 * PreviewCapsule.inset
+    var fitsVerticalControls: Bool { height >= PreviewCapsule.railHeight + 2 * PreviewCapsule.inset }
+
+    /// 先等比放到一边贴齐。两条窄黑边合起来能放下胶囊时，只平移、不缩小。
+    /// 是否可操作、胶囊的拖动和收起均不影响触摸坐标。
     public func pictureRect(videoWidth: Int, videoHeight: Int) -> PreviewRect? {
-        let side = isPortrait ? 13.0 : 8.0
-        let x = padding.leading + side
-        let y = padding.top + Self.barHeight + (isPortrait ? 0 : 7)
-        let below = isPortrait ? Self.handbarHeight + Self.handbarBottom + 32 : 22 + 14.0
         let geometry = PreviewGeometry(
-            containerWidth: width - x - padding.trailing - side,
-            containerHeight: height - y - padding.bottom - hintGap - below,
+            containerWidth: width, containerHeight: height,
             videoWidth: Double(videoWidth), videoHeight: Double(videoHeight))
         guard let picture = geometry.contentRect else { return nil }
+        let combineSides =
+            fitsVerticalControls && !isPortrait && width - picture.width >= Self.sideRoom
+            && picture.x < Self.sideRoom
+        let spare = height - picture.height
         return PreviewRect(
-            x: x + picture.x, y: y + picture.y, width: picture.width, height: picture.height)
+            x: combineSides ? 0 : picture.x,
+            y: spare >= Self.bottomRoom ? min(picture.y, spare - Self.bottomRoom) : picture.y,
+            width: picture.width, height: picture.height)
     }
 }
 
@@ -286,7 +248,7 @@ extension CastPresentation {
         } else if !hasPicture {
             notice = copy.previewWaiting
             if operation.needsConfirmation { touchNotice = copy.previewTouchPaused }
-        } else if operation.needsConfirmation {
+        } else if operation.recoveryNoticeID != nil {
             notice = copy.previewUpdated
         } else if operation.isBlockedByCar {
             notice = copy.previewBlockedByCar

@@ -421,6 +421,7 @@ struct TailoredSink: AVCRecoveryCheckingSink {
     var id: SinkID { inner.id }
     var capabilities: SinkCapabilities { inner.capabilities }
     var wantsGoodbyeBeforeLinkLoss: Bool { inner.wantsGoodbyeBeforeLinkLoss }
+    var recordsMicrophone: Bool { inner.recordsMicrophone }
     var avcRecoveryCheck: AVCRecoveryCheck? { (inner as? any AVCRecoveryCheckingSink)?.avcRecoveryCheck }
 
     func castBegins() { inner.castBegins() }
@@ -502,6 +503,7 @@ struct TailoredSink: AVCRecoveryCheckingSink {
         var pullStats: SinkPullStats? { inner.pullStats }
         var liveStats: SinkLiveStats? { inner.liveStats }
         var receiverHasMicrophone: Bool? { inner.receiverHasMicrophone }
+        var receiverBluetoothAddress: String? { inner.receiverBluetoothAddress }
         var receiverIdentity: String? { inner.receiverIdentity }
         func receiverAccepted() async { await inner.receiverAccepted() }
         var lastMicrophoneEndedForLackOfAudio: Bool {

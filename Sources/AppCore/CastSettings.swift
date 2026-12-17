@@ -57,6 +57,45 @@ public struct CastSettings: Sendable, Equatable, Codable {
     /// 「首页显示投屏画面」：投屏时首页正在投的那一台下面显示同一画面。默认开。
     /// 只管首页放不放预览，控制器不读它；预览只在看得见的时候取帧。
     public var showsPreview: Bool
+    /// 「投屏期间使用定位」。默认开。
+    ///
+    /// 开着的那一遍投屏，从开投到收场一直开着定位（位置本身不读不记）：通话把保活用的静音打断，通话一长系统
+    /// 就把后台的 App 挂起，画面跟着停；声明了「定位」后台模式的 App 在定位开着的时候系统不挂起它。开不开是
+    /// 开投那一下定的，所以**对下一次投屏生效**：控制器在实际开投的那一刻读它（和「投屏时传输声音」同一刻），
+    /// 告诉保活这一遍要不要开着定位（`CastKeepAlive.castUsesLocation`），这一遍里不变——换布局重来的那一趟也
+    /// 照开投时的值。快捷指令在后台等车的那一段没有投屏，不开。
+    ///
+    /// 原先是实验功能「通话期间的处理」里的一档「通话时使用定位」（电话来了才在后台开定位）：真机上四通电话
+    /// 只保住一通，那一项撤下了，换成这一个开关——开投时 App 在前台，定位在前台开起来、退到后台接着用，是
+    /// 苹果文档写明的用法（车上试过一遍：两通 50 秒、75 秒的电话都没被挂起）。存档里那一项选着什么都不带到
+    /// 这里来。
+    public var locationWhileCasting: Bool
+    /// 「恢复后重新连接」。默认开。
+    ///
+    /// App 在投屏当中被系统挂起过（通话一长、上面那一项又没保住或者没开），醒来之后手机那一头送来的投屏声音
+    /// 断断续续一分多钟。开着的那一遍投屏，车载界面的源在醒来时主动把手机这一通挂断、请它重新连一次（画面断
+    /// 几秒），声音从头对上。和上面那一项不冲突：那一项管不被挂起，这一项管挂起过之后——保住了的那一遍它不会动。
+    ///
+    /// 同样**对下一次投屏生效**：控制器在开投那一刻读它、造内容源时带上（`SourceRequest.reconnectsAfterResume`），
+    /// 这一遍里不变。「投屏时传输声音」关着的那一遍不带——声音不经投屏走，没有这回事。原先是实验功能「通话
+    /// 期间的处理」里的另一档。
+    public var reconnectsAfterResume: Bool
+    /// 「通话和 Siri 使用车机」。默认开。
+    ///
+    /// 开着的那一遍投屏，通话和 Siri 的声音转给接收端播放，接收端的麦克风声音传给手机。手机把通话、Siri 交给
+    /// 车载会话（音频输出是车载界面）时才用得上，交不交是手机定的：来电那一刻投屏声音的出口是车载界面的，手机
+    /// 就交过来。手机还连着车机的蓝牙电话的，手机照样多半交过来（真机上六通里五通），可车机经蓝牙知道有电话、
+    /// 占着自己的麦克风和喇叭，这一路两头都没有声音——要关掉车机的蓝牙电话，或者在通话界面改用蓝牙（实验功能
+    /// 「向手机报告车机蓝牙地址」想让手机自己停用那条蓝牙）。关着的那一遍，交过来的声音这一头丢掉、也不给
+    /// 麦克风——通话听不到声音，要等人或者系统把出口换走。
+    ///
+    /// 同样**对下一次投屏生效**：控制器在开投那一刻读它，造内容源时带上（`SourceRequest.carriesVoice`）、并照它
+    /// 把接收端的麦克风转给内容源，这一遍里不变。「投屏时传输声音」关着的那一遍不带——声音不经投屏走。
+    ///
+    /// 原先是实验功能里的两项：「Siri 使用车机麦克风」（只管 Siri）和「通话使用车机喇叭和麦克风」（通话连同
+    /// Siri）。车上验过（亿连，车机在握手里说没有麦克风、照样请它录）：Siri 五次、通话两通都成，两项并成这一个
+    /// 开关转正；存档里那两项拨成什么都不带到这里来。
+    public var voiceThroughCar: Bool
     /// 设置里「实验功能」那一组，用户拨成了什么（`Experiments`）。
     public var experiments: ExperimentChoices
     /// 「圆角」：向车载界面源请求手机原生 `cornerMasks`（不重编码）。默认关。
@@ -72,7 +111,8 @@ public struct CastSettings: Sendable, Equatable, Codable {
         resolution: Resolution = .automatic, maxFrameRate: Int = 60,
         preferredSource: String? = nil, sendsAudio: Bool = true, showsPreview: Bool = true,
         cornerMasks: Bool = false, preferredReceiverProtocol: String? = nil,
-        experiments: ExperimentChoices = ExperimentChoices()
+        experiments: ExperimentChoices = ExperimentChoices(), locationWhileCasting: Bool = true,
+        reconnectsAfterResume: Bool = true, voiceThroughCar: Bool = true
     ) {
         self.resolution = resolution
         self.maxFrameRate = Self.clampedFrameRate(maxFrameRate)
@@ -80,6 +120,9 @@ public struct CastSettings: Sendable, Equatable, Codable {
         self.preferredReceiverProtocol = preferredReceiverProtocol
         self.sendsAudio = sendsAudio
         self.showsPreview = showsPreview
+        self.locationWhileCasting = locationWhileCasting
+        self.reconnectsAfterResume = reconnectsAfterResume
+        self.voiceThroughCar = voiceThroughCar
         self.experiments = experiments
         if cornerMasks { self.experiments.set(Experiments.cornerMasks, on: true) }
     }
@@ -101,6 +144,12 @@ public struct CastSettings: Sendable, Equatable, Codable {
         sendsAudio = audio ?? defaults.sendsAudio
         let preview = try? container.decodeIfPresent(Bool.self, forKey: .showsPreview)
         showsPreview = preview ?? defaults.showsPreview
+        let location = try? container.decodeIfPresent(Bool.self, forKey: .locationWhileCasting)
+        locationWhileCasting = location ?? defaults.locationWhileCasting
+        let reconnects = try? container.decodeIfPresent(Bool.self, forKey: .reconnectsAfterResume)
+        reconnectsAfterResume = reconnects ?? defaults.reconnectsAfterResume
+        let voice = try? container.decodeIfPresent(Bool.self, forKey: .voiceThroughCar)
+        voiceThroughCar = voice ?? defaults.voiceThroughCar
         // 实验功能：读不懂的当没拨过（`ExperimentChoices` 自己不抛）；表里已经没有的项、没有的档当场丢掉。
         if container.contains(.experiments) {
             let chosen =

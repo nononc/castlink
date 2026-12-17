@@ -73,4 +73,29 @@ final class EasyConnCarStatusTests: XCTestCase {
             String(decoding: EasyConnCarStatus.encode(EasyConnCarStatus.RunStatus.background), as: UTF8.self),
             #"{"runStatus":4177}"#)
     }
+
+    /// 车机的蓝牙连没连着手机：四个取值照车机那一头的常量表；别的数、别的写法、别的键一律不认。
+    func testTheCarsBluetoothStateIsReadFromItsStatusNotice() {
+        let measured: [(String, EasyConnCarStatus.Bluetooth)] = [
+            (#"{"bluetooth":4128}"#, .closed),
+            (#"{"bluetooth":4129}"#, .unconnected),
+            (#"{"bluetooth":4130}"#, .connected),
+            (#"{ "bluetooth" : 4131 }"#, .connectedSame),
+        ]
+        for (json, expected) in measured {
+            XCTAssertEqual(EasyConnCarStatus.bluetooth(in: Data(json.utf8)), expected, json)
+        }
+        for json in [
+            #"{"bluetooth":4127}"#, #"{"bluetooth":4132}"#, #"{"bluetooth":"4130"}"#, #"{"bluetooth":null}"#,
+            #"{"audioFocusChange":4130}"#, #"{"Bluetooth":4130}"#, #"[4130]"#, "", "4130",
+        ] {
+            XCTAssertNil(EasyConnCarStatus.bluetooth(in: Data(json.utf8)), json)
+        }
+        for state in EasyConnCarStatus.Bluetooth.allCases {
+            XCTAssertEqual(EasyConnCarStatus.bluetooth(in: EasyConnCarStatus.encode(state)), state)
+        }
+        // 和声音焦点、前后台那两样互不相干：一种载荷只认自己的键。
+        XCTAssertNil(EasyConnCarStatus.audioFocusChange(in: EasyConnCarStatus.encode(.connected)))
+        XCTAssertNil(EasyConnCarStatus.runStatus(in: EasyConnCarStatus.encode(.connected)))
+    }
 }

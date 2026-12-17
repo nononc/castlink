@@ -73,6 +73,27 @@ final class CarPlayReceiverInfoTests: XCTestCase {
         XCTAssertEqual(try BinaryPlist.parse(bytes), CarPlayReceiverInfo.infoPlist(config: config))
     }
 
+    /// `bluetoothIDs`：平常只有自己的设备标识；另外给了蓝牙地址（接收端自己的那一个）就接在它后面——头一个还是
+    /// 设备标识（和别处报的同一串），`deviceID` 不变；和设备标识重复的、重复给的不再写一遍。
+    func testBluetoothIDsListTheDeviceIDFirstThenAnyOtherAddresses() throws {
+        func ids(_ config: CarPlayReceiverInfo.Config) throws -> [BinaryPlist.Value] {
+            guard case .dict(let info) = CarPlayReceiverInfo.infoPlist(config: config),
+                case .array(let listed)? = info["bluetoothIDs"]
+            else { throw Missing("bluetoothIDs 应存在") }
+            XCTAssertEqual(info["deviceID"], .string("AA:BB:CC:DD:EE:FF"), "设备标识不跟着变")
+            return listed
+        }
+        XCTAssertEqual(try ids(config), [.string("AA:BB:CC:DD:EE:FF")], "平常只有设备标识")
+
+        var withCar = config
+        withCar.otherBluetoothIDs = ["11:22:33:44:55:66"]
+        XCTAssertEqual(try ids(withCar), [.string("AA:BB:CC:DD:EE:FF"), .string("11:22:33:44:55:66")])
+
+        var repeated = config
+        repeated.otherBluetoothIDs = ["AA:BB:CC:DD:EE:FF", "11:22:33:44:55:66", "11:22:33:44:55:66"]
+        XCTAssertEqual(try ids(repeated), [.string("AA:BB:CC:DD:EE:FF"), .string("11:22:33:44:55:66")])
+    }
+
     func testAudioEnabledAddsFormatsAndLatencies() throws {
         var audioConfig = config
         audioConfig.audioEnabled = true

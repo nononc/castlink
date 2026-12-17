@@ -1445,8 +1445,10 @@ try {
   const summary = () => page.eval(`[...document.querySelectorAll('#ios .deck-metrics > div')].map(el => [el.querySelector('span').innerText,el.querySelector('b').innerText])`);
   const columns = await summary();
   check(eq(columns.map(x => x[0]), ['源帧率', '发送帧率', '发送积压']) && columns.every(x => /[0-9]/.test(x[1])) &&
-    await page.eval(`document.querySelector('#ios .deck-audio').innerText.includes('48 kHz')`),
-    '首页三列实测值、车机声音独立成行', JSON.stringify(columns));
+    await page.eval(`!!document.querySelector('#ios .deck-audio [data-lane="main"]') &&
+      document.querySelector('#ios .sound-state')?.innerText === '传输中' &&
+      !document.querySelector('#ios .deck-audio').innerText.includes('kHz')`),
+    '首页三列实测值，车机声音只显示当前通道和短状态', JSON.stringify(columns));
   let stats = await detailedStats();
   check(!!stats && stats.titles.join('/') === '画面/传输/声音' && !stats.afterPreview && /^[\d.]+ Mbps · \d+ 帧\/秒$/.test(stats.video)
     && /^已发送 [\d,]+ 帧 · 丢帧 0 · 积压 \d+ 毫秒$/.test(stats.transport) && stats.audio === '48 kHz · 有信号' && stats.footer === '',
@@ -1462,7 +1464,7 @@ try {
     eq(missing.map(x => x[1]), ['—', '—', '—']) && await page.eval(`!!document.querySelector('#ios .dock-action:enabled')
       && document.querySelectorAll('#ios .preview-controls button:disabled').length === 2
       && document.querySelector('#ios .deck-audio').innerText.includes('等待恢复')`),
-    '中断期间保留原位，暂停预览操作，不显示旧图、旧数和声音波形', JSON.stringify([restoring, missing]));
+    '中断期间保留原位，暂停预览操作，不显示旧图、旧数和声音通道', JSON.stringify([restoring, missing]));
   await page.eval('live.advance(12000);live.emit()');
   await painted();
   check((await previewBox())?.picture && (await summary()).every(x => /[0-9]/.test(x[1])),
@@ -1483,6 +1485,26 @@ try {
     return out;
   })()`);
   check(eq(backlogTone, { at249: false, at250: true, at0: false, noLine: false }), '积压不到清队线的一半不标，到了才标；接收端没给线的不标（界面里不另编一个数）', JSON.stringify(backlogTone));
+  await load('preset=stats-lanes&speed=0');
+  const homeSound = () => page.eval(`(() => {
+    const row = document.querySelector('#ios .deck-audio');
+    return { lanes: [...row.querySelectorAll('[data-lane]')].map(el => el.dataset.lane),
+      state: row.querySelector('.sound-state')?.innerText, mic: row.querySelector('.sound-mic')?.innerText.trim() ?? null,
+      label: row.getAttribute('aria-label'), extra: document.querySelector('#ios .deck-supplement')?.innerText ?? null };
+  })()`);
+  const playingSound = await homeSound();
+  check(eq(playingSound.lanes, ['main', 'alternate', 'mainHigh']) && playingSound.state === '传输中' && playingSound.mic === '' && playingSound.extra === null
+    && playingSound.label.includes('第三路 48 千赫') && playingSound.label.includes('麦克风 16 千赫') && playingSound.label.endsWith('已写出'),
+    '同时三路和车麦：一组图标、一个状态，完整读数交给旁白', JSON.stringify(playingSound));
+  await page.eval(`live.world.statsLanes[0].flowing = false; live.world.statsLanes[1].level = 'zero';
+    live.world.statsLanes[2].level = 'faint'; live.world.statsMic = 'noData'; live.emit()`);
+  await painted();
+  const quietSound = await homeSound();
+  check(eq(quietSound.lanes, ['alternate', 'mainHigh']) && quietSound.state === '电平低' && quietSound.mic === '无数据' && quietSound.extra === null,
+    '过期的主路不再显示，低电平与车麦无数据分别说', JSON.stringify(quietSound));
+  stats = await detailedStats();
+  check(stats?.audio === '第一路 44.1 kHz 无数据 · 第二路 16 kHz 静音 · 第三路 48 kHz 电平低 · 麦克风无数据，本次请求已结束',
+    '完整诊断保留过期的通道和结束的麦克风请求', JSON.stringify(stats));
   await load('preset=stats-mic&speed=0');
   stats = await detailedStats();
   check(!!stats && stats.audio.endsWith('麦克风 16 kHz 等待数据'), '麦克风只开了请求：等待数据', JSON.stringify(stats));
@@ -1493,6 +1515,7 @@ try {
     '投屏声与车麦都只有静音：不标绿；车麦写出结果另外列', JSON.stringify(stats));
   // 车机在握手里明说它没有麦克风（= LiveStatsLines）：不请它录，声音那一行末尾说「车机报告无麦克风」
   await load('preset=stats-mic-none&speed=0');
+  check((await homeSound()).mic === '无车麦', '车机报告没有麦克风：首页标记无车麦');
   stats = await detailedStats();
   check(!!stats && stats.audio.endsWith('· 车机报告无麦克风') && !stats.audio.includes('麦克风 16 kHz'), '车机报告没有麦克风：声音那一行末尾说这一句，不写采样率', JSON.stringify(stats));
   await load('preset=stats-mic-none&lang=en&speed=0');
@@ -2247,28 +2270,30 @@ try {
     const outline = style.outlineStyle === 'none' ? null : [style.outlineStyle, style.outlineColor, parseFloat(style.outlineWidth)];
     // 每个按钮在屏上离手机四边各多远（左、上、右、下；整块转了 90° 之后的位置）
     const edges = (el) => { const r = el.getBoundingClientRect(); return [r.left - ios.left, r.top - ios.top, ios.right - r.right, ios.bottom - r.bottom].map((n) => Math.round(n / scale)); };
-    return { rot: Number(st.dataset.rot), size: [st.offsetWidth, st.offsetHeight], phone: [Math.round(ios.width), Math.round(ios.height)], title: st.querySelector('.pstage-title')?.innerText.trim() ?? null,
-      buttons: [...st.querySelectorAll('button')].map((b) => ({ text: b.innerText.trim(), on: b.classList.contains('on'), box: box(b), edges: edges(b) })),
+    const dock = st.querySelector('.pstage-dock'), grip = dock?.querySelector('[data-act="stage-grip"]');
+    return { rot: Number(st.dataset.rot), size: [st.offsetWidth, st.offsetHeight], phone: [Math.round(ios.width), Math.round(ios.height)], title: st.getAttribute('aria-label'),
+      buttons: [...st.querySelectorAll('button:not([data-act="stage-grip"])')].map((b) => ({ text: b.getAttribute('aria-label') ?? b.innerText.trim(), on: b.classList.contains('on'), box: box(b), edges: edges(b) })),
+      dock: dock && box(dock), grip: grip && box(grip), pictureEdges: edges(pic), dockEdges: dock && edges(dock),
       picture: box(pic), ratio: pic.offsetWidth / pic.offsetHeight, operating: pic.classList.contains('operating'), touchable: pic.hasAttribute('data-stage-picture'), label: pic.getAttribute('aria-label'),
-      notice: st.querySelector('.pstage-notice')?.innerText.trim() ?? null, guidance: st.querySelector('.pstage-hint')?.innerText.trim(),
-      outline, text: st.innerText, statusBar: !!st.querySelector('.sb'),
+      notice: st.querySelector('.pstage-notice')?.innerText.trim() ?? null, guidance: pic.getAttribute('aria-description'),
+      outline, inset: parseFloat(style.outlineOffset), text: st.innerText, statusBar: !!st.querySelector('.sb'),
       covers: l.left <= ios.left + 0.5 && l.top <= ios.top + 0.5 && l.right >= ios.right - 0.5 && l.bottom >= ios.bottom - 0.5,
       fits: within(st.getBoundingClientRect(), ios), mode: live.ui.stage?.mode, preview: live.ui.previewMode };
   })()`);
   const stageOK = (v, what) => {
     const [px, py, pw, ph] = v.picture, [sw, sh] = v.size;
-    // 控件在画面上方或下方，点按区不小于 44 × 44，连同蓝框和视频都应在屏内。
-    const clear = v.buttons.every((b) => (b.box[1] + b.box[3] <= py || b.box[1] >= py + ph) && b.box[2] >= 44 && b.box[3] >= 44 && b.box[0] >= 0 && b.box[0] + b.box[2] <= sw);
-    const picture = Math.abs(v.ratio - 1904 / 672) < 0.02 && px >= 3 && py >= 3 && px + pw + 3 <= sw && py + ph + 3 <= sh
-      && eq(v.outline, v.operating ? ['solid', 'rgb(65, 143, 255)', 3] : null) && !!v.guidance;
+    // 1904 × 672：四个方向都有足够空白停放横胶囊，画面本身须铺满安全宽。
+    const safeWidth = v.rot === 90 ? 751 : v.rot === -90 ? 369 : sw === 844 ? 726 : 390;
+    const clear = v.dock && v.dock[1] >= py + ph - 1 && v.buttons.length === 4 && v.grip
+      && [v.grip, ...v.buttons.map(b => b.box)].every(b => b[2] >= 44 && b[3] >= 44);
+    const outlined = v.outline?.[0] === 'solid' && v.outline[1] === 'rgb(65, 143, 255)' && v.inset <= -v.outline[2];
+    const picture = Math.abs(v.ratio - 1904 / 672) < 0.02 && pw === safeWidth && px + pw <= sw && py + ph <= sh
+      && (v.operating ? outlined : !v.outline) && !!v.guidance;
     check(v.covers && v.fits && clear && picture && !v.text.includes('停止投屏') && !v.text.includes('×'),
-      `${what}：盖住整个屏、放得下；控件都在画面外面、不小于 44 × 44；画面按 1904 × 672 的比例、不拉伸；没有「停止投屏」`, JSON.stringify({ ...v, text: undefined }));
-    // 每个按钮在屏上都整个在安全区里面（真机上竖放时那一排落在状态栏和摄像头那一条里，点不到）。
-    // 安全区外面系统占的（左、上、右、下）：手机竖着时上面状态栏 54、底下横条 34；横着时两边各 59、底下 21。
-    // 那一排靠着的那一边（没转在上，顺时针转了在右，逆时针转了在左）再让开 8 点（= PreviewStageLayout.barMargin）
-    const outside = v.phone[0] < v.phone[1] ? [0, 54, 0, 34] : [59, 0, 59, 21], barSide = v.rot === 90 ? 2 : v.rot === -90 ? 0 : 1;
-    const safe = v.buttons.every((b) => b.edges.every((d, side) => d >= outside[side] + (side === barSide ? 8 : 0) - 1));
-    check(safe, `${what}：每个按钮在屏上都整个在安全区里面（状态栏、摄像头、底下横条都不压），那一排靠着的那一边再让开 8 点`,
+      `${what}：画面等比用满安全宽、胶囊位于留白中；每个控件至少 44 × 44，没有停止投屏`, JSON.stringify({ ...v, text: undefined }));
+    const outside = v.phone[0] < v.phone[1] ? [0, 59, 0, 34] : [59, 0, 59, 21];
+    const safe = [v.pictureEdges, v.dockEdges, ...v.buttons.map(b => b.edges)].every(edges => edges?.every((d, side) => d >= outside[side] - 1));
+    check(safe, `${what}：画面与每个按钮都在物理安全区内（状态栏、摄像头和底下横条都不压）`,
       JSON.stringify({ rot: v.rot, phone: v.phone, edges: v.buttons.map((b) => [b.text, ...b.edges]) }));
   };
   await load('preset=preview-home&speed=0');
@@ -2281,8 +2306,8 @@ try {
   check(!!staged && staged.mode === 'operate' && staged.preview === 'live' && staged.rot === 90 && eq(staged.size, [844, 390]) && staged.title === '我的车'
     && eq(staged.buttons.map((b) => b.text), ['观看', '操作', '竖屏', '完成']) && eq(staged.buttons.map((b) => b.on), [false, true, false, false])
     && staged.operating && staged.touchable && staged.label === '车载界面，操作中' && staged.notice === null && !staged.statusBar
-    && staged.picture[0] === 67 && staged.picture[2] === 710 && staged.guidance === '只有蓝框内的触摸会传到车机',
-    '全屏操作：手机竖着拿时整块顺时针转 90°，横向画幅 710 点，画面下方说明触控范围', JSON.stringify({ ...staged, text: undefined }));
+    && staged.picture[0] === 59 && staged.picture[2] === 751 && staged.guidance === '触摸画面可操作车机，工具栏除外',
+    '全屏操作：手机竖着拿时整块顺时针转 90°，横向画幅 751 点，辅助说明不再占画面高度', JSON.stringify({ ...staged, text: undefined }));
   if (staged) stageOK(staged, '整屏 · 横屏');
   // 画面上的触摸：换成画面里的比例送出去（= PreviewTouchMapper）。合成的指针事件按屏幕上的位置发，整块转了 90° 时位置跟着转
   const touch = (phase, u, v, finger = 1) => page.eval(`(() => {
@@ -2322,15 +2347,15 @@ try {
   const watching = [await touch('ended', 0.3, 0.7, 9), await touch('began', 0.5, 0.5, 10), await touch('ended', 0.5, 0.5, 10)];
   check(watching.every((w) => w.n === released.n), '「观看」时轻点画面什么都不做；切走之前按着的那根手指晚到的抬起也不算', JSON.stringify(watching.map((w) => w.n)));
   check((await page.eval(`live.ui.previewMode`)) === 'live' && (await stageView()) !== null, '「观看」时轻点画面不暂停、不收起');
-  // 切方向：竖屏保留右上的完成按钮，另外三个按钮在下方。
+  // 切方向：竖放也用同一组工具，不分出顶栏。
   await click(`#ios .pstage [data-act="stage-mode"][data-id="operate"]`, '切回「操作」');
   await click(`#ios .pstage [data-act="stage-rotate"]`, '「竖屏」');
   // 重画排在下一帧：机器忙的时候点完 120 毫秒还没画出来，量到的是转之前的那一页（这样红过一遍）——等它画出来再量
   await soft(page.waitFor(`document.querySelector('#ios .pstage')?.dataset.rot === '0'`, { what: '点「竖屏」之后那一页重画了', timeout: 10000 }));
   staged = await stageView();
-  check(!!staged && staged.rot === 0 && eq(staged.size, [390, 844]) && eq(staged.buttons.map((b) => b.text), ['完成', '观看', '操作', '横屏']) && staged.statusBar && staged.title === '我的车'
-    && staged.picture[0] === 13 && staged.picture[2] === 364 && staged.mode === 'operate',
-    '点「竖屏」：完成在右上，模式和旋转在下沿，视频两侧各留 13 点给蓝框和外边距，仍是「操作」', JSON.stringify({ ...staged, text: undefined }));
+  check(!!staged && staged.rot === 0 && eq(staged.size, [390, 844]) && eq(staged.buttons.map((b) => b.text), ['观看', '操作', '横屏', '完成']) && staged.statusBar && staged.title === '我的车'
+    && staged.picture[0] === 0 && staged.picture[2] === 390 && staged.mode === 'operate',
+    '点「竖屏」：视频用满 390 点，四个操作都在胶囊，仍是「操作」', JSON.stringify({ ...staged, text: undefined }));
   if (staged) stageOK(staged, '整屏 · 竖屏');
   const upright = [await touch('began', 0.25, 0.75, 11), await touch('ended', 0.9, 0.1, 11)];
   check(near(upright[0], 'began', 0, 0.25, 0.75) && near(upright[1], 'ended', 0, 0.9, 0.1), '操作 · 竖屏：位置照样对', JSON.stringify(upright));
@@ -2378,18 +2403,23 @@ try {
   await page.eval(`live.interrupt(); live.emit();`);
   await painted();
   staged = await stageView();
-  const dot = () => page.eval(`getComputedStyle(document.querySelector('#ios .pstage-title i')).backgroundColor`);
+  const canOperate = () => page.eval(`document.querySelector('#ios [data-act="stage-mode"][data-id="operate"]')?.disabled === false`);
   const whileReconnecting = [await touch('began', 0.5, 0.5, 32), await touch('ended', 0.5, 0.5, 32)];
-  check(staged?.mode === 'watch' && !staged.touchable && !staged.operating && /^连接中断，正在重新连接/.test(staged.notice ?? '') && (await dot()) === 'rgb(255, 159, 10)'
+  check(staged?.mode === 'watch' && !staged.touchable && !staged.operating && /^连接中断，正在重新连接/.test(staged.notice ?? '')
     && whileReconnecting.every((v) => v.n === downBeforeLoss.n + 1 && near(v, 'cancelled', 0, 0.5, 0.5))
     && await page.eval(`document.querySelector('#ios [data-act="stage-mode"][data-id="operate"]').disabled`),
     '断线保留全屏，取消旧手势并禁止操作', JSON.stringify([staged?.notice, whileReconnecting]));
   if (staged) stageOK(staged, '整屏 · 断了在重连');
-  await page.eval(`live.advance(12000); live.emit();`);
+  await page.eval(`for (let n=0;n<120 && !live.hasStagePicture();n++) live.advance(100); live.emit();`);
   await painted();
   staged = await stageView();
-  check(staged?.mode === 'watch' && !staged.touchable && staged.notice?.includes('画面已更新') && (await dot()) === 'rgb(48, 209, 88)' && (await page.eval(`live.snap.session?.phase.kind`)) === 'streaming',
+  check(staged?.mode === 'watch' && !staged.touchable && staged.notice?.includes('画面已更新') && await canOperate() && (await page.eval(`live.snap.session?.phase.kind`)) === 'streaming',
     '新画面到了先保持观看，重新选择操作才能继续控制', JSON.stringify(staged));
+  await page.eval(`live.advance(2200); live.emit()`);
+  await painted();
+  staged = await stageView();
+  check(staged?.notice === null && staged.mode === 'watch' && !staged.touchable && await canOperate(),
+    '恢复提示两秒后自动撤下，仍只能观看', JSON.stringify(staged));
   await click('#ios [data-act="stage-mode"][data-id="operate"]', '恢复后明确选择操作');
   check((await stageView())?.touchable && near(await touch('began', 0.3, 0.6, 33), 'began', 0, 0.3, 0.6), '恢复后的新触摸才会发送');
   await load('preset=preview-operate&speed=0');
@@ -2412,12 +2442,12 @@ try {
   check(near(turned[0], 'began', 0, 0.25, 0.75), '手机横着 · 竖屏：位置照样对', JSON.stringify(turned));
   // 最大的几档字号（这一排的字号封了顶，不然竖放时一排放不下）、英文：控件还是一排、都在这一页里
   for (const [hash, what, words] of [['preset=preview-operate&speed=0&dt=3', '特大字号 · 横屏', ['观看', '操作', '竖屏', '完成']],
-    ['preset=preview-operate-portrait&speed=0&dt=3', '特大字号 · 竖屏', ['完成', '观看', '操作', '横屏']],
+    ['preset=preview-operate-portrait&speed=0&dt=3', '特大字号 · 竖屏', ['观看', '操作', '横屏', '完成']],
     ['preset=preview-operate&speed=0&lang=en', '英文 · 横屏', ['View', 'Control', 'Portrait', 'Done']],
-    ['preset=preview-operate-portrait&speed=0&lang=en', '英文 · 竖屏', ['Done', 'View', 'Control', 'Landscape']]]) {
+    ['preset=preview-operate-portrait&speed=0&lang=en', '英文 · 竖屏', ['View', 'Control', 'Landscape', 'Done']]]) {
     await load(hash);
     staged = await stageView();
-    check(!!staged && eq(staged.buttons.map((b) => b.text), words) && new Set(staged.buttons.map((b) => b.box[1])).size === (staged.size[0] < staged.size[1] ? 2 : 1), `${what}：横屏一排，竖屏分两排`, JSON.stringify(staged?.buttons));
+    check(!!staged && eq(staged.buttons.map((b) => b.text), words) && new Set(staged.buttons.map((b) => b.box[1])).size === 1, `${what}：四个操作都在同一个横胶囊`, JSON.stringify(staged?.buttons));
     if (staged) stageOK(staged, what);
   }
   await load('preset=preview-live&speed=0&lang=en');
@@ -3529,9 +3559,9 @@ try {
   check(!!exper && exper.title === '实验功能' && exper.back === '设置' && exper.route === 'experiments' && exper.rows.length === 8
     && exper.footer === '以下功能仍在测试，可能不稳定，也可能在后续版本中移除。更改过默认设置的项目会记入诊断信息。',
     '点进去是「实验功能」那一页：八项，页脚说还在测试、更改过默认设置的会记入诊断；返回是设置', JSON.stringify(exper).slice(0, 300));
-  check(!!exper && eq(exper.rows.map((r) => r.title), ['画面积压时暂缓取帧', '无声时不发送声音数据', '屏幕圆角遮罩', '新的声音进度回报方式', '车机未激活时继续投屏', 'Siri 使用车机麦克风', '车机热点信道', '通话期间的处理'])
-    && eq(exper.rows.map((r) => r.on), [false, false, false, false, true, false, null, null]) && eq(exper.rows.map((r) => r.value), [null, null, null, null, null, null, '信道 36（默认）', '关闭（默认）']),
-    '实验功能：次序照表；没拨过——前六项是开关，只有「车机未激活时继续投屏」默认开着，开关里最后一项是「Siri 使用车机麦克风」；最后是几选一的「车机热点信道」「通话期间的处理」，右边各是默认那一档（「Siri 使用手机麦克风」撤下了；「声音经车机蓝牙播放」并进了「投屏时传输声音」的「关」；「未发现车机时逐个地址查找」改成了首页的「扫描整个网段」）', JSON.stringify(exper?.rows.map((r) => [r.title, r.on, r.value])));
+  check(!!exper && eq(exper.rows.map((r) => r.title), ['画面积压时暂缓取帧', '无声时不发送声音数据', '屏幕圆角遮罩', '新的声音进度回报方式', '车机未激活时继续投屏', '向手机报告车机蓝牙地址', '通话时继续播放静音', '车机热点信道'])
+    && eq(exper.rows.map((r) => r.on), [false, false, false, false, true, false, false, null]) && eq(exper.rows.map((r) => r.value), [null, null, null, null, null, null, null, '信道 36（默认）']),
+    '实验功能：次序照表；没拨过——前七项是开关，只有「车机未激活时继续投屏」默认开着，开关里最后两项是「向手机报告车机蓝牙地址」「通话时继续播放静音」；最后是几选一的「车机热点信道」，右边是默认那一档（「Siri 使用车机麦克风」「通话使用车机喇叭和麦克风」并成设置里的「通话和 Siri 使用车机」转正了；「Siri 使用手机麦克风」撤下了；「声音经车机蓝牙播放」并进了「投屏时传输声音」的「关」；「未发现车机时逐个地址查找」改成了首页的「扫描整个网段」）', JSON.stringify(exper?.rows.map((r) => [r.title, r.on, r.value])));
   check(!!exper && exper.rows.every((r) => r.note != null && /下次投屏时生效。$/.test(r.note))
     && exper.rows[0]?.note === '发往车机的画面积压时，暂缓向手机请求新帧，以减少卡顿和发热。下次投屏时生效。'
     && exper.rows.every((r) => r.disabled === false && r.off === false),
@@ -3583,15 +3613,15 @@ try {
   await click(`#ios [data-act="back"]`, '返回「实验功能」');
   await click(`#ios [data-act="back"]`, '返回设置');
   check((await experimentsEntry()).value === '已开启 1 项', '都拨回默认：设置页那一行行尾回到「已开启 1 项」（默认开着的那一项）', JSON.stringify(await experimentsEntry()));
-  // 自己摆的那一项拿掉：表回到正在试的那八项（先拿掉、再进那一页——那一页是进去的时候照表画的）
+  // 自己摆的那一项拿掉：表回到正在试的那七项（先拿掉、再进那一页——那一页是进去的时候照表画的）
   await page.eval(`(() => { EXPERIMENTS.pop(); live.emit(); return 1; })()`);
   await click(`#ios .experiments-entry .row`, '再进「实验功能」');
   await soft(page.waitFor(`document.querySelectorAll('#ios .experiments-group .experiment-row').length === 8`, { what: '自己摆的那一项拿掉之后那一页照表重画了', timeout: 10000 }));
   exper = await experiments();
-  check(exper?.rows.length === 8 && eq(exper.rows.map((r) => r.on), [false, false, false, false, true, false, null, null]) && eq(exper.rows.map((r) => r.value), [null, null, null, null, null, null, '信道 36（默认）', '关闭（默认）']), '自己摆的那一项拿掉之后：还是那六个开关和「车机热点信道」「通话期间的处理」', JSON.stringify(exper?.rows.map((r) => [r.title, r.on, r.value])));
+  check(exper?.rows.length === 8 && eq(exper.rows.map((r) => r.on), [false, false, false, false, true, false, false, null]) && eq(exper.rows.map((r) => r.value), [null, null, null, null, null, null, null, '信道 36（默认）']), '自己摆的那一项拿掉之后：还是那七个开关和「车机热点信道」', JSON.stringify(exper?.rows.map((r) => [r.title, r.on, r.value])));
   // 「车机热点信道」（= Experiments.wifiChannel，几选一）：那一行标题下面是说明、右边是当前那一档；点进去五档各一行、头一档
   // 「信道 36（默认）」打勾，页脚是说明和几时算数；选了别的档当场记下（存的是档的词），设置页那一行多算一项；选回默认存档里不留
-  const channelRow = exper?.rows[6];
+  const channelRow = exper?.rows[7];
   check(eq(channelRow, { title: '车机热点信道', note: '请手机连接车机热点时告知的信道。用于验证与车机热点实际所用信道一致时，能否缩短连接用时。下次投屏时生效。', on: null, value: '信道 36（默认）', disabled: false, off: false, titleDimmed: false }),
     '「车机热点信道」那一行：标题、说明后面接「下次投屏时生效。」，右边是「信道 36（默认）」', JSON.stringify(channelRow));
   await click(`#ios .experiment-row[data-id="experiment:wifiChannel"]`, '「车机热点信道」那一行');
@@ -3604,7 +3634,7 @@ try {
   channels = await choicePage();
   check(eq(channels.options, ['信道 36（默认）', '信道 149', '信道 153', '信道 157', '信道 161 ✓']) && eq(channels.stored, { wifiChannel: 'ch161' }), '选「信道 161」：当场打勾，存的是那一档的词', JSON.stringify(channels));
   await click(`#ios [data-act="back"]`, '返回「实验功能」');
-  const channelPicked = (await experiments())?.rows[6]?.value;
+  const channelPicked = (await experiments())?.rows[7]?.value;
   await click(`#ios [data-act="back"]`, '返回设置');
   const channelCounted = (await experimentsEntry()).value;
   check(channelPicked === '信道 161' && channelCounted === '已开启 2 项', '选了别的信道：那一行右边是「信道 161」，设置页那一行行尾「已开启 2 项」（默认开着的那一项和它）', JSON.stringify([channelPicked, channelCounted]));
@@ -3618,34 +3648,6 @@ try {
   check(channelEn?.title === 'Car Hotspot Channel' && eq(channelEn.options.map((o) => o.label), ['Channel 36 (Default)', 'Channel 149', 'Channel 153', 'Channel 157', 'Channel 161'])
     && channelEn.note.startsWith('The channel given to the phone when it is asked to join the car’s hotspot. Used to verify whether the phone joins sooner when it matches the channel the hotspot actually uses.'),
     '英文：Car Hotspot Channel，各档 Channel N、头一档带 (Default)', JSON.stringify(channelEn));
-  // 「通话期间的处理」（= Experiments.callFreeze，三选一）：那一行标题下面是说明、右边是当前那一档；点进去三档各一行、头一档
-  // 「关闭（默认）」打勾；另两档互斥——选了一档存的就是那一档的词，再选另一档换掉它；选回默认存档里不留
-  const callRow = (await experiments())?.rows[7];
-  const callNote = '通话较长时，系统可能暂停 CastLink，恢复后声音会断续一段时间。可选择恢复后重新连接车载界面（画面将中断数秒），或在通话期间使用定位保持运行（需「始终」允许定位，耗电略增）。下次投屏时生效。';
-  check(eq(callRow, { title: '通话期间的处理', note: callNote, on: null, value: '关闭（默认）', disabled: false, off: false, titleDimmed: false }),
-    '「通话期间的处理」那一行：标题、说明后面接「下次投屏时生效。」，右边是「关闭（默认）」', JSON.stringify(callRow));
-  await click(`#ios .experiment-row[data-id="experiment:callFreeze"]`, '「通话期间的处理」那一行');
-  let calls = await choicePage();
-  check(calls.title === '通话期间的处理' && calls.back === '实验功能' && calls.stack === 'experiments>experiment:callFreeze' && calls.large === false
-    && eq(calls.options, ['关闭（默认） ✓', '恢复后重新连接', '通话时使用定位']) && calls.footer === callNote,
-    '「通话期间的处理」点进去：三档各一行、「关闭（默认）」打勾，页脚是说明和几时算数；小标题，返回是「实验功能」', JSON.stringify(calls));
-  await click(`#ios [data-act="choose-experiment"][data-option="location"]`, '选「通话时使用定位」');
-  const callLocation = await choicePage();
-  await click(`#ios [data-act="choose-experiment"][data-option="rebuild"]`, '选「恢复后重新连接」');
-  calls = await choicePage();
-  check(eq(callLocation.options, ['关闭（默认）', '恢复后重新连接', '通话时使用定位 ✓']) && eq(callLocation.stored, { callFreeze: 'location' })
-    && eq(calls.options, ['关闭（默认）', '恢复后重新连接 ✓', '通话时使用定位']) && eq(calls.stored, { callFreeze: 'rebuild' }),
-    '「通话期间的处理」的两档互斥：选一档当场打勾、存那一档的词，再选另一档换掉它', JSON.stringify([callLocation, calls]));
-  await click(`#ios [data-act="back"]`, '返回「实验功能」');
-  const callPicked = (await experiments())?.rows[7]?.value;
-  await click(`#ios .experiment-row[data-id="experiment:callFreeze"]`, '「通话期间的处理」那一行');
-  await click(`#ios [data-act="choose-experiment"][data-option="off"]`, '选回「关闭（默认）」');
-  check(callPicked === '恢复后重新连接' && eq((await choicePage()).stored, {}), '选了别的档：那一行右边是那一档；选回默认那一档存档里不留', JSON.stringify([callPicked, (await choicePage()).stored]));
-  await click(`#ios [data-act="back"]`, '返回「实验功能」');
-  const callEn = JSON.parse(await page.eval(`JSON.stringify(experimentRowsB(live, copyOf('en')).find((x) => x.id === 'callFreeze'))`));
-  check(callEn?.title === 'Call Handling' && eq(callEn.options.map((o) => o.label), ['Off (Default)', 'Reconnect After Resuming', 'Use Location During Calls'])
-    && callEn.note.startsWith('During a long call the system may pause CastLink, and sound stutters for a while after it resumes. Choose to reconnect the in-car interface once CastLink resumes (the picture stops for a few seconds), or to keep running during calls by using location (needs Always location access and uses slightly more battery).'),
-    '英文：Call Handling，三档 Off (Default)、Reconnect After Resuming、Use Location During Calls', JSON.stringify(callEn));
   // 设置页「快捷指令」那一行（= SettingsView.shortcutsSection + ShortcutsPage）：在「声音」那一组下面，一行、下面一句说明、没有开关；
   // 点进去最上面一句说明，前台投屏、后台投屏各一组（组头是名字和一句它是什么，下面编了号的六步，只差第五步选哪个操作），
   // 最后一句补充和系统给的「在快捷指令中打开」；小标题，返回是「设置」。「实验功能」页里没有它
@@ -3654,10 +3656,10 @@ try {
   await click(`#ios [data-act="back"]`, '返回设置');
   const shortcutsEntry = await page.eval(`(() => { const g = document.querySelector('#ios .shortcuts-entry'); if (!g) return null;
     return { rows: [...g.querySelectorAll('.row')].map((r) => r.querySelector('.t')?.innerText.trim()), footer: g.querySelector('.gf')?.innerText.trim() ?? null,
-      switches: g.querySelectorAll('.switch').length, afterAudio: g.previousElementSibling?.classList.contains('audio-setting-group') ?? false }; })()`);
+      switches: g.querySelectorAll('.switch').length, afterAudio: (g.previousElementSibling?.classList.contains('reconnect-setting-group') && g.previousElementSibling.previousElementSibling?.classList.contains('location-setting-group') && g.previousElementSibling.previousElementSibling.previousElementSibling?.classList.contains('voice-setting-group') && g.previousElementSibling.previousElementSibling.previousElementSibling.previousElementSibling?.classList.contains('audio-setting-group')) ?? false }; })()`);
   check(!!shortcutsEntry && eq(shortcutsEntry.rows, ['快捷指令']) && shortcutsEntry.footer === '可在「快捷指令」中运行「开始投屏」或「在后台开始投屏」，也可创建自动化在上车时自动开始投屏。'
     && shortcutsEntry.switches === 0 && shortcutsEntry.afterAudio === true,
-    '设置页「声音」下面有一组「快捷指令」：一行、下面一句说明、没有开关', JSON.stringify(shortcutsEntry));
+    '设置页「声音」「通话和 Siri 使用车机」「投屏期间使用定位」「恢复后重新连接」下面有一组「快捷指令」：一行、下面一句说明、没有开关', JSON.stringify(shortcutsEntry));
   await click(`#ios .shortcuts-entry .row`, '「快捷指令」那一行');
   const guidePage = await page.eval(`(() => ({ title: document.querySelector('#ios .nav-title')?.innerText.trim(), back: document.querySelector('#ios [data-act="back"]')?.innerText.trim() ?? null,
     stack: live.ui.settingsStack.join('>'), large: !!document.querySelector('#ios .nav-large'),
@@ -3679,38 +3681,48 @@ try {
   await click(`#ios [data-act="back"]`, '返回设置');
   await click(`#ios .experiments-entry .row`, '再进「实验功能」');
   await soft(page.waitFor(`document.querySelectorAll('#ios .experiments-group .experiment-row').length === 8`, { what: '回到「实验功能」那一页', timeout: 10000 }));
-  // 「Siri 使用车机麦克风」靠投屏的声音（= CastPresentation.experimentRows 里置灰的那一种）：「投屏时传输声音」关着时这一行置灰——
-  // 标题、说明、开关都灰着，开关照存着的值画、拨不动，说明整句换成为什么用不了；别的项照常。声音开回来就恢复
-  const siriRow = async () => (await experiments())?.rows.find((r) => r.title === 'Siri 使用车机麦克风' || r.title === 'Use Car Microphone for Siri') ?? null;
+  // 「向手机报告车机蓝牙地址」只在声音经投屏走的那一遍报（= CastPresentation.experimentRows 里置灰的那一种）：「投屏时传输声音」
+  // 关着时这一行置灰——标题、说明、开关都灰着，开关照存着的值画、拨不动，说明整句换成为什么用不了；别的项照常。声音开回来就恢复
+  const bluetoothRow = async () => (await experiments())?.rows.find((r) => r.title === '向手机报告车机蓝牙地址' || r.title === 'Report Car Bluetooth Address to Phone') ?? null;
   await loadPreset('experiments');
-  let siri = await siriRow();
-  check(eq(siri, { title: 'Siri 使用车机麦克风', note: '将车机麦克风声音传给手机，并经车机播放 Siri 回复。车机未声明支持时仍会尝试，无声音输入时将自动停止。下次投屏时生效。', on: false, value: null, disabled: false, off: false, titleDimmed: false }),
-    '「Siri 使用车机麦克风」：默认关，说明后面接「下次投屏时生效。」；「投屏时传输声音」开着时照常能拨', JSON.stringify(siri));
-  await click(`#ios [data-act="toggle-experiment"][data-id="siriCarMic"]`, '「Siri 使用车机麦克风」的开关');
-  const siriOn = [(await siriRow())?.on, await page.eval(`live.store.settings.experiments`)];
+  let bluetooth = await bluetoothRow();
+  check(eq(bluetooth, { title: '向手机报告车机蓝牙地址', note: '将开始投屏时手机正在使用的蓝牙音频设备（通常为车机）的地址报告给手机，以便手机在投屏期间停用与该设备的蓝牙通话和蓝牙音乐。当时手机使用的是蓝牙耳机的，被停用的将是耳机。下次投屏时生效。', on: false, value: null, disabled: false, off: false, titleDimmed: false }),
+    '「向手机报告车机蓝牙地址」：默认关，说明后面接「下次投屏时生效。」；「投屏时传输声音」开着时照常能拨', JSON.stringify(bluetooth));
+  await click(`#ios [data-act="toggle-experiment"][data-id="carBluetoothAddress"]`, '「向手机报告车机蓝牙地址」的开关');
+  const bluetoothOn = [(await bluetoothRow())?.on, await page.eval(`live.store.settings.experiments`)];
   await loadPreset('experiments-audio-off');
-  siri = await siriRow();
-  const othersOff = (await experiments())?.rows.filter((r) => r.title !== 'Siri 使用车机麦克风').every((r) => r.disabled === false && r.off === false && r.titleDimmed === false);
-  await page.eval(`document.querySelector('#ios [data-act="toggle-experiment"][data-id="siriCarMic"]')?.click()`);
-  await page.eval(`live.act('toggle-experiment', { id: 'siriCarMic' }, copyOf('zh'))`);
+  bluetooth = await bluetoothRow();
+  const othersOff = (await experiments())?.rows.filter((r) => r.title !== '向手机报告车机蓝牙地址').every((r) => r.disabled === false && r.off === false && r.titleDimmed === false);
+  await page.eval(`document.querySelector('#ios [data-act="toggle-experiment"][data-id="carBluetoothAddress"]')?.click()`);
+  await page.eval(`live.act('toggle-experiment', { id: 'carBluetoothAddress' }, copyOf('zh'))`);
   await sleep(200);
-  check(eq(siriOn, [true, { siriCarMic: 'on' }]) && eq(siri, { title: 'Siri 使用车机麦克风', note: '需先开启「投屏时传输声音」。', on: false, value: null, disabled: true, off: true, titleDimmed: true })
-    && othersOff === true && eq(await page.eval(`live.store.settings.experiments ?? {}`), {}) && (await siriRow())?.on === false,
-    '「投屏时传输声音」关着：「Siri 使用车机麦克风」置灰（标题、说明、开关），说明换成「需先开启「投屏时传输声音」。」，拨不动；别的项照常', JSON.stringify([siriOn, siri, othersOff]));
+  check(eq(bluetoothOn, [true, { carBluetoothAddress: 'on' }]) && eq(bluetooth, { title: '向手机报告车机蓝牙地址', note: '需先开启「投屏时传输声音」。', on: false, value: null, disabled: true, off: true, titleDimmed: true })
+    && othersOff === true && eq(await page.eval(`live.store.settings.experiments ?? {}`), {}) && (await bluetoothRow())?.on === false,
+    '「投屏时传输声音」关着：「向手机报告车机蓝牙地址」置灰（标题、说明、开关），说明换成「需先开启「投屏时传输声音」。」，拨不动；别的项照常', JSON.stringify([bluetoothOn, bluetooth, othersOff]));
   // 先开了这一项、再把声音关掉：开关照存着的值画（开着），灰着；声音开回来就又能拨，说明也回来
-  await page.eval(`(() => { live.updateSettings({ ...live.snap.settings, sendsAudio: true, experiments: { siriCarMic: 'on' } }); live.updateSettings({ ...live.snap.settings, sendsAudio: false }); live.emit(); return 1; })()`);
+  await page.eval(`(() => { live.updateSettings({ ...live.snap.settings, sendsAudio: true, experiments: { carBluetoothAddress: 'on' } }); live.updateSettings({ ...live.snap.settings, sendsAudio: false }); live.emit(); return 1; })()`);
   await sleep(250);
-  const siriKept = await siriRow();
+  const bluetoothKept = await bluetoothRow();
   await page.eval(`(() => { live.updateSettings({ ...live.snap.settings, sendsAudio: true }); live.emit(); return 1; })()`);
   await sleep(250);
-  const siriBack = await siriRow();
-  check(eq([siriKept?.on, siriKept?.disabled, siriKept?.off, siriKept?.note], [true, true, true, '需先开启「投屏时传输声音」。'])
-    && eq([siriBack?.on, siriBack?.disabled, siriBack?.off, /下次投屏时生效。$/.test(siriBack?.note ?? '')], [true, false, false, true]),
-    '开着这一项时把声音关掉：开关照存着的值画（开着）、灰着；声音开回来就恢复', JSON.stringify([siriKept, siriBack]));
+  const bluetoothBack = await bluetoothRow();
+  check(eq([bluetoothKept?.on, bluetoothKept?.disabled, bluetoothKept?.off, bluetoothKept?.note], [true, true, true, '需先开启「投屏时传输声音」。'])
+    && eq([bluetoothBack?.on, bluetoothBack?.disabled, bluetoothBack?.off, /下次投屏时生效。$/.test(bluetoothBack?.note ?? '')], [true, false, false, true]),
+    '开着这一项时把声音关掉：开关照存着的值画（开着）、灰着；声音开回来就恢复', JSON.stringify([bluetoothKept, bluetoothBack]));
+  // 「通话和 Siri 使用车机」关着：同样用不上（报了地址，电话交到车载会话里却没有人转它的声音）——置灰，说明换成这一个原因
+  await page.eval(`(() => { live.updateSettings({ ...live.snap.settings, sendsAudio: true, voiceThroughCar: false, experiments: { carBluetoothAddress: 'on' } }); live.emit(); return 1; })()`);
+  await sleep(250);
+  const bluetoothVoiceOff = await bluetoothRow();
+  await page.eval(`(() => { live.updateSettings({ ...live.snap.settings, voiceThroughCar: true }); live.emit(); return 1; })()`);
+  await sleep(250);
+  const bluetoothVoiceBack = await bluetoothRow();
+  check(eq([bluetoothVoiceOff?.on, bluetoothVoiceOff?.disabled, bluetoothVoiceOff?.off, bluetoothVoiceOff?.note], [true, true, true, '需先开启「通话和 Siri 使用车机」。'])
+    && eq([bluetoothVoiceBack?.on, bluetoothVoiceBack?.disabled, /下次投屏时生效。$/.test(bluetoothVoiceBack?.note ?? '')], [true, false, true]),
+    '「通话和 Siri 使用车机」关着：「向手机报告车机蓝牙地址」置灰，说明换成「需先开启「通话和 Siri 使用车机」。」；开回来就恢复', JSON.stringify([bluetoothVoiceOff, bluetoothVoiceBack]));
   await load('preset=experiments-audio-off&lang=en');
-  const siriEn = await siriRow();
-  check(siriEn?.title === 'Use Car Microphone for Siri' && siriEn.note === 'Turn on Send Audio to Car first.' && siriEn.disabled === true,
-    '英文：Use Car Microphone for Siri，置灰时 Turn on Send Audio to Car first.', JSON.stringify(siriEn));
+  const bluetoothEn = await bluetoothRow();
+  check(bluetoothEn?.title === 'Report Car Bluetooth Address to Phone' && bluetoothEn.note === 'Turn on Send Audio to Car first.' && bluetoothEn.disabled === true,
+    '英文：Report Car Bluetooth Address to Phone，置灰时 Turn on Send Audio to Car first.', JSON.stringify(bluetoothEn));
   // 原型里那张表和源码里的表逐项对（有哪几项、次序、默认开还是关、几时算数、几选一的各档）：源码加一项、撤一项、改了默认，
   // 原型没跟上，这一项就红。画法不在这里对
   const experimentsSource = readFileSync(join(root, 'Sources/AppCore/Experiments.swift'), 'utf8');
@@ -3724,6 +3736,16 @@ try {
   const tableRows = (tableText.match(/Experiment\(/g) ?? []).length;
   check(swiftTable.length > 0 && swiftTable.length === tableRows && swiftTable.every((x) => x.id) && eq(protoTable, swiftTable),
     `实验功能：原型里那张表和源码里的表逐项一样（${swiftTable.length} 项：标识、次序、默认开还是关、几时算数）`, JSON.stringify([protoTable, swiftTable]));
+  // 设置里那几个开关和帧率上限的默认值同样拿源码对（= CastSettings.init 的默认参数）：源码改了默认（比如一项从默认关改成
+  // 默认开）、原型的 defaultSettings() 没跟上，这一项就红。原型里各组「默认开」的检查对的是原型自己，对不出这种走样
+  const settingsSource = readFileSync(join(root, 'Sources/AppCore/CastSettings.swift'), 'utf8');
+  const settingsInit = /public init\(([\s\S]*?)\n    \) \{/.exec(settingsSource)?.[1] ?? '';
+  const swiftDefaults = Object.fromEntries([...settingsInit.matchAll(/(\w+): (?:Bool|Int) = (true|false|\d+)/g)]
+    .map((m) => [m[1], m[2] === 'true' ? true : m[2] === 'false' ? false : Number(m[2])]));
+  const protoDefaults = JSON.parse(await page.eval(`JSON.stringify(defaultSettings())`));
+  const sharedDefaults = ['maxFrameRate', 'sendsAudio', 'showsPreview', 'locationWhileCasting', 'reconnectsAfterResume', 'voiceThroughCar'];
+  check(sharedDefaults.every((key) => key in swiftDefaults && key in protoDefaults && swiftDefaults[key] === protoDefaults[key]),
+    `设置的默认值：原型和源码逐项一样（${sharedDefaults.join('、')}）`, JSON.stringify([swiftDefaults, protoDefaults]));
   // 默认开着的那一项（「车机未激活时继续投屏」，= Experiment 的 defaultOn）：拨关记一个「关」，那一页一个开着的都没有、设置页
   // 那一行行尾不写；拨回去就从存档里拿掉
   await click(`#ios [data-act="toggle-experiment"][data-id="ignoreActivation"]`, '「车机未激活时继续投屏」的开关（拨关）');
@@ -3754,58 +3776,6 @@ try {
   await click(`#ios [data-act="back"]`, '返回设置');
   check(countAtDefault === '已开启 1 项' && drawnOn === 4 && countWithThreeMore === '已开启 4 项' && eq(putBack, {}),
     '设置页那一行行尾的数和点进去那一页对得上：什么都没拨过是「已开启 1 项」；再拨开三项，那一页开着 4 个、行尾「已开启 4 项」', JSON.stringify([countAtDefault, drawnOn, countWithThreeMore, putBack]));
-  // 「通话时使用定位」要「始终」定位权限才管用（= CastPresentation.experimentRows(_:locationAccess:)）：选着这一档而权限
-  // 不是「始终」时，那一行的说明整句换成为什么不生效、去哪里改（提醒的颜色）；点进去页脚是同一句，下面多一个按钮——
-  // 没问过的是「允许使用定位」，「使用 App 期间」和不许用的是「前往设置」。给了「始终」就回到平常的样子
-  await loadPreset('experiments-location-when-in-use');
-  const usualCallNote = '通话较长时，系统可能暂停 CastLink，恢复后声音会断续一段时间。可选择恢复后重新连接车载界面（画面将中断数秒），或在通话期间使用定位保持运行（需「始终」允许定位，耗电略增）。下次投屏时生效。';
-  const locationNotes = { undetermined: '尚未授予定位权限，此选项暂不生效。',
-    whenInUse: '定位权限为「使用 App 期间」，通话时无法开启定位，此选项不生效。请在系统设置中改为「始终」。',
-    denied: '定位权限已关闭，此选项不生效。请在系统设置中允许 CastLink 使用定位，并选择「始终」。' };
-  const warnedRow = () => page.eval(`(() => { const r = document.querySelector('#ios .experiment-row[data-id="experiment:callFreeze"]'); if (!r) return null;
-    const probe = document.createElement('span'); probe.style.color = 'var(--orange)'; r.appendChild(probe); const orange = getComputedStyle(probe).color; probe.remove();
-    return { value: r.querySelector('.choice-value')?.innerText.trim(), note: r.querySelector('.s')?.innerText.trim(), warned: getComputedStyle(r.querySelector('.s')).color === orange }; })()`);
-  const actionOnPage = () => page.eval(`(() => { const g = document.querySelector('#ios .experiment-action-group'); const f = document.querySelector('#ios .experiment-options .gf');
-    const probe = document.createElement('span'); probe.style.color = 'var(--orange)'; document.querySelector('#ios .content').appendChild(probe); const orange = getComputedStyle(probe).color; probe.remove();
-    return { button: g?.querySelector('.row .t')?.innerText.trim() ?? null, act: g?.querySelector('.row')?.dataset.act ?? null, footer: f?.innerText.trim() ?? null,
-      warned: f?.querySelector('.warn-text') ? getComputedStyle(f.querySelector('.warn-text')).color === orange : false, access: live.world.location }; })()`);
-  let warned = await warnedRow();
-  check(eq(warned, { value: '通话时使用定位', note: locationNotes.whenInUse, warned: true }),
-    '选着「通话时使用定位」、定位只给了「使用 App 期间」：那一行的说明换成这一档不生效、去哪里改，提醒的颜色', JSON.stringify(warned));
-  await click(`#ios .experiment-row[data-id="experiment:callFreeze"]`, '「通话期间的处理」那一行');
-  let onPage = await actionOnPage();
-  check(eq(onPage, { button: '前往设置', act: 'open-settings-location', footer: locationNotes.whenInUse, warned: true, access: 'whenInUse' }),
-    '点进去：页脚是同一句（提醒的颜色），下面多一个「前往设置」', JSON.stringify(onPage));
-  // 不许用、没问过：各是各的那一句；没问过的按钮是「允许使用定位」
-  await page.eval(`(() => { live.world.location = 'denied'; live.emit(); return 1; })()`);
-  await sleep(150);
-  const deniedPage = await actionOnPage();
-  await page.eval(`(() => { live.world.location = 'undetermined'; live.emit(); return 1; })()`);
-  await sleep(150);
-  const neverPage = await actionOnPage();
-  check(eq([deniedPage.button, deniedPage.act, deniedPage.footer], ['前往设置', 'open-settings-location', locationNotes.denied])
-    && eq([neverPage.button, neverPage.act, neverPage.footer], ['允许使用定位', 'request-location', locationNotes.undetermined]),
-    '定位不许用：那一句说去系统设置里允许并选「始终」，按钮「前往设置」；没问过：那一句说尚未授予，按钮「允许使用定位」', JSON.stringify([deniedPage, neverPage]));
-  // 点了按钮（原型里当成用户给了「始终」）：页脚回到平常那一句，按钮没有了；选着的还是那一档
-  await click(`#ios .experiment-action-group .row`, '「允许使用定位」');
-  onPage = await actionOnPage();
-  const stillLocation = (await choicePage()).options;
-  check(eq(onPage, { button: null, act: null, footer: usualCallNote, warned: false, access: 'always' }) && eq(stillLocation, ['关闭（默认）', '恢复后重新连接', '通话时使用定位 ✓']),
-    '给了「始终」：页脚回到平常的说明，按钮没有了，选着的还是「通话时使用定位」', JSON.stringify([onPage, stillLocation]));
-  // 选的是别的档：定位权限是什么都不相干
-  await page.eval(`(() => { live.world.location = 'denied'; live.emit(); return 1; })()`);
-  await click(`#ios [data-act="choose-experiment"][data-option="rebuild"]`, '选「恢复后重新连接」');
-  onPage = await actionOnPage();
-  check(eq([onPage.button, onPage.footer, onPage.warned], [null, usualCallNote, false]), '选着别的档：不说定位权限的事', JSON.stringify(onPage));
-  // 英文那三句和按钮（界面还是中文，这里只对文案）
-  const locationEn = JSON.parse(await page.eval(`(() => { live.updateSettings({ ...live.snap.settings, experiments: { callFreeze: 'location' } });
-    const out = {}; for (const access of ['undetermined', 'whenInUse', 'denied', 'always']) { live.world.location = access; const x = experimentRowsB(live, copyOf('en')).find((e) => e.id === 'callFreeze'); out[access] = [x.note, x.action?.title ?? null]; }
-    live.world.location = null; out.unknown = experimentRowsB(live, copyOf('en')).find((e) => e.id === 'callFreeze').action; return JSON.stringify(out); })()`));
-  check(eq(locationEn.undetermined, ['Location access hasn’t been granted yet, so this option has no effect.', 'Allow Location Access'])
-    && eq(locationEn.whenInUse, ['Location access is set to While Using the App, so location can’t be turned on during calls and this option has no effect. Change it to Always in Settings.', 'Open Settings'])
-    && eq(locationEn.denied, ['Location access is off, so this option has no effect. Allow location for CastLink in Settings and choose Always.', 'Open Settings'])
-    && locationEn.always[1] === null && locationEn.unknown === null,
-    '英文：三种权限各一句，按钮 Allow Location Access / Open Settings；「始终」和不知道权限的不带按钮', JSON.stringify(locationEn));
   // 正投着不让清：这一遍开头的记录没了，剩下半截读不了。按钮灰着，页脚多一句
   await loadPreset('streaming');
   await click(`#ios .tab[data-act="tab"][data-id="settings"]`, '设置标签');
@@ -3848,6 +3818,121 @@ try {
   check(!!audioRow && audioRow.on === false && audioRow.stored === false && audioRow.disabled === false && audioRow.footer === audioFooterZh, '没在投的时候拨关：当场存下，页脚还是那一句（没有「本次投屏」那一句）', JSON.stringify(audioRow));
   audioRow = await flipAudio();
   check(!!audioRow && audioRow.on === true && audioRow.stored === true, '再拨回开', JSON.stringify(audioRow));
+  // 「投屏期间使用定位」（= CastPresentation.locationSetting / SettingsView.locationSection）：设置里的一个开关，在「声音」那一组
+  // 下面；默认开。原来实验功能里的「通话期间的处理」撤了（电话来了才在后台开定位，真机上四通只保住一通），它的两档各成了
+  // 设置里的一个开关。原型的世界里定位权限平常是已经给过「使用 App 期间」的
+  const locationFooterZh = '通话较长时，系统可能暂停在后台运行的 CastLink，投屏画面随之停止；开启后在投屏期间使用定位，以便通话期间保持运行，状态栏会显示定位标记，不读取也不保存位置信息。在后台开始的投屏，需在开始后打开一次 CastLink，此项方可生效；更改将于下次投屏时生效。';
+  const locationSetting = () => page.eval(`(() => { const g = document.querySelector('#ios .location-setting-group'); if (!g) return null; const sw = g.querySelector('.switch'), gf = g.querySelector('.gf');
+    const groups = [...document.querySelectorAll('#ios section.group')];
+    return { title: g.querySelector('.has-tile .rt .t')?.innerText.trim() ?? null, on: sw.classList.contains('on'), warning: gf.querySelector('.warn-text')?.innerText.trim() ?? null,
+      warningColor: gf.querySelector('.warn-text') ? getComputedStyle(gf.querySelector('.warn-text')).color : null,
+      footer: [...gf.childNodes].filter((n) => n.nodeType === 3).map((n) => n.textContent).join('').trim(), button: g.querySelector('.location-action .t')?.innerText.trim() ?? null,
+      stored: live.snap.settings.locationWhileCasting, access: live.world.location,
+      after: groups[groups.indexOf(g) - 1]?.classList.contains('voice-setting-group') ?? false, before: groups[groups.indexOf(g) + 1]?.classList.contains('reconnect-setting-group') ?? false }; })()`);
+  const tapLocation = async (selector) => { await page.eval(`(() => { document.querySelector('#ios .location-setting-group ${selector}').click(); return 1; })()`); await sleep(300); return locationSetting(); };
+  let locationRow = await locationSetting();
+  check(!!locationRow && locationRow.title === '投屏期间使用定位' && locationRow.on === true && locationRow.stored === true && locationRow.warning === null && locationRow.button === null
+    && locationRow.footer === locationFooterZh && locationRow.after && locationRow.before,
+    '设置：「投屏期间使用定位」一个开关，在「通话和 Siri 使用车机」下面、「恢复后重新连接」上面，默认开；页脚说为什么要它、开了整个投屏期间用定位、状态栏有标记、位置不读不存、下次投屏生效；有定位权限时不提醒', JSON.stringify(locationRow));
+  locationRow = await tapLocation('.switch');
+  check(!!locationRow && locationRow.on === false && locationRow.stored === false && locationRow.warning === null && locationRow.button === null, '拨关：当场存下', JSON.stringify(locationRow));
+  await page.eval(`(() => { live.world.location = 'undetermined'; live.emit(); return 1; })()`);
+  await sleep(300);
+  locationRow = await locationSetting();
+  check(!!locationRow && locationRow.on === false && locationRow.warning === null && locationRow.button === null, '关着的：还没允许定位也不提醒', JSON.stringify(locationRow));
+  locationRow = await tapLocation('.switch');
+  check(!!locationRow && locationRow.on === true && locationRow.stored === true && locationRow.access === 'undetermined' && locationRow.warning === '尚未允许使用定位，此项暂不生效。'
+    && locationRow.button === '允许使用定位' && locationRow.footer === locationFooterZh,
+    '开着而还没允许定位：页脚上面多一句「尚未允许使用定位，此项暂不生效。」，开关下面多一个「允许使用定位」', JSON.stringify(locationRow));
+  const orangeText = await page.eval(`(() => { const probe = document.createElement('span'); probe.style.color = 'var(--orange)'; document.querySelector('#ios').appendChild(probe); const c = getComputedStyle(probe).color; probe.remove(); return c; })()`);
+  check(locationRow.warningColor === orangeText, '那一句是提醒的颜色', JSON.stringify([locationRow.warningColor, orangeText]));
+  locationRow = await tapLocation('.location-action');
+  check(!!locationRow && locationRow.on === true && locationRow.access === 'whenInUse' && locationRow.warning === null && locationRow.button === null,
+    '点「允许使用定位」、给了「使用 App 期间」：这一种权限就够，那一句和按钮都收掉，开关还开着', JSON.stringify(locationRow));
+  await load('preset=settings-location-on');
+  locationRow = await locationSetting();
+  check(!!locationRow && locationRow.on === true && locationRow.access === 'undetermined' && locationRow.button === '允许使用定位', '预设「定位尚未允许」：开着（默认）、提醒、给去处', JSON.stringify(locationRow));
+  await load('preset=settings-location-denied');
+  locationRow = await locationSetting();
+  check(!!locationRow && locationRow.on === true && locationRow.access === 'denied' && locationRow.warning === '定位权限已关闭，此项不生效。请在系统设置中允许 CastLink 使用定位。' && locationRow.button === '前往设置',
+    '开着而定位权限已关闭：说这一项不生效、去系统设置里允许，按钮是「前往设置」', JSON.stringify(locationRow));
+  await page.eval(`(() => { live.world.location = 'always'; live.emit(); return 1; })()`);
+  await sleep(300);
+  locationRow = await locationSetting();
+  check(!!locationRow && locationRow.on === true && locationRow.warning === null && locationRow.button === null, '权限是「始终」：同样不提醒', JSON.stringify(locationRow));
+  await load('preset=settings-location-on&lang=en');
+  locationRow = await locationSetting();
+  check(!!locationRow && locationRow.title === 'Use Location While Casting' && locationRow.warning === 'Location access hasn’t been allowed yet, so this has no effect.' && locationRow.button === 'Allow Location Access'
+    && locationRow.footer.startsWith('During a long call the system may pause CastLink in the background') && locationRow.footer.endsWith('after CastLink has been opened once during that cast; changes take effect on the next cast.'),
+    '英文：标题、提醒那一句、按钮、页脚', JSON.stringify(locationRow));
+  await load('preset=settings-location-denied&lang=en');
+  locationRow = await locationSetting();
+  check(!!locationRow && locationRow.warning === 'Location access is off, so this has no effect. Allow location for CastLink in Settings.' && locationRow.button === 'Open Settings', '英文：定位权限已关闭的那一句和「Open Settings」', JSON.stringify(locationRow));
+  // 「通话和 Siri 使用车机」（= CastPresentation.voiceSetting）：紧跟在「声音」那一组后面，默认开；「投屏时传输声音」关着时置灰
+  // （开关照存着的值画、拨不动），页脚换成「需先开启「投屏时传输声音」。」
+  await load('preset=settings');
+  const voiceFooterZh = '开启后通话和 Siri 的声音经车机播放，并使用车机麦克风，车机未声明支持麦克风时仍会尝试；手机同时连接车机蓝牙电话时，通话可能无声，需关闭车机的蓝牙电话功能或在通话界面改用蓝牙。更改将于下次投屏时生效。';
+  const voiceSetting = () => page.eval(`(() => { const g = document.querySelector('#ios .voice-setting-group'); if (!g) return null; const sw = g.querySelector('.switch');
+    const groups = [...document.querySelectorAll('#ios section.group')];
+    return { title: g.querySelector('.rt .t')?.innerText.trim() ?? null, on: sw.classList.contains('on'), disabled: sw.disabled, dimmed: g.querySelector('.row').classList.contains('experiment-off'),
+      footer: g.querySelector('.gf')?.innerText.trim() ?? '', stored: live.snap.settings.voiceThroughCar, audio: live.snap.settings.sendsAudio,
+      after: groups[groups.indexOf(g) - 1]?.classList.contains('audio-setting-group') ?? false, before: groups[groups.indexOf(g) + 1]?.classList.contains('location-setting-group') ?? false }; })()`);
+  const tapVoice = async () => { await page.eval(`(() => { document.querySelector('#ios .voice-setting-group .switch').click(); return 1; })()`); await sleep(300); return voiceSetting(); };
+  let voiceRow = await voiceSetting();
+  check(eq(voiceRow, { title: '通话和 Siri 使用车机', on: true, disabled: false, dimmed: false, footer: voiceFooterZh, stored: true, audio: true, after: true, before: true }),
+    '设置：「通话和 Siri 使用车机」一个开关，在「声音」下面、「投屏期间使用定位」上面，默认开；页脚说声音经车机播放、用车机麦克风、车机没声明麦克风也照试、连着车机蓝牙电话时可能改用蓝牙、下次投屏生效', JSON.stringify(voiceRow));
+  voiceRow = await tapVoice();
+  check(!!voiceRow && voiceRow.on === false && voiceRow.stored === false && voiceRow.footer === voiceFooterZh, '拨关：当场存下，页脚不变', JSON.stringify(voiceRow));
+  await page.eval(`(() => { live.updateSettings({ ...live.snap.settings, sendsAudio: false }); live.emit(); return 1; })()`);
+  await sleep(300);
+  voiceRow = await voiceSetting();
+  check(!!voiceRow && voiceRow.on === false && voiceRow.disabled === true && voiceRow.dimmed === true && voiceRow.footer === '需先开启「投屏时传输声音」。' && voiceRow.stored === false,
+    '「投屏时传输声音」关着：这一项置灰（标题、开关），开关照存着的值画，页脚换成「需先开启「投屏时传输声音」。」', JSON.stringify(voiceRow));
+  voiceRow = await tapVoice();
+  check(!!voiceRow && voiceRow.stored === false && voiceRow.on === false, '置灰时拨不动', JSON.stringify(voiceRow));
+  await page.eval(`(() => { live.updateSettings({ ...live.snap.settings, sendsAudio: true }); live.emit(); return 1; })()`);
+  await sleep(300);
+  voiceRow = await tapVoice();
+  check(!!voiceRow && voiceRow.disabled === false && voiceRow.on === true && voiceRow.stored === true && voiceRow.footer === voiceFooterZh, '声音开回来：照常能拨，拨回开', JSON.stringify(voiceRow));
+  await load('preset=settings&lang=en');
+  voiceRow = await voiceSetting();
+  check(!!voiceRow && voiceRow.title === 'Use Car for Calls and Siri' && voiceRow.footer.startsWith('When on, calls and Siri play through the car and use the car’s microphone')
+    && voiceRow.footer.endsWith('Changes take effect on the next cast.'), '英文：标题和页脚', JSON.stringify(voiceRow));
+  await page.eval(`(() => { live.updateSettings({ ...live.snap.settings, sendsAudio: false }); live.emit(); return 1; })()`);
+  await sleep(300);
+  check((await voiceSetting())?.footer === 'Turn on Send Audio to Car first.', '英文：置灰时的那一句', JSON.stringify(await voiceSetting()));
+  // 「恢复后重新连接」（= CastPresentation.reconnectSetting）：紧跟在上面那一组后面，默认开；「投屏时传输声音」关着时置灰
+  // （开关照存着的值画、拨不动），页脚换成「需先开启「投屏时传输声音」。」
+  await load('preset=settings');
+  const reconnectFooterZh = '通话较长时，系统可能暂停在后台运行的 CastLink，恢复运行后投屏声音会断续一段时间；开启后在恢复运行时重新连接车载界面，以消除声音断续，画面将中断数秒。更改将于下次投屏时生效。';
+  const reconnectSetting = () => page.eval(`(() => { const g = document.querySelector('#ios .reconnect-setting-group'); if (!g) return null; const sw = g.querySelector('.switch');
+    return { title: g.querySelector('.rt .t')?.innerText.trim() ?? null, on: sw.classList.contains('on'), disabled: sw.disabled, dimmed: g.querySelector('.row').classList.contains('experiment-off'),
+      footer: g.querySelector('.gf')?.innerText.trim() ?? '', stored: live.snap.settings.reconnectsAfterResume, audio: live.snap.settings.sendsAudio }; })()`);
+  const tapReconnect = async () => { await page.eval(`(() => { document.querySelector('#ios .reconnect-setting-group .switch').click(); return 1; })()`); await sleep(300); return reconnectSetting(); };
+  let reconnectRow = await reconnectSetting();
+  check(eq(reconnectRow, { title: '恢复后重新连接', on: true, disabled: false, dimmed: false, footer: reconnectFooterZh, stored: true, audio: true }),
+    '设置：「恢复后重新连接」一个开关，默认开；页脚说被暂停后恢复时声音会断续、开了在恢复时重新连接车载界面、画面中断数秒、下次投屏生效', JSON.stringify(reconnectRow));
+  reconnectRow = await tapReconnect();
+  check(!!reconnectRow && reconnectRow.on === false && reconnectRow.stored === false && reconnectRow.footer === reconnectFooterZh, '拨关：当场存下，页脚不变', JSON.stringify(reconnectRow));
+  await page.eval(`(() => { live.updateSettings({ ...live.snap.settings, sendsAudio: false }); live.emit(); return 1; })()`);
+  await sleep(300);
+  reconnectRow = await reconnectSetting();
+  check(eq(reconnectRow, { title: '恢复后重新连接', on: false, disabled: true, dimmed: true, footer: '需先开启「投屏时传输声音」。', stored: false, audio: false }),
+    '「投屏时传输声音」关着：这一项置灰（标题、开关），开关照存着的值画，页脚换成「需先开启「投屏时传输声音」。」', JSON.stringify(reconnectRow));
+  reconnectRow = await tapReconnect();
+  check(!!reconnectRow && reconnectRow.stored === false && reconnectRow.on === false, '置灰时拨不动', JSON.stringify(reconnectRow));
+  await page.eval(`(() => { live.updateSettings({ ...live.snap.settings, sendsAudio: true }); live.emit(); return 1; })()`);
+  await sleep(300);
+  reconnectRow = await tapReconnect();
+  check(!!reconnectRow && reconnectRow.disabled === false && reconnectRow.on === true && reconnectRow.stored === true && reconnectRow.footer === reconnectFooterZh, '声音开回来：照常能拨，拨回开', JSON.stringify(reconnectRow));
+  await load('preset=settings&lang=en');
+  reconnectRow = await reconnectSetting();
+  check(!!reconnectRow && reconnectRow.title === 'Reconnect After Resuming' && reconnectRow.footer.startsWith('During a long call the system may pause CastLink in the background, and cast audio stutters')
+    && reconnectRow.footer.endsWith('Changes take effect on the next cast.'), '英文：标题和页脚', JSON.stringify(reconnectRow));
+  await page.eval(`(() => { live.updateSettings({ ...live.snap.settings, sendsAudio: false }); live.emit(); return 1; })()`);
+  await sleep(300);
+  check((await reconnectSetting())?.footer === 'Turn on Send Audio to Car first.', '英文：置灰时的那一句', JSON.stringify(await reconnectSetting()));
+  await load('preset=settings');
   check(!(await page.eval(`document.querySelector('#ios').innerText`)).includes('声音经车机蓝牙播放'), '设置页上不再有「声音经车机蓝牙播放」');
   // 投着的时候拨（= CastPresentation.audioSetting(_ snapshot:)）：下次投屏才算数，这一次投屏照开投时的走——快照里的声音不变；
   // 开关画的是拨成的值，页脚后面接一句「本次投屏仍按开始时的设置进行。」。停了之后只剩平常那一句；再投的那一次才照新值
@@ -3874,22 +3959,22 @@ try {
     && audioRow.footer === audioFooterZh + '本次投屏仍按开始时的设置进行。',
     '关着起的投屏、投着的时候拨开：这一次还是不传声音，开关画成开；页脚后面说本次投屏仍按开始时的设置进行', JSON.stringify(audioRow));
   // 画面起来了、手机却一路声音都没开（= SourceActivity.phoneWithholdsAudio → SessionAudio.off(.phoneSendsNone)；实车上见过：开着
-  // 「投屏时传输声音」，首页一直「暂无声音」，声音其实留在蓝牙上）：首页三行实时数的声音那一行、
-  // 「连接诊断」里的「声音」都说「未传输（手机未向投屏提供声音）」，不说「暂无声音」；手机开了声音就回到平常
+  // 「投屏时传输声音」，首页一直「暂无声音」，声音其实留在蓝牙上）：首页明确说「手机未提供」，
+  // 「连接诊断」里的「声音」保留完整解释；手机开了声音就回到平常
   await load('preset=preview-home&speed=0');
-  const audioWords = () => page.eval(`(() => ({ state: live.snap.session?.audio ?? null, stat: document.querySelector('#ios .deck-audio span:last-child')?.innerText.replace(/\\u00a0/g, ' ').trim() ?? null }))()`);
+  const audioWords = () => page.eval(`(() => ({ state: live.snap.session?.audio ?? null, stat: document.querySelector('#ios .sound-state')?.innerText ?? null }))()`);
   const audioUsual = await audioWords();
   await page.eval(`(() => { live.world.phoneWithholdsAudio = true; live.emit(); return 1; })()`);
   await sleep(300);
   const audioWithheld = await audioWords();
-  check(audioUsual.state === 'playing' && audioUsual.stat === '传输中 · 48 kHz' && audioWithheld.state === 'off:phoneSendsNone' && audioWithheld.stat === '未传输（手机未向投屏提供声音）',
-    '手机一路声音都没开：首页声音那一行说「未传输（手机未向投屏提供声音）」，不说「暂无声音」', JSON.stringify([audioUsual, audioWithheld]));
+  check(audioUsual.state === 'playing' && audioUsual.stat === '传输中' && audioWithheld.state === 'off:phoneSendsNone' && audioWithheld.stat === '手机未提供',
+    '手机一路声音都没开：首页声音那一行说「手机未提供」，不说「暂无声音」', JSON.stringify([audioUsual, audioWithheld]));
   await page.eval(`(() => { live.ui.tab = 'cast'; live.ui.castStack = ['session', 'diagnostics']; live.emit(); return 1; })()`);
   await sleep(300);
   check((await text()).includes('未传输（手机未向投屏提供声音）') && !(await text()).includes('暂无声音'), '手机一路声音都没开：「连接诊断」里的「声音」也是这一句', (await text()).slice(0, 200));
   await page.eval(`(() => { live.world.phoneWithholdsAudio = false; live.ui.castStack = []; live.emit(); return 1; })()`);
   await sleep(300);
-  check((await audioWords()).state === 'playing' && (await audioWords()).stat === '传输中 · 48 kHz', '手机开了声音：回到平常', JSON.stringify(await audioWords()));
+  check((await audioWords()).state === 'playing' && (await audioWords()).stat === '传输中', '手机开了声音：回到平常', JSON.stringify(await audioWords()));
   // 两种状态（presence、origin）：车机切到别的界面不当错误；扫描发现的车机按地址列出
   await load('preset=car-away');
   check((await text()).includes('车机已切换到其他界面') && (await text()).includes('在车机上再次打开投屏应用后，画面将自动恢复'), '车机切到别的界面：说明白、不当错误（切回后要在车机上再次打开投屏应用）');
@@ -4116,7 +4201,6 @@ try {
     ['CastLink 诊断信息', '导出的文件在分享面板里的标题；原型不模拟导出的文件'], ['CastLink Diagnostics', '同上'],
     ['网络', '网卡的叫法里兜底的词，只拼在「通过网络」那一句里；原型写在拼这一句的函数里'], ['network', '同上'],
     ['失败', '旁白念连接过程时代替叉的词，也是认不出失败原因的那一次的结果；原型不给连接过程拼旁白的句子，样例里的失败都认得出原因'],
-    ['Failed', '同上'],
     ['关闭', 'CastCopy.dismiss：现在没有界面在用'], ['Close', '同上'],
     ['无', '车机浏览器详情里单独的「投屏 Wi‑Fi」那一组，存着的网络没有密码时密码那一行写的；原型没画那一组（那一行还并在「车载界面」里，只写名称）'], ['None', '同上'],
     ['未保存（手机自行连接）', '用过的车机名下没存着热点时，详情里「车机热点」那一行右边写的；原型那一行没存时只画了「未设置」一种'],

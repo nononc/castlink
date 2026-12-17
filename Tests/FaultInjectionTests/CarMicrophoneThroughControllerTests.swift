@@ -13,10 +13,11 @@ import XCTest
 /// 每包 30 毫秒地送 → 编排器切成整 20 毫秒 → 接收端封包送回手机 → 脚本手机拆包解密，拿到的采样和车机录的
 /// 一个不差。手机不要了，车机收到停录。
 ///
-/// 这条路只在环境里把 `relaysMicrophone` 打开时才有；不打开的那一条也在这里：手机照样要，车机一次都不会被请去录。
+/// 这条路在设置里「通话和 Siri 使用车机」开着（默认）的那一遍投屏才有，环境里把 `relaysMicrophone` 打开（调试
+/// 启动参数）的不看设置；那一项关着的那一条也在这里：手机照样要，车机一次都不会被请去录。
 ///
 /// 每一段都是真的那份代码，两头是仿真的（脚本手机、虚拟车机）；接收端走的是它内置的那条路（声音经那条按字节
-/// 流的声音连接回手机），真机上是外面给的 UDP 通道——那一段的接线不在这里。车麦上行整条链尚未在真机实车上验通。
+/// 流的声音连接回手机），真机上是外面给的 UDP 通道——那一段的接线不在这里。真机实车上验过（亿连，Siri 和通话）。
 final class CarMicrophoneThroughControllerTests: XCTestCase {
     private static let sourceID = SourceID("carplay.loopback")
     /// 16 kHz 单声道 PCM 的格式位。
@@ -39,8 +40,11 @@ final class CarMicrophoneThroughControllerTests: XCTestCase {
         let car: VirtualEasyConnCar
         let controller: CastController
         let phone: ScriptedCarPlayPhone
+        /// 开投之前把设置里「通话和 Siri 使用车机」拨成什么；nil 是不去碰（默认开）。
+        let voiceThroughCar: Bool?
 
-        init(relaysMicrophone: Bool) {
+        init(relaysMicrophone: Bool, voiceThroughCar: Bool? = nil) {
+            self.voiceThroughCar = voiceThroughCar
             let car = VirtualEasyConnCar(
                 width: 1908, height: 672, pullCount: 1_000_000, enforceFirstFrameCheck: true,
                 reconnectable: true, microphonePackets: Self.packetsPerRequest)
@@ -65,6 +69,9 @@ final class CarMicrophoneThroughControllerTests: XCTestCase {
 
         /// 手填车机的地址投过去，等车机连上、车载界面的接收端听上；然后手机打进来。
         func castAndTakeTheCall() async throws -> ScriptedCarPlayPhone.Call {
+            if let voiceThroughCar {
+                await controller.updateSettings(CastSettings(voiceThroughCar: voiceThroughCar))
+            }
             try await controller.cast(toHost: "car", port: 10930, via: SinkID("easyconn.reverse"))
             let (controller, notes, clock) = (self.controller, self.notes, self.clock)
             let drift = clock.slowDrift()
@@ -149,8 +156,24 @@ final class CarMicrophoneThroughControllerTests: XCTestCase {
         XCTAssertEqual(commands, ["start 16000", "stop"], "已经停着：收尾不再发")
     }
 
-    func testWithoutTheSwitchThePhoneMayAskButTheCarIsNeverToldToRecord() async throws {
+    /// 什么都没拨过（设置里那一项默认开、环境里的开关没开）：手机一要，车机就被请去录，声音送到手机。
+    func testWithTheSettingAtItsDefaultTheCarsMicrophoneReachesThePhone() async throws {
         let rig = Rig(relaysMicrophone: false)
+        let call = try await rig.castAndTakeTheCall()
+        let line = try await rig.askForTheMicrophone(call)
+
+        let car = rig.car
+        try await waitUntil("车机被请去按 16 kHz 录") { await car.mirror.microphoneCommands == ["start 16000"] }
+        try await waitUntil("手机收到三包麦克风的声音") { line.packets.count == 3 }
+        XCTAssertEqual(rig.states("session.microphone"), ["started"])
+        await line.close()
+        try await waitUntil("车机收到停录") { await car.mirror.microphoneCommands == ["start 16000", "stop"] }
+        await rig.finish()
+    }
+
+    /// 设置里那一项关着、环境里的开关也没开：手机照样要，车机一次都不会被请去录。
+    func testWithTheSettingOffThePhoneMayAskButTheCarIsNeverToldToRecord() async throws {
+        let rig = Rig(relaysMicrophone: false, voiceThroughCar: false)
         let call = try await rig.castAndTakeTheCall()
         let line = try await rig.askForTheMicrophone(call)
 
@@ -163,7 +186,7 @@ final class CarMicrophoneThroughControllerTests: XCTestCase {
         await rig.finish()
 
         let commands = await car.mirror.microphoneCommands
-        XCTAssertEqual(commands, [], "开关没开：车机一次都没被请去录")
+        XCTAssertEqual(commands, [], "那一项关着：车机一次都没被请去录")
         XCTAssertEqual(rig.notes.notes(about: "session.microphone").count, 0)
         XCTAssertEqual(rig.notes.notes(about: "easyconn.mic").count, 0)
         XCTAssertEqual(line.packets.count, 0, "手机什么也没收到")

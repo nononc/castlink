@@ -123,6 +123,9 @@ private final class StatsSink: ProjectionSink, @unchecked Sendable {
 
     init(starting: SinkLiveStats? = SinkLiveStats()) { self.starting = starting }
 
+    /// 这种接收端录得了麦克风（它的会话接得住开录）。
+    var recordsMicrophone: Bool { true }
+
     var sessions: [StatsSession] { lock.withLock { made } }
     /// 所有会话的实时状态一共被读过几次。
     var readCount: Int { sessions.reduce(0) { $0 + $1.readCount } }
@@ -288,7 +291,8 @@ final class CastControllerLiveStatsTests: XCTestCase {
             LiveStats.Transport(framesSent: 1, framesDropped: 0, queueClears: 0, backlog: .milliseconds(12)))
         XCTAssertNil(first.viewers)
         XCTAssertEqual(first.audio.lanes, [])
-        XCTAssertNil(first.audio.microphone, "这一次投屏不转麦克风")
+        XCTAssertEqual(
+            first.audio.microphone, .off, "「通话和 Siri 使用车机」默认开着：这一遍转麦克风，内容源还没说要")
         try await rig.waitForReads(1, "订上的那一下读了一次")
         XCTAssertEqual(rig.clock.pendingCount, timers + 1, "挂了一只闹钟")
 
@@ -519,6 +523,17 @@ final class CastControllerLiveStatsTests: XCTestCase {
             ], "主声音 1 毫秒前刚来过；另一路正好满一秒")
         snapshot = await rig.controller.snapshot
         XCTAssertEqual(later.audio.state, snapshot.session?.audio)
+        await rig.controller.stopCasting()
+    }
+
+    /// 设置里「通话和 Siri 使用车机」关着开的投：这一遍不转麦克风，实时状态里没有麦克风那一项。
+    func testWithVoiceThroughCarOffTheMicrophoneIsNotInTheLiveStats() async throws {
+        let rig = Rig()
+        await rig.controller.updateSettings(CastSettings(voiceThroughCar: false))
+        try await rig.castUntilPicture()
+        let stats = BoundedStreamIterator(rig.controller.liveStats())
+        let first = try await unwrap(await stats.next())
+        XCTAssertNil(first.audio.microphone, "这一次投屏不转麦克风")
         await rig.controller.stopCasting()
     }
 

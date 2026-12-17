@@ -96,6 +96,7 @@ final class BreakableSink: ProjectionSink, AudioLeftToPhoneAware, @unchecked Sen
     var id: SinkID { inner.id }
     var capabilities: SinkCapabilities { inner.capabilities }
     var wantsGoodbyeBeforeLinkLoss: Bool { inner.wantsGoodbyeBeforeLinkLoss }
+    var recordsMicrophone: Bool { inner.recordsMicrophone }
     func breakNextSend() { state.breakNextSend() }
 
     fileprivate func takeBreak() -> Bool { state.takeBreak() }

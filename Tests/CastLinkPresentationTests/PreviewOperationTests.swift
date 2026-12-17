@@ -60,6 +60,36 @@ final class PreviewOperationTests: XCTestCase {
         await world.controller.stopDiscovery()
     }
 
+    func testChoosingWatchAfterRecoveryClearsTheNoticeButNeverGrantsControl() async throws {
+        let world = try await DemoWorld.freeze(at: .casting)
+        let snapshot = await world.controller.snapshot
+        for ui in [chinese, english] {
+            var operation = PreviewOperation()
+            operation.open()
+            func screen() throws -> PreviewOperationScreen {
+                try XCTUnwrap(
+                    ui.previewOperation(operation, preview: preview, snapshot: snapshot, hasPicture: true))
+            }
+            for _ in 0..<2 {
+                XCTAssertTrue(operation.pictureInterrupted())
+                XCTAssertEqual(try screen().notice, ui.copy.previewUpdated)
+                let generation = operation.gestureGeneration
+                XCTAssertFalse(operation.select(.watching), "已在观看，不应再取消一次触控")
+                let watching = try screen()
+                XCTAssertNil(watching.notice, "主动选择继续观看后不能一直挡住实时画面")
+                XCTAssertEqual(watching.guidance, ui.copy.previewWatchHint)
+                XCTAssertTrue(operation.needsConfirmation)
+                XCTAssertEqual(operation.gestureGeneration, generation)
+                XCTAssertEqual(watching.mode, .watching)
+                XCTAssertFalse(watching.acceptsTouches)
+                operation.select(.operating)
+                XCTAssertTrue(try screen().acceptsTouches)
+            }
+        }
+        await world.controller.stopCasting()
+        await world.controller.stopDiscovery()
+    }
+
     /// 点开就是「操作」、横屏：入口写的就是「操作」，车载界面是宽的。
     func testOpeningGoesStraightToOperatingInLandscape() {
         var operation = PreviewOperation()
@@ -446,137 +476,82 @@ final class PreviewOperationTests: XCTestCase {
             place(layout, x: 0...layout.width, y: 0...layout.height)
         }
 
-        /// 上面那一排（两头让开之后的那一段）落在屏上的哪里。
-        func bar(_ layout: PreviewStageLayout) -> Placed {
+        func place(_ layout: PreviewStageLayout, _ rect: PreviewRect) -> Placed {
             place(
-                layout, x: layout.padding.leading...(layout.width - layout.padding.trailing),
-                y: layout.padding.top...(layout.padding.top + PreviewStageLayout.barHeight))
-        }
-
-        /// 那一排靠后的那一头——「完成」和切横竖的按钮在这一头——落在屏上的哪里。
-        func buttonsEnd(_ layout: PreviewStageLayout) -> Placed {
-            let end = layout.width - layout.padding.trailing
-            return place(
-                layout, x: end...end,
-                y: layout.padding.top...(layout.padding.top + PreviewStageLayout.barHeight))
+                layout, x: rect.x...(rect.x + rect.width),
+                y: rect.y...(rect.y + rect.height))
         }
     }
 
-    func testTheReferenceFramesLeaveRoomForTheBorderAndGuidance() throws {
-        let upright = PreviewStageLayout(safeWidth: 390, safeHeight: 759, orientation: .portrait)
-        let tall = try XCTUnwrap(upright.pictureRect(videoWidth: 1904, videoHeight: 672))
-        XCTAssertEqual(tall.x, 13)
-        XCTAssertEqual(tall.width, 364)
-        XCTAssertEqual(51 + tall.y, 327, accuracy: 1)
-        XCTAssertEqual(tall.height, 128.5, accuracy: 0.1)
+    /// 844 × 390，两边各 59，底边 21。胶囊浮在上面，不再扣掉顶栏、提示和外描边。
+    func testSixteenByNineFillsTheSafeHeightAndLeavesOneUsableSideGutter() throws {
+        let landscape = PreviewStageLayout(safeWidth: 726, safeHeight: 369, orientation: .landscape)
+        let picture = try XCTUnwrap(landscape.pictureRect(videoWidth: 1920, videoHeight: 1080))
+        XCTAssertEqual(picture, PreviewRect(x: 0, y: 0, width: 656, height: 369))
+    }
+
+    func testWideAndNearlyFullPicturesUseEverySafeColumnWithoutCropping() throws {
         let landscape = PreviewStageLayout(safeWidth: 726, safeHeight: 369, orientation: .landscape)
         let wide = try XCTUnwrap(landscape.pictureRect(videoWidth: 1904, videoHeight: 672))
-        XCTAssertEqual(59 + wide.x, 67)
-        XCTAssertEqual(wide.width, 710)
-        XCTAssertEqual(wide.y, 71, accuracy: 1)
-        XCTAssertEqual(wide.height, 250.6, accuracy: 0.1)
-        for layout in [upright, landscape, Screen.iPhone14Upright.layout(.landscape)] {
-            for (w, h) in [(720, 1280), (1920, 1080), (1904, 672)] {
-                let rect = try XCTUnwrap(layout.pictureRect(videoWidth: w, videoHeight: h))
-                XCTAssertEqual(rect.width / rect.height, Double(w) / Double(h), accuracy: 0.0001)
-                XCTAssertGreaterThanOrEqual(rect.x - 3, layout.padding.leading)
-                XCTAssertLessThanOrEqual(rect.x + rect.width + 3, layout.width - layout.padding.trailing)
-                XCTAssertGreaterThanOrEqual(rect.y, layout.padding.top + PreviewStageLayout.barHeight)
-                let foot =
-                    layout.isPortrait
-                    ? PreviewStageLayout.handbarHeight + PreviewStageLayout.handbarBottom : 0
-                XCTAssertLessThanOrEqual(rect.y + rect.height + layout.hintGap + 22, layout.height - foot)
-            }
-        }
+        XCTAssertEqual(wide.x, 0, accuracy: 0.001)
+        XCTAssertEqual(wide.width, 726, accuracy: 0.001)
+        XCTAssertEqual(wide.height, 256.2353, accuracy: 0.001)
+        XCTAssertEqual(wide.y + wide.height / 2, 184.5, accuracy: 0.001)
+        let almost = try XCTUnwrap(landscape.pictureRect(videoWidth: 1920, videoHeight: 960))
+        XCTAssertEqual(almost, PreviewRect(x: 0, y: 3, width: 726, height: 363))
     }
 
-    /// 真机上碰到过：竖放时上面那一排落在状态栏和摄像头那一条里，点不到。
-    /// 手机竖着拿、要竖屏：不转；这一页就是安全区那一块，那一排整个在顶上 47 点（摄像头和状态栏）下面，再让开 8 点。
-    func testOnAnUprightIPhone14ThePortraitBarSitsBelowTheStatusBarAndTheCamera() {
+    func testUprightPhoneUsesTheWholeWidthBetweenTheStatusBarAndHomeIndicator() throws {
         let screen = Screen.iPhone14Upright
         let layout = screen.layout(.portrait)
         XCTAssertEqual(layout.rotationDegrees, 0)
         XCTAssertEqual(layout.width, 390)
         XCTAssertEqual(layout.height, 763, "整个屏 844 点，去掉顶上 47、底下 34")
-        XCTAssertEqual(layout.padding, PreviewStageLayout.Insets(top: 8), "竖放时画面不用摆在屏的正中，两头不补")
         XCTAssertEqual(screen.page(layout), screen.safe, "这一页不出安全区")
-        XCTAssertEqual(
-            screen.bar(layout), Placed(left: 0, top: 55, right: 390, bottom: 111),
-            "那一排从 55 点起：状态栏和摄像头那一条到 47 点为止，再让开 8 点")
+        let rect = try XCTUnwrap(layout.pictureRect(videoWidth: 1904, videoHeight: 672))
+        XCTAssertEqual(rect.width, 390, accuracy: 0.001)
+        XCTAssertEqual(rect.height, 137.647, accuracy: 0.001)
+        XCTAssertEqual(rect.y + rect.height / 2, 381.5, accuracy: 0.001)
     }
 
-    /// 手机竖着拿（开着方向锁）、要横屏：整块顺时针转 90°，宽的那一边是安全区的长边。那一排顺着手机右边那一条摆，
-    /// 离屏边 8 点；两头都在安全区里；按钮那一头在手机底下，离摄像头最远。底下横条那一头外面只占 34 点，补到和
-    /// 摄像头那一头的 47 点一样多，画面在屏的正中。
-    func testOnAnUprightIPhone14TheTurnedBarRunsDownTheRightEdgeWithItsButtonsFarFromTheCamera() {
+    /// 开方向锁时，原安全区上端是摄像头，下端是横条，两头不必人为补成一样宽。
+    func testLockedOrientationSpendsTheEntireAsymmetricSafeLength() throws {
         let screen = Screen.iPhone14Upright
         let layout = screen.layout(.landscape)
         XCTAssertEqual(layout.rotationDegrees, 90)
         XCTAssertEqual(layout.width, 763)
         XCTAssertEqual(layout.height, 390)
-        XCTAssertEqual(layout.padding, PreviewStageLayout.Insets(top: 8, trailing: 13))
-        XCTAssertEqual(screen.page(layout), screen.safe, "转过来也不出安全区")
-        XCTAssertEqual(
-            screen.bar(layout), Placed(left: 326, top: 47, right: 382, bottom: 797),
-            "右边离屏边 8 点；上头从 47 点起（摄像头下面），下头到 797 点（离屏底 47 点，和上头一样多）")
-        XCTAssertEqual(screen.buttonsEnd(layout).top, 797, "按钮那一头在手机底下，不在摄像头那一头")
+        let wide = try XCTUnwrap(layout.pictureRect(videoWidth: 1904, videoHeight: 672))
+        let placed = screen.place(layout, wide)
+        XCTAssertEqual(placed.top, 47, accuracy: 0.001)
+        XCTAssertEqual(placed.bottom, 810, accuracy: 0.001)
     }
 
-    /// 手机本来就横着（没开方向锁）、界面跟着转了：横屏不用转，那一排在顶上、离屏边 8 点，两头在摄像头和它对面
-    /// 那一条里面。这时要竖屏，整块逆时针转回去：那一排顺着界面左边那一条摆，在左边那 47 点（摄像头）右面再让开 8 点。
-    func testOnAnIPhone14LyingOnItsSideTheBarKeepsClearOfTheCameraEitherWay() {
-        let screen = Screen.iPhone14OnItsSide
-        let landscape = screen.layout(.landscape)
-        XCTAssertEqual(landscape.rotationDegrees, 0)
-        XCTAssertEqual(landscape.width, 750)
-        XCTAssertEqual(landscape.height, 369)
-        XCTAssertEqual(landscape.padding, PreviewStageLayout.Insets(top: 8), "两边外面一样多，不用补")
-        XCTAssertEqual(screen.bar(landscape), Placed(left: 47, top: 8, right: 797, bottom: 64))
-
-        let portrait = screen.layout(.portrait)
-        XCTAssertEqual(portrait.rotationDegrees, -90)
-        XCTAssertEqual(portrait.width, 369)
-        XCTAssertEqual(portrait.height, 750)
-        XCTAssertEqual(portrait.padding, PreviewStageLayout.Insets(top: 8))
-        XCTAssertEqual(screen.page(portrait), screen.safe)
-        XCTAssertEqual(screen.bar(portrait), Placed(left: 55, top: 0, right: 111, bottom: 369))
-    }
-
-    /// 横放时两头外面占的不一样多：少的那一头补到一样多，画面在屏的正中。竖放不补。
-    func testLandscapeCentersThePictureOnTheScreenWhenTheTwoEndsDiffer() {
-        let screen = Screen(
-            width: 844, height: 390, outside: PreviewStageLayout.Insets(leading: 47, bottom: 21, trailing: 34)
-        )
-        XCTAssertEqual(screen.layout(.landscape).padding, PreviewStageLayout.Insets(top: 8, trailing: 13))
-        XCTAssertEqual(screen.layout(.portrait).padding, PreviewStageLayout.Insets(top: 8), "竖屏不把两头补成一样多")
-    }
-
-    /// 出不出安全区不靠界面读到的那四个数（真机上出过四个全是 0 的事）：全是 0，这一页照样整个在安全区里、那一排照样
-    /// 在摄像头和状态栏下面，只是横放时画面不在屏的正中。
-    func testWithAllFourInsetsReadAsZeroThePageStillStaysInsideTheSafeArea() {
-        let screen = Screen.iPhone14Upright
-        let nothing = PreviewStageLayout.Insets()
-
-        let portrait = screen.layout(.portrait, reported: nothing)
-        XCTAssertEqual(portrait.rotationDegrees, 0)
-        XCTAssertEqual(screen.page(portrait), screen.safe)
-        XCTAssertEqual(screen.bar(portrait), Placed(left: 0, top: 55, right: 390, bottom: 111))
-
-        let landscape = screen.layout(.landscape, reported: nothing)
-        XCTAssertEqual(landscape.rotationDegrees, 90, "横着竖着照安全区里的宽高也判得出")
-        XCTAssertEqual(screen.page(landscape), screen.safe)
-        XCTAssertEqual(
-            screen.bar(landscape), Placed(left: 326, top: 47, right: 382, bottom: 810),
-            "没补那 13 点：下头到 810 点（安全区的底），还是在横条上面")
-
-        // 手机本来就横着时也一样：横着竖着照安全区里的宽高判，横屏不转、竖屏逆时针转回去
-        let onItsSide = Screen.iPhone14OnItsSide
-        let flat = onItsSide.layout(.landscape, reported: nothing)
-        XCTAssertEqual(flat.rotationDegrees, 0)
-        XCTAssertEqual(onItsSide.page(flat), onItsSide.safe)
-        let turnedBack = onItsSide.layout(.portrait, reported: nothing)
-        XCTAssertEqual(turnedBack.rotationDegrees, -90)
-        XCTAssertEqual(onItsSide.page(turnedBack), onItsSide.safe)
+    /// 系统有时四个 inset 读到的全是零；GeometryReader 给出的安全尺寸仍是边界。
+    func testEveryRotationFillsOneAxisAndRespectsTheRealSafeAreaEvenWhenInsetsReadZero() throws {
+        for screen in [Screen.iPhone14Upright, .iPhone14OnItsSide] {
+            for reported in [screen.outside, .init()] {
+                for orientation in [PreviewOperation.Orientation.landscape, .portrait] {
+                    let layout = screen.layout(orientation, reported: reported)
+                    let turned = (orientation == .portrait) != (screen.height > screen.width)
+                    XCTAssertEqual(layout.rotationDegrees, turned ? (orientation == .portrait ? -90 : 90) : 0)
+                    XCTAssertEqual(screen.page(layout), screen.safe)
+                    for (w, h) in [(720, 1280), (1920, 1080), (1904, 672), (4032, 756), (1, 1)] {
+                        let rect = try XCTUnwrap(layout.pictureRect(videoWidth: w, videoHeight: h))
+                        XCTAssertEqual(rect.width / rect.height, Double(w) / Double(h), accuracy: 0.0001)
+                        XCTAssertTrue(
+                            abs(rect.width - layout.width) < 0.001
+                                || abs(rect.height - layout.height) < 0.001,
+                            "不能同时在两轴留白：\(layout) \(rect)")
+                        let placed = screen.place(layout, rect)
+                        XCTAssertGreaterThanOrEqual(placed.left, screen.safe.left - 0.001)
+                        XCTAssertGreaterThanOrEqual(placed.top, screen.safe.top - 0.001)
+                        XCTAssertLessThanOrEqual(placed.right, screen.safe.right + 0.001)
+                        XCTAssertLessThanOrEqual(placed.bottom, screen.safe.bottom + 0.001)
+                    }
+                }
+            }
+        }
     }
 
     /// 入口和旁白的字。
@@ -586,6 +561,12 @@ final class PreviewOperationTests: XCTestCase {
         XCTAssertEqual(CastCopy.english.previewOperate, "Control")
         XCTAssertEqual(CastCopy.english.previewOperateLabel, "Control the in-car interface")
         XCTAssertEqual(CastCopy.english.previewOperatingLabel, "In-car interface, control on")
+        XCTAssertEqual(CastCopy.chineseSimplified.previewCollapse, "收起工具栏")
+        XCTAssertEqual(CastCopy.chineseSimplified.previewExpand, "展开工具栏")
+        XCTAssertEqual(CastCopy.english.previewCollapse, "Collapse controls")
+        XCTAssertEqual(CastCopy.english.previewExpand, "Expand controls")
+        XCTAssertTrue(CastCopy.chineseSimplified.previewMoveHint.contains("拖动"))
+        XCTAssertTrue(CastCopy.english.previewMoveHint.contains("Drag"))
     }
 
     /// 卡片暂停时显示层留着最后一帧供卡片展示，但向模型报给「操作」页的必须是「本次播放已收到新画面」

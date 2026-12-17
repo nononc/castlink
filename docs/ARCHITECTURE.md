@@ -300,8 +300,10 @@ DNS-SD 中 TXT 和端口先到时继续等地址；同一地址的最后一份
 压缩数据本身不作电平判断。仅在会话正在传输且有有效信号时点亮指示；不据此判定车机已播放。
 更换来源或格式时清除旧电平。此读数不参与音源切换。
 
-**Siri 车麦。** `siriCarMic` 默认关闭，开投时确定，须同时开启投屏传声。实验只接 `speechRecognition`，
-不接通话。可尝试向报无麦的车机请求录音，但不能替车机授权。`input=false` 立即撤回上行，即使替换的
+**通话与 Siri 经车机。** 设置项「通话和 Siri 使用车机」默认开启，开投时确定，须同时开启投屏传声（见
+[EXPERIMENTS.md](EXPERIMENTS.md)「默认生效的相关机制」）。开启的投屏接入 `telephony` 与 `speechRecognition` 两路：
+下行解码后转发至接收端，上行取接收端麦克风，两路规则相同。亿连车机在握手中报无麦克风的照常请求录音（该会话对上层
+报「未知」而非「无」），但不能替车机授权。`input=false` 立即撤回上行，即使替换的
 声音通道创建失败；TEARDOWN、结束和换线都不把队列中的旧块转给新出口。已在写的块无法撤回。
 
 开录命令在交给传输前核对录音序号与期限。未写就撤回、替换或超时的请求作废，不发开始或无主的停止。
@@ -317,7 +319,10 @@ DNS-SD 中 TXT 和端口先到时继续等地址；同一地址的最后一份
 
 - `easyconn.mic state=started` 表示接受请求；`easyconn.mic.command` 记录本地写结果及开录排队毫秒，
   `easyconn.mic.reply` 只表示应答。`easyconn.mic.switch` 的开关来自车端 `micStatus`，不作授权或录音判断。
-- `easyconn.mic.samples` 在结束时汇总原始字节、整形后样本时长、按块峰值分档的时长、首样本等待与最长相邻到达间隔。
+- `easyconn.mic.samples` 在结束时汇总原始字节、整形后样本时长、按块峰值分档的时长、首样本等待与最长相邻到达间隔，
+  以及整段最响的样本 `peak`（绝对值，0…32768）和达到人声音量的时长 `loudMs`（该块最响的样本不低于 1024，约 −30 dB）。
+  `signalMs` 的门槛仅略高于数字静音（样本超过 8），未接麦克风的输入口的底噪与车内环境声均计入，不能据此判断是否
+  录到人声；判断车机麦克风是否可用看 `peak` 与 `loudMs`。
   `session.microphone` 的 `chunks` 是交给源的 20 ms 块，`carplay.receiver.microphone` 的 `sent` 不是数据报数。
 - `carplay.udp_audio.stopped` 分列送入编码器的块、暂无输出的次数、产包数、本地写成的包数和错误数
   （`micBlocks`、`micBuffered`、`micEncoded`、`micPackets`、`micErrors`）。写成不等于手机收到，更不能证明

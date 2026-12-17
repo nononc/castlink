@@ -131,11 +131,15 @@ final class CastFailureTests: XCTestCase {
         for interruption in ContentSourceInterruption.allCases {
             let failure = CastFailure.sourceInterrupted(interruption)
             XCTAssertEqual(failure.stage, .media)
-            XCTAssertEqual("\(failure.reason)", "\(interruption)", "名字要和内容源那一头的一样")
             XCTAssertEqual(failure.detail, "ContentSourceInterruption.\(interruption)")
             XCTAssertFalse(failure.reason.meansCastNeverStarted, "\(interruption)")
         }
         XCTAssertEqual(CastFailure.sourceInterrupted(.phoneDidNotReturn).reason, .phoneDidNotReturn)
+        // 被暂停之后手机没有回音的那一种平常不算失败（上层重新开始一次）；重新开始不了、要说给用户时，
+        // 和「手机没再连回来」是同一句，记录里的原话照它自己的名字。
+        let silent = CastFailure.sourceInterrupted(.phoneSilentAfterFreeze)
+        XCTAssertEqual(silent.reason, .phoneDidNotReturn)
+        XCTAssertEqual(silent.detail, "ContentSourceInterruption.phoneSilentAfterFreeze")
     }
 
     /// 内容源 `start` 抛的错说得出是哪一种：失败原因就是它说的那一项，不看时机；它答 nil 的还是笼统的那一句。

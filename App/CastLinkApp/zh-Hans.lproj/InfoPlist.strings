@@ -1,4 +1,4 @@
 "NSLocalNetworkUsageDescription" = "CastLink 需要访问本地网络，以发现车机并传输画面。";
 "NSBluetoothAlwaysUsageDescription" = "CastLink 需要使用蓝牙，以发现车机并获取连接所需的信息。";
-"NSLocationWhenInUseUsageDescription" = "CastLink 仅在通话期间借助定位保持投屏运行，不读取也不保存位置信息。"; /* [裁:CarPlay同机] */
-"NSLocationAlwaysAndWhenInUseUsageDescription" = "CastLink 仅在通话期间借助定位保持投屏运行，不读取也不保存位置信息。"; /* [裁:CarPlay同机] */
+"NSLocationWhenInUseUsageDescription" = "CastLink 在投屏期间借助定位保持后台运行，不读取也不保存位置信息。"; /* [裁:CarPlay同机] */
+"NSLocationAlwaysAndWhenInUseUsageDescription" = "CastLink 在投屏期间借助定位保持后台运行，不读取也不保存位置信息。"; /* [裁:CarPlay同机] */

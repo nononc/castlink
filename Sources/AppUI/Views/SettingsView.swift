@@ -41,6 +41,7 @@ struct SettingsView: View {
             videoSection
             previewSection
             audioSection
+            backgroundSections
             shortcutsSection
             trailingSections(diagnosticsFirst: diagnosticsFirst, certificateFirst: certificateFirst)
         }
@@ -135,11 +136,15 @@ struct SettingsView: View {
             set: { model.setShowsPreview($0) })
     }
 
+    /// 「声音」那一栏的两组。合成一个属性：上面那一页的结果构造器里直接摆的项不超过十个。
+    ///
     /// 「投屏时传输声音」：对下一次投屏生效。传整份快照：正投着的时候拨了，
     /// 页脚说这一遍照开投时的走（`CastPresentation.audioSetting`）。
-    private var audioSection: some View {
+    /// 「通话和 Siri 使用车机」紧跟在它下面，各有各的页脚：没注册车载界面那种内容源的没有这一组
+    /// （`CastPresentation.voiceSetting` 给 nil）。
+    @ViewBuilder private var audioSection: some View {
         let row = model.presentation.audioSetting(model.snapshot)
-        return Section {
+        Section {
             Toggle(isOn: sendsAudio(row)) {
                 Label {
                     Text(row.title)
@@ -151,6 +156,88 @@ struct SettingsView: View {
             Text(row.header)
         } footer: {
             Text(row.footer)
+        }
+        if let voice = model.presentation.voiceSetting(model.snapshot) {
+            Section {
+                Toggle(
+                    isOn: Binding(
+                        get: { voice.isOn },
+                        set: { model.setVoiceThroughCar($0) })
+                ) {
+                    Label {
+                        Text(voice.title)
+                    } icon: {
+                        SymbolTile(symbol: "phone.fill", tint: .pink)
+                    }
+                }
+                // 置灰的那一种：开关照存着的值画、拨不动；页脚已经换成了原因。
+                .disabled(!voice.isEnabled)
+            } footer: {
+                Text(voice.footer)
+            }
+        }
+    }
+
+    /// 通话把后台的 App 挂起这件事的两道：「投屏期间使用定位」管不被挂起，「恢复后重新连接」管挂起过之后。各是
+    /// 一组（各有各的页脚）。合成一个属性：上面那一页的结果构造器里直接摆的项不超过十个。
+    @ViewBuilder private var backgroundSections: some View {
+        // 没接定位那一头的（裁掉了同机源的包、演示）没有这一组：开了也没有人去开定位。
+        if model.locationAccessSource != nil { locationSection }
+        // 没注册车载界面那种内容源的没有这一组（`CastPresentation.reconnectSetting` 给 nil）。
+        if let row = model.presentation.reconnectSetting(model.snapshot) {
+            Section {
+                Toggle(
+                    isOn: Binding(
+                        get: { row.isOn },
+                        set: { model.setReconnectsAfterResume($0) })
+                ) {
+                    Label {
+                        Text(row.title)
+                    } icon: {
+                        SymbolTile(symbol: "arrow.triangle.2.circlepath", tint: .blue)
+                    }
+                }
+                // 置灰的那一种：开关照存着的值画、拨不动；页脚已经换成了原因。
+                .disabled(!row.isEnabled)
+            } footer: {
+                Text(row.footer)
+            }
+        }
+    }
+
+    /// 「投屏期间使用定位」：对下一次投屏生效（`CastPresentation.locationSetting`）。开着而没有定位权限的：
+    /// 页脚上面多一句提醒的颜色的话（这一项这会儿不生效），开关下面多一个按钮——还没问过的点了弹系统的询问，
+    /// 不许用的去系统设置里这个 App 的那一页。
+    private var locationSection: some View {
+        let row = model.presentation.locationSetting(model.snapshot.settings, access: model.locationAccess)
+        return Section {
+            Toggle(
+                isOn: Binding(
+                    get: { row.isOn },
+                    set: { model.setLocationWhileCasting($0) })
+            ) {
+                Label {
+                    Text(row.title)
+                } icon: {
+                    SymbolTile(symbol: "location.fill", tint: .blue)
+                }
+            }
+            if let action = row.action {
+                Button(action.title) {
+                    switch action {
+                    case .requestAccess: model.requestLocationAccess()
+                    case .openSystemSettings:
+                        if let url = SystemSettings.url { openURL(url) }
+                    }
+                }
+            }
+        } footer: {
+            VStack(alignment: .leading, spacing: 4) {
+                if let warning = row.warning {
+                    Text(warning).foregroundStyle(Color.orange)
+                }
+                Text(row.footer)
+            }
         }
     }
 
@@ -333,10 +420,8 @@ struct ExperimentsPage: View {
 
     var body: some View {
         let copy = model.copy
-        // 照整份设置画（支持按其他设置联动置灰的实验项），带着定位权限此刻的情形（选着的那一档要它才管用时，
-        // 那一行说得出「这会儿不生效」）。
-        let rows = model.presentation.experimentRows(
-            model.snapshot.settings, locationAccess: model.locationAccess)
+        // 照整份设置画（支持按其他设置联动置灰的实验项）。
+        let rows = model.presentation.experimentRows(model.snapshot.settings)
         Form {
             Section {
                 ForEach(rows) { row in
@@ -438,10 +523,9 @@ private struct ExperimentRowView: View {
                             .lineLimit(1)
                             .layoutPriority(1)
                     }
-                    // 选着的那一档这会儿不管用（带着去处的那一行）：说明画成提醒的颜色，一眼看得出不是平常那句。
                     Text(row.note)
                         .font(.footnote)
-                        .foregroundStyle(row.action == nil ? Color.secondary : Color.orange)
+                        .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -451,20 +535,13 @@ private struct ExperimentRowView: View {
 
 /// 「实验功能」里几选一的那一项点进去的那一页：各档一行、当前那一档打勾；页脚是那一句说明和「拨了之后什么时候
 /// 算数」。当前选的从视图模型现读，选了当场跟着变。
-///
-/// 选着的那一档这会儿不管用、用户自己治得了的（`ExperimentRow.action`，现在只有「通话时使用定位」缺定位权限
-/// 这一种）：页脚换成「为什么不生效、去哪里改」，下面多一个按钮——还没问过权限的点了弹系统的询问，别的去系统
-/// 设置里这个 App 的那一页。
 @MainActor
 struct ExperimentChoicePage: View {
     @ObservedObject var model: CastViewModel
     let id: String
-    @Environment(\.openURL) private var openURL
 
     var body: some View {
-        let row = model.presentation.experimentRows(
-            model.snapshot.settings, locationAccess: model.locationAccess
-        ).first { $0.id == id }
+        let row = model.presentation.experimentRows(model.snapshot.settings.experiments).first { $0.id == id }
         Form {
             if let row, case .choice(let options, let selected) = row.control {
                 Section {
@@ -485,19 +562,6 @@ struct ExperimentChoicePage: View {
                     }
                 } footer: {
                     Text(row.note)
-                        .foregroundStyle(row.action == nil ? Color.secondary : Color.orange)
-                }
-                if let action = row.action {
-                    Section {
-                        Button(action.title) {
-                            switch action {
-                            case .requestLocationAccess:
-                                model.requestLocationAccess()
-                            case .openSystemSettings:
-                                if let url = SystemSettings.url { openURL(url) }
-                            }
-                        }
-                    }
                 }
             }
         }

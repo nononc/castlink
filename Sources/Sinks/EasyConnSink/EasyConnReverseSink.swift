@@ -43,6 +43,8 @@ public struct EasyConnReverseSink: ProjectionSink, AudioLeftToPhoneAware, Initia
     /// 正常收场时车机当场放手、不到半秒即可连回。所以手机网络即将短断前，请上层先让会话正常收场
     /// （构造时可关掉供调试对照）。
     public let wantsGoodbyeBeforeLinkLoss: Bool
+    /// 车机那头的麦克风请得动它录（`EasyConnReverseSession.startMicrophone`）：通话和 Siri 的声音可以经它走。
+    public var recordsMicrophone: Bool { true }
     private let carInvite: TransportEndpoint
     private let phoneHost: String
     private let handshakeTimeoutNanos: UInt64
@@ -280,7 +282,7 @@ public struct EasyConnReverseSink: ProjectionSink, AudioLeftToPhoneAware, Initia
         // `leavingAudioToThePhone()` 构造实例。直接给 true 供测试使用。
         acquiresBluetoothAudio: Bool = false,
         // 车机在握手里明说它没有麦克风（`0x10010` 的 `supportMic` 是假）时，还请不请它录（`0x200F0`）。默认不请；
-        // **每次开投现读**（实验开关 `siriCarMic` 或测试对照会打开，见 `EasyConnReverseSession.startMicrophone`）。
+        // **每次开投现读**（App 的组合根一直给开着、测试对照会打开，见 `EasyConnReverseSession.startMicrophone`）。
         asksForMicrophoneEvenIfTheCarSaysNone: @autoclosure @escaping @Sendable () -> Bool = false,
         // 从请求入队起算，等待 `0x10060` 给出第一个完整 PCM 样本的时限。
         // nil 关闭超时保险（仅供测试）。
@@ -2659,7 +2661,14 @@ public final class EasyConnReverseSession: SinkSession, PictureAdmittingSession,
     }
     private var carInfoStorage: EasyConnClientInfo?
 
-    public var receiverHasMicrophone: Bool? { carInfo?.supportMic }
+    /// 车机在握手里说它没有麦克风、而这一头照样会请它录的（`asksForMicrophoneEvenIfTheCarSaysNone`）：不当「没有」
+    /// 报上去——上层据「明说没有」在实时状态里写「车机报告无麦克风」，和这里实际做的对不上（真机上这样的车机照
+    /// 录得到声音）。它原话说的什么记在 `easyconn.car … mic=` 和 `easyconn.mic … carMic=` 里。
+    public var receiverHasMicrophone: Bool? {
+        let said = carInfo?.supportMic
+        return said == false && asksForMicrophoneEvenIfTheCarSaysNone ? nil : said
+    }
+    public var receiverBluetoothAddress: String? { carInfo?.bluetoothAddress }
     public var receiverIdentity: String? { carInfo?.identityAsAnnounced }
 
     public let inputEvents: AsyncStream<InputEvent>
@@ -2705,14 +2714,20 @@ public final class EasyConnReverseSession: SinkSession, PictureAdmittingSession,
         var samples = 0
         var silent = 0
         var faint = 0
+        /// 整段里最响的样本有多大（0…32768），和够得上人声（那一块最响的样本到了 `PCMLoudness.speechPeak`）的
+        /// 样本数。`silent` / `faint` 之外的「有信号」门槛很低，底噪也算；有没有收到人声看这两样。
+        var peak: Int32 = 0
+        var loud = 0
 
-        mutating func received(_ count: Int, level: PCMLoudness, at now: Int64) {
+        mutating func received(_ count: Int, level: PCMLoudness, peak blockPeak: Int32, at now: Int64) {
             if firstPCMAt == nil { firstPCMAt = now }
             if let lastPCMAt { longestGap = max(longestGap, now - lastPCMAt) }
             lastPCMAt = now
             samples += count
             if level == .zero { silent += count }
             if level == .faint { faint += count }
+            peak = max(peak, blockPeak)
+            if blockPeak >= PCMLoudness.speechPeak { loud += count }
         }
     }
     /// 把车机来的一包变成交上去的一包：车机录的采样率和上层要的不一样的先换算（减半或者翻倍）；交上去的
@@ -2743,6 +2758,9 @@ public final class EasyConnReverseSession: SinkSession, PictureAdmittingSession,
     private var microphone: Microphone?
     private var nextMicrophoneID = 0
     private var microphoneSwitchNotes = 0
+    /// 车机上一次报的它的蓝牙状态，和这条会话里记了几笔（`easyconn.car.bluetooth`）。由 `lifecycle` 护着。
+    private var carBluetoothState: EasyConnCarStatus.Bluetooth?
+    private var carBluetoothNotes = 0
     /// 最近开的那一次录音是等不到声音、由这一头停掉的（`no_audio`）。由 `lifecycle` 护着；再开一次录音就清掉。
     private var microphoneGaveUpForLackOfAudio = false
     /// 手机新开的一条画面流还没来过画面：头一幅不是关键帧的话要向内容源要一个。由 `negotiationLock` 护着。
@@ -4323,7 +4341,8 @@ public final class EasyConnReverseSession: SinkSession, PictureAdmittingSession,
     public static let carFieldLimit = 64
 
     /// 握手里车机报的自己的情况（`0x10010`）：记一笔，诊断时看得出是哪种车机、投屏应用哪个版本。
-    /// 只记型号和版本这一类；车机的编号、蓝牙地址和配对码不记（编号只记「和它宣告的那个对不对得上」）。
+    /// 只记型号和版本这一类；车机的编号、蓝牙地址和配对码不记（编号只记「和它宣告的那个对不对得上」，蓝牙地址
+    /// 只记「报了一个用得上的 / 报了可用不上」）。
     ///
     /// 这些文字是对端给的：每一项先去敏（控制字符和换行去掉、成串的不透明数据换成长度，见
     /// `ErrorDigest.redacting`），再截到 `carFieldLimit` 个字符——一项不许带出一大段东西。
@@ -4362,6 +4381,12 @@ public final class EasyConnReverseSession: SinkSession, PictureAdmittingSession,
         // 车机说它要不要手机帮它对时（`supportSyncCorrectTime`）。它问「手机几点」（`0x10450`）我们不答；
         // 对端拿到时间后的具体用途尚未实测验证，先记录车机是否上报这一项。
         add("syncTime", info.supportSyncCorrectTime.map { $0 ? "true" : "false" })
+        // 它报没报自己的蓝牙地址（`btAddress`）：没报的不写这一项；报了一个用得上的写 `ok`，报了可用不上（占位的、
+        // 写得不成样子，见 `EasyConnClientInfo.bluetoothAddress`）写 `unusable`。地址本身不记。上层拿它告诉手机
+        // 「蓝牙上那台车机就是这一台」（实验功能「向手机报告车机蓝牙地址」），读记录的人要知道这台车机给没给。
+        if info.btAddress != nil {
+            add("bluetooth", info.bluetoothAddress == nil ? "unusable" : "ok")
+        }
         // 它在会话里报的编号，和它在局域网上宣告的那个对不对得上：只记结果和报的那个有多长，记下来好核对
         // （`EasyConnClientInfo.identityCheck`）。两头的原文照旧不记。
         let check = info.identityCheck(against: announcedIdentity)
@@ -5131,7 +5156,8 @@ public final class EasyConnReverseSession: SinkSession, PictureAdmittingSession,
                 "packets": "\(ended.packets)", "dropped": "\(ended.dropped)", "ms": "\(durationMs)",
             ])
         guard ended.packets > 0, let notes else { return }
-        // 只记原始字节数、整形后的时长和每块电平分档，不保存声音。全零也是有效的回流。
+        // 只记原始字节数、整形后的时长、每块电平分档和两样只看大小的数（最响的样本、够得上人声的时长），不保存
+        // 声音。全零也是有效的回流。
         func millis(_ samples: Int) -> String { "\(samples * 1000 / ended.sampleRate)" }
         var summary = DiagnosticNote(
             "easyconn.mic.samples",
@@ -5140,6 +5166,7 @@ public final class EasyConnReverseSession: SinkSession, PictureAdmittingSession,
                 "silentMs": millis(ended.silent), "faintMs": millis(ended.faint),
                 "signalMs": millis(ended.samples - ended.silent - ended.faint),
                 "maxGapMs": "\(ended.longestGap / 1_000_000)",
+                "peak": "\(ended.peak)", "loudMs": millis(ended.loud),
             ])
         if let first = ended.firstPCMAt {
             summary.fields.append(.init("firstMs", "\(max(0, first - ended.startedAtNanos) / 1_000_000)"))
@@ -5261,6 +5288,7 @@ public final class EasyConnReverseSession: SinkSession, PictureAdmittingSession,
         let shaper = active.shaper
         let shaped = shaper.shape(pcm)
         let level = PCMLoudness.of(shaped)
+        let peak = PCMLoudness.peak(of: shaped)
         let recording = lifecycle.withLock {
             () -> (AsyncStream<Data>.Continuation, CancelToken?)? in
             guard var current = microphone, current.shaper === shaper else { return nil }
@@ -5268,7 +5296,7 @@ public final class EasyConnReverseSession: SinkSession, PictureAdmittingSession,
             current.bytes += pcm.count
             defer { microphone = current }
             guard !shaped.isEmpty else { return nil }
-            current.received(shaped.count / 2, level: level, at: now)
+            current.received(shaped.count / 2, level: level, peak: peak, at: now)
             let timer = current.firstPacketTimer
             current.firstPacketTimer = nil
             return (current.continuation, timer)
@@ -5463,6 +5491,18 @@ public final class EasyConnReverseSession: SinkSession, PictureAdmittingSession,
                         return true
                     }
                     if report { notes?.note("easyconn.mic.switch", ["event": event == .on ? "on" : "off"]) }
+                }
+                // 车机的蓝牙连没连着手机：变一次记一笔（接连报同一种的不重记，一条会话最多 16 笔）。手机的蓝牙
+                // 电话连着车机时，交给投屏的通话两头不通（车机经蓝牙知道有电话、占着自己的麦克风和喇叭）；手机
+                // 在投屏期间有没有停用那条蓝牙，读记录的人从这一笔看。只记是哪一种，不带是哪台手机。
+                if let state = EasyConnCarStatus.bluetooth(in: packet.body) {
+                    let report = lifecycle.withLock {
+                        guard carBluetoothState != state, carBluetoothNotes < 16 else { return false }
+                        carBluetoothState = state
+                        carBluetoothNotes += 1
+                        return true
+                    }
+                    if report { notes?.note("easyconn.car.bluetooth", ["state": "\(state)"]) }
                 }
                 try? await biz.send(
                     EasyConnFraming.business(EasyConnCarStatus.replyCommand, extra: packet.extra))

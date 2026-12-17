@@ -3844,6 +3844,569 @@ final class IAP2AccessorySessionTests: XCTestCase {
         await handle.deactivate()
     }
 
+    // MARK: - 被系统暂停、醒来之后的那一轮重请
+
+    /// 一台起过流的台子：激活器、假的 iAP2 对端、脚本化的钟、本机 Wi‑Fi 地址。
+    private struct FreezeRecallRig {
+        let clock = VirtualClock()
+        let host = VirtualIAP2Host()
+        let notes = NoteRecorder()
+        let wifiIP = AtomicBox<String?>("192.168.43.230")
+        let handle: IAP2ActivationHandle
+
+        /// - Parameter reassociates: 重请期间手机在网上稳稳待满 4 秒还没来，就让它重新连一次 Wi‑Fi（真机上的
+        ///   配法）。平常的用例关着，免得多出一串不相干的闹钟。
+        /// - Parameter hotspot: 手机开着个人热点、投屏走热点的那一种：不带 Wi‑Fi 参数，告诉手机的是热点地址；
+        ///   组合根照常给的 `currentWiFiAddress` 只认 Wi‑Fi 那块网卡，这时一直答 nil。
+        init(limit: TimeSpan? = .seconds(3), reassociates: Bool = false, hotspot: Bool = false) async throws {
+            let wifi =
+                hotspot ? nil : try IAP2WiFiParameters(ssid: "Car-AP", password: "carpassword1", channel: 36)
+            let timings = IAP2SameDeviceActivator.Timings(
+                synDelay: .milliseconds(100),
+                startSessionRetryDelays: [],
+                reassociateAfter: reassociates ? .milliseconds(2500) : nil,
+                reassociatePollInterval: .seconds(1),
+                controlLostDebounce: .seconds(1),
+                maxControlLostResumes: 3,
+                controlReconnectTimeout: .seconds(30),
+                reconnectReassociateDelay: reassociates ? .seconds(4) : nil,
+                freezeRecallTimeout: limit)
+            let hotspotAddress = "172.20.10.1"
+            let activator = IAP2SameDeviceActivator(
+                transport: host, signer: StubAuthSigner(),
+                localAddress: hotspot ? hotspotAddress : "127.0.0.1",
+                wifi: wifi, clock: clock, timings: timings,
+                currentWiFiAddress: { [wifiIP] in hotspot ? nil : wifiIP.get() },
+                currentLocalAddress: { [wifiIP] in hotspot ? hotspotAddress : wifiIP.get() },
+                notes: notes)
+            handle = try await activator.activateIAP2(
+                request: SameDeviceActivationRequest(
+                    deviceName: "CastLink", deviceID: "02:43:4C:53:44:01",
+                    controlPort: 7000, prefer: .hd1080p30, usesPersonalHotspot: hotspot))
+            clock.advance(by: .milliseconds(100))
+            for _ in 0..<400 where await host.startSessionCount() != 1 {
+                try? await Task.sleep(nanoseconds: 5_000_000)
+            }
+            await handle.notifyControlAccepted()
+            await handle.notifyControlConnected()
+        }
+
+        func noted(_ topic: String) -> [DiagnosticNote] { notes.snapshot().filter { $0.topic == topic } }
+
+        /// 手机的控制连接没了：过 1 秒去抖，那一句重请发出去。`afterFreeze` 是内容源先说过「刚被暂停过」。
+        func losePhone(afterFreeze: Bool) async -> Bool {
+            let rounds = noted("carplay.iap2.reconnect_started").count
+            let sentBefore = await host.startSessionCount()
+            if afterFreeze { await handle.noteRecallAfterFreeze() }
+            let before = clock.scheduledCount
+            await handle.notifyControlLost(stillGone: { true })
+            guard await clock.newTimer(since: before, lasting: .seconds(1)) else { return false }
+            let beforeRecall = clock.scheduledCount
+            clock.advance(by: .seconds(1))
+            for _ in 0..<400 {
+                let sent = await host.startSessionCount()
+                if noted("carplay.iap2.reconnect_started").count == rounds + 1, sent > sentBefore {
+                    // 等时限的那只 1 秒的钟挂上了再往下拨。
+                    return await clock.newTimer(since: beforeRecall, lasting: .seconds(1))
+                }
+                try? await Task.sleep(nanoseconds: 5_000_000)
+            }
+            return false
+        }
+
+        /// 往前拨 `seconds` 个一秒（每一拍都等那只钟重新挂上）。返回这当中有没有以「手机没有来」收场。
+        func pass(seconds: Int) async -> Bool {
+            for _ in 0..<seconds {
+                if !noted("carplay.iap2.no_return_after_freeze").isEmpty { return true }
+                let before = clock.scheduledCount
+                clock.advance(by: .seconds(1))
+                for _ in 0..<200 {
+                    if clock.scheduledCount > before
+                        || !noted("carplay.iap2.no_return_after_freeze").isEmpty
+                        || !noted("carplay.iap2.control_reconnect_timeout").isEmpty
+                    {
+                        break
+                    }
+                    try? await Task.sleep(nanoseconds: 5_000_000)
+                }
+            }
+            try? await Task.sleep(nanoseconds: 20_000_000)
+            return !noted("carplay.iap2.no_return_after_freeze").isEmpty
+        }
+
+        /// 我们的进程又被冻了 `seconds` 秒才醒：钟先一口气走过去，等时限的那只 1 秒的闹钟晚了这么久才响
+        /// （`suspendAndWake`；`advance` 是一只一只正点拨过去的，摆不出「晚响」）。等它重新挂上再返回。
+        func oversleep(seconds: Int64) async {
+            let before = clock.scheduledCount
+            clock.suspendAndWake(for: .seconds(seconds))
+            for _ in 0..<200 {
+                if clock.scheduledCount > before
+                    || !noted("carplay.iap2.no_return_after_freeze").isEmpty
+                    || !noted("carplay.iap2.control_reconnect_timeout").isEmpty
+                {
+                    break
+                }
+                try? await Task.sleep(nanoseconds: 5_000_000)
+            }
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+
+        /// 收场那一笔记了之后，激活器说它是为什么完的。那一笔没记就给 nil——不去读事件流：没人收场的话那条流
+        /// 不会完，用例会挂住而不是红。
+        func endedReason() async -> String? {
+            guard
+                !noted("carplay.iap2.no_return_after_freeze").isEmpty
+                    || !noted("carplay.iap2.control_reconnect_timeout").isEmpty
+            else { return nil }
+            for await event in handle.events {
+                if case .ended(let reason) = event { return reason }
+            }
+            return nil
+        }
+    }
+
+    /// 被系统暂停、醒来之后请手机重连：手机没来连，本机在网上、接收端又连着的时间累计满 3 秒就收场
+    /// （`no_return_after_freeze`），不等满 30 秒。真机上暂停 107 秒之后在旧链路上请了 33 秒它没来，而从头另起
+    /// 6 秒就连上了——早点收场，上层才能早点另起。
+    ///
+    /// 这台假手机和真的一样，在链路层对每一句请求回一个确认（`VirtualIAP2Host.acknowledge`）：链路上有字节
+    /// 不是手机的回音，照样收场。
+    func testAfterAFreezeAPhoneThatDoesNotComeIsGivenUpOnInSecondsNotHalfAMinute() async throws {
+        let rig = try await FreezeRecallRig()
+        let recalled = await rig.losePhone(afterFreeze: true)
+        XCTAssertTrue(recalled)
+
+        let early = await rig.pass(seconds: 2)
+        XCTAssertFalse(early, "还不到 3 秒")
+        let ended = await rig.pass(seconds: 1)
+        XCTAssertTrue(ended, "满 3 秒：手机没有来，收场")
+        let note = try XCTUnwrap(rig.noted("carplay.iap2.no_return_after_freeze").first)
+        XCTAssertEqual(note["waitedMs"], "3000")
+        XCTAssertTrue(rig.noted("carplay.iap2.control_reconnect_timeout").isEmpty, "不是那个 30 秒的时限")
+        let reason = await rig.endedReason()
+        XCTAssertEqual(reason, "no_return_after_freeze")
+    }
+
+    /// 个人热点那一种也一样：被暂停之后请手机重连它没来，满 3 秒收场。组合根给的 `currentWiFiAddress` 这时一直
+    /// 答 nil（它只认 Wi‑Fi 那块网卡），不能因此一拍都不数、一直停在恢复中。
+    func testAfterAFreezeOnThePersonalHotspotAPhoneThatDoesNotComeIsAlsoGivenUpOnInSeconds() async throws {
+        let rig = try await FreezeRecallRig(hotspot: true)
+        let recalled = await rig.losePhone(afterFreeze: true)
+        XCTAssertTrue(recalled)
+
+        let early = await rig.pass(seconds: 2)
+        XCTAssertFalse(early, "还不到 3 秒")
+        let ended = await rig.pass(seconds: 1)
+        XCTAssertTrue(ended, "满 3 秒：手机没有来，收场")
+        let reason = await rig.endedReason()
+        XCTAssertEqual(reason, "no_return_after_freeze")
+    }
+
+    /// 平常的「手机走了」（没被暂停过：网络闪了一下、系统自己收了会话）不走这个短时限：照旧等满 30 秒。
+    func testAnOrdinaryControlLossStillWaitsTheFullHalfMinute() async throws {
+        let rig = try await FreezeRecallRig()
+        let recalled = await rig.losePhone(afterFreeze: false)
+        XCTAssertTrue(recalled)
+
+        let early = await rig.pass(seconds: 29)
+        XCTAssertFalse(early)
+        XCTAssertTrue(rig.noted("carplay.iap2.control_reconnect_timeout").isEmpty, "29 秒：还在等")
+        _ = await rig.pass(seconds: 1)
+        XCTAssertEqual(rig.noted("carplay.iap2.control_reconnect_timeout").count, 1)
+        XCTAssertTrue(rig.noted("carplay.iap2.no_return_after_freeze").isEmpty)
+        let reason = await rig.endedReason()
+        XCTAssertEqual(reason, "control_reconnect_timeout")
+    }
+
+    /// 那 3 秒只数「本机在网上、接收端又连着」的时间：接收端没连着（刚醒来还在重连、车机不在了）的那一段
+    /// 不数——那时候从头另起也没有哪一台可投；本机不在网上的那一段也不数。两样都有了才接着数。
+    func testTheShortLimitOnlyCountsWhileTheReceiverIsConnectedAndThePhoneIsOnline() async throws {
+        let rig = try await FreezeRecallRig()
+        await rig.handle.setReceiverConnected(false)
+        let recalled = await rig.losePhone(afterFreeze: true)
+        XCTAssertTrue(recalled)
+
+        let whileReceiverGone = await rig.pass(seconds: 10)
+        XCTAssertFalse(whileReceiverGone, "接收端没连着：不数")
+        await rig.handle.setReceiverConnected(true)
+        let twoMore = await rig.pass(seconds: 2)
+        XCTAssertFalse(twoMore, "连上之后才数了 2 秒")
+
+        rig.wifiIP.set(nil)
+        let offline = await rig.pass(seconds: 10)
+        XCTAssertFalse(offline, "本机不在网上：不数")
+        let sentBeforeReturning = await rig.host.startSessionCount()
+        rig.wifiIP.set("192.168.43.230")
+        // 网回来的那一拍补发那一句、不计时；从补发的这一句起重新数满 3 秒（手机不在网上的时候来不了，之前
+        // 那 2 秒说明不了这一句有没有人听）。
+        let returning = await rig.pass(seconds: 1)
+        XCTAssertFalse(returning)
+        let sentOnReturning = await rig.host.startSessionCount()
+        XCTAssertEqual(sentOnReturning, sentBeforeReturning + 1, "前提：网回来补发了一句")
+        let twoAfterReturning = await rig.pass(seconds: 2)
+        XCTAssertFalse(twoAfterReturning, "补发之后才 2 秒")
+        let ended = await rig.pass(seconds: 1)
+        XCTAssertTrue(ended, "两样都有了，补发之后数满 3 秒")
+        XCTAssertEqual(rig.noted("carplay.iap2.no_return_after_freeze").first?["waitedMs"], "3000")
+    }
+
+    /// 被暂停之后醒来时本机在别的网上（那一句重请没发——不替用户换网），后来回到投屏的那个网上才补发：从补发
+    /// 的那一句起数，3 秒手机没来照样收场，不等满 30 秒。
+    func testARecallFirstSentWhenThePhoneCameBackToTheCastNetworkIsJudgedFromThen() async throws {
+        let rig = try await FreezeRecallRig()
+        rig.wifiIP.set("10.9.8.7")
+        await rig.handle.noteRecallAfterFreeze()
+        let sentBefore = await rig.host.startSessionCount()
+        let beforeLoss = rig.clock.scheduledCount
+        await rig.handle.notifyControlLost(stillGone: { true })
+        let debouncing = await rig.clock.newTimer(since: beforeLoss, lasting: .seconds(1))
+        XCTAssertTrue(debouncing)
+        let beforeRound = rig.clock.scheduledCount
+        rig.clock.advance(by: .seconds(1))
+        for _ in 0..<400 where rig.noted("carplay.iap2.reconnect_started").isEmpty {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        let waiting = await rig.clock.newTimer(since: beforeRound, lasting: .seconds(1))
+        XCTAssertTrue(waiting, "前提：等时限的那只钟挂上了")
+        let sentOnOtherNetwork = await rig.host.startSessionCount()
+        XCTAssertEqual(sentOnOtherNetwork, sentBefore, "前提：在别的网上没发那一句")
+
+        let onOtherNetwork = await rig.pass(seconds: 5)
+        XCTAssertFalse(onOtherNetwork, "那一句还没发过：没有什么可判的")
+        rig.wifiIP.set(nil)
+        let offline = await rig.pass(seconds: 1)
+        XCTAssertFalse(offline)
+        rig.wifiIP.set("192.168.43.230")
+        let returning = await rig.pass(seconds: 1)
+        XCTAssertFalse(returning)
+        let sentOnReturning = await rig.host.startSessionCount()
+        XCTAssertEqual(sentOnReturning, sentBefore + 1, "前提：回到投屏的网上补发了一句")
+
+        let twoAfterReturning = await rig.pass(seconds: 2)
+        XCTAssertFalse(twoAfterReturning, "补发之后才 2 秒")
+        let ended = await rig.pass(seconds: 1)
+        XCTAssertTrue(ended, "补发之后 3 秒手机没来")
+        let reason = await rig.endedReason()
+        XCTAssertEqual(reason, "no_return_after_freeze")
+    }
+
+    /// 手机回来只说了「起流了」、没先说「连进来了」（两句平常是一前一后，这里只来后一句）：照样算回来了，
+    /// 之后再走掉的是平常的那一种。
+    func testAPhoneThatOnlyReportsStreamingAgainAlsoEndsTheFreezeRound() async throws {
+        let rig = try await FreezeRecallRig()
+        let recalled = await rig.losePhone(afterFreeze: true)
+        XCTAssertTrue(recalled)
+        _ = await rig.pass(seconds: 1)
+        await rig.handle.notifyControlConnected()
+
+        let lostAgain = await rig.losePhone(afterFreeze: false)
+        XCTAssertTrue(lostAgain)
+        let ordinary = await rig.pass(seconds: 10)
+        XCTAssertFalse(ordinary, "这一回没被暂停过：不走短时限")
+        await rig.handle.deactivate()
+    }
+
+    /// 手机在那 3 秒里回来了：不收场；这之后再走掉的是平常的那一种，照旧 30 秒——「刚被暂停过」只管那一轮。
+    func testAPhoneThatReturnsInTimeEndsNothingAndTheNextLossIsAnOrdinaryOne() async throws {
+        let rig = try await FreezeRecallRig()
+        let recalled = await rig.losePhone(afterFreeze: true)
+        XCTAssertTrue(recalled)
+        _ = await rig.pass(seconds: 1)
+        await rig.handle.notifyControlAccepted()
+        await rig.handle.notifyControlConnected()
+        let afterReturn = await rig.pass(seconds: 5)
+        XCTAssertFalse(afterReturn, "回来了：不收场")
+
+        let lostAgain = await rig.losePhone(afterFreeze: false)
+        XCTAssertTrue(lostAgain)
+        let ordinary = await rig.pass(seconds: 10)
+        XCTAssertFalse(ordinary, "这一回没被暂停过：不走短时限")
+        await rig.handle.deactivate()
+    }
+
+    /// 手机先走了、那一轮重请已经在等，这时候我们的进程才被暂停、又醒来（内容源说「刚被暂停过」时没有新的
+    /// 一句重请可发）：从说的那一刻起数，3 秒手机没来照样收场。
+    func testAFreezeThatComesWhileARecallIsAlreadyWaitingStartsTheShortLimitFromThen() async throws {
+        let rig = try await FreezeRecallRig()
+        let recalled = await rig.losePhone(afterFreeze: false)
+        XCTAssertTrue(recalled)
+        let ordinary = await rig.pass(seconds: 5)
+        XCTAssertFalse(ordinary, "平常的那一种：5 秒不收")
+
+        await rig.handle.noteRecallAfterFreeze()
+        let early = await rig.pass(seconds: 2)
+        XCTAssertFalse(early, "从说的那一刻起才数了 2 秒")
+        let ended = await rig.pass(seconds: 1)
+        XCTAssertTrue(ended, "满 3 秒")
+        XCTAssertEqual(rig.noted("carplay.iap2.no_return_after_freeze").first?["waitedMs"], "3000")
+        let reason = await rig.endedReason()
+        XCTAssertEqual(reason, "no_return_after_freeze")
+    }
+
+    /// 被暂停之后那一轮还在数手机多久没来的时候，不去让手机重新连 Wi‑Fi：它不来不是因为网，重连 Wi‑Fi 帮不上，
+    /// 只会把接收端那条连接也带断一次（真机上那一遍车机因此多断了 6.9 秒）。接收端慢慢才连回来的那种，「在网上
+    /// 稳稳待满 4 秒」会先到——照样不动；接收端连上、数满 3 秒就收场。
+    func testWhileTheFreezeRoundIsUndecidedThePhoneIsNotMadeToRejoinWiFi() async throws {
+        let rig = try await FreezeRecallRig(reassociates: true)
+        await rig.handle.setReceiverConnected(false)
+        let recalled = await rig.losePhone(afterFreeze: true)
+        XCTAssertTrue(recalled)
+
+        let whileUndecided = await rig.pass(seconds: 8)
+        XCTAssertFalse(whileUndecided, "接收端没连着：还没有结论")
+        XCTAssertTrue(
+            rig.noted("carplay.iap2.reassociate").filter { $0["step"] == "disassociate" }.isEmpty,
+            "没有结论之前不让手机重连 Wi‑Fi")
+
+        await rig.handle.setReceiverConnected(true)
+        let ended = await rig.pass(seconds: 3)
+        XCTAssertTrue(ended, "接收端连着满 3 秒：手机没有来，收场")
+        XCTAssertTrue(rig.noted("carplay.iap2.reassociate").filter { $0["step"] == "disassociate" }.isEmpty)
+    }
+
+    /// 手机的连接已经进来了、还在建那一通（没到出画面）：不再数——它来了。真机上从连进来到出画面
+    /// 要将近 1 秒，连进来的那一下正落在第 3 秒前后的话，不能把它当成没来、当场收掉。
+    func testAPhoneWhoseConnectionHasComeInIsNotGivenUpOnWhileTheCallIsBeingSetUp() async throws {
+        let rig = try await FreezeRecallRig()
+        let recalled = await rig.losePhone(afterFreeze: true)
+        XCTAssertTrue(recalled)
+        let early = await rig.pass(seconds: 2)
+        XCTAssertFalse(early)
+
+        await rig.handle.notifyControlAccepted()
+        let whileSettingUp = await rig.pass(seconds: 5)
+        XCTAssertFalse(whileSettingUp, "连接进来了：不收场")
+        await rig.handle.deactivate()
+    }
+
+    /// 以「手机没有来」收场的那一下，「正在请手机重连」的状态留着不放——上层紧接着重新开始，这当中的几十
+    /// 毫秒里界面不该闪回「正在投屏」。
+    func testEndingBecauseThePhoneDidNotComeKeepsSayingItIsBeingAskedBack() async throws {
+        let rig = try await FreezeRecallRig()
+        let activities = ActivityRecorder()
+        await rig.handle.observeActivity { activities.append($0) }
+        let recalled = await rig.losePhone(afterFreeze: true)
+        XCTAssertTrue(recalled)
+        XCTAssertEqual(activities.latest()?.isRecallingPhone, true, "前提：正在请手机重连")
+
+        let ended = await rig.pass(seconds: 3)
+        XCTAssertTrue(ended)
+        let reason = await rig.endedReason()
+        XCTAssertEqual(reason, "no_return_after_freeze")
+        let said = activities.snapshot()
+        let firstRecalling = try XCTUnwrap(said.firstIndex { $0.isRecallingPhone })
+        XCTAssertTrue(
+            said[firstRecalling...].allSatisfy(\.isRecallingPhone),
+            "收场的过程里不该放开「正在请手机重连」：\(said.map(\.isRecallingPhone))")
+    }
+
+    /// 平常的「手机走了」照旧：在网上稳稳待满 4 秒还没来，让手机重新连一次 Wi‑Fi。
+    func testAnOrdinaryControlLossStillMakesThePhoneRejoinWiFiAfterFourSeconds() async throws {
+        let rig = try await FreezeRecallRig(reassociates: true)
+        let recalled = await rig.losePhone(afterFreeze: false)
+        XCTAssertTrue(recalled)
+        _ = await rig.pass(seconds: 6)
+        for _ in 0..<200 where rig.noted("carplay.iap2.reassociate").isEmpty {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertFalse(
+            rig.noted("carplay.iap2.reassociate").filter { $0["step"] == "disassociate" }.isEmpty,
+            "平常的那一种照旧重连 Wi‑Fi")
+        await rig.handle.deactivate()
+    }
+
+    /// 短时限关着（`freezeRecallTimeout` 为 nil）的时候，被暂停之后的那一轮和平常的一样：在网上稳稳待满 4 秒
+    /// 还没来，照旧让手机重新连一次 Wi‑Fi。「这期间不让手机重连 Wi‑Fi」是为了让短时限先下结论，短时限不判就
+    /// 不该再挡着。
+    func testWithTheShortLimitOffAFreezeRoundStillMakesThePhoneRejoinWiFiAfterFourSeconds() async throws {
+        let rig = try await FreezeRecallRig(limit: nil, reassociates: true)
+        let recalled = await rig.losePhone(afterFreeze: true)
+        XCTAssertTrue(recalled)
+        _ = await rig.pass(seconds: 6)
+        for _ in 0..<200 where rig.noted("carplay.iap2.reassociate").isEmpty {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertFalse(
+            rig.noted("carplay.iap2.reassociate").filter { $0["step"] == "disassociate" }.isEmpty,
+            "短时限关着：照平常那样重连 Wi‑Fi")
+        XCTAssertTrue(rig.noted("carplay.iap2.no_return_after_freeze").isEmpty)
+        await rig.handle.deactivate()
+    }
+
+    /// 数到一半进程又被冻住、醒来（等时限的那只闹钟晚了才响）：醒来的那一下不判——冻着的那一段里链路上来的
+    /// 手机连进来的那一声还排在这只闹钟旁边没轮到；从醒来重新数满 3 秒。
+    func testAnAlarmThatRingsLateBecauseWeWereFrozenAgainDoesNotJudgeAndStartsTheCountOver() async throws {
+        let rig = try await FreezeRecallRig()
+        let recalled = await rig.losePhone(afterFreeze: true)
+        XCTAssertTrue(recalled)
+        let early = await rig.pass(seconds: 2)
+        XCTAssertFalse(early, "数了 2 秒")
+
+        await rig.oversleep(seconds: 60)
+        XCTAssertTrue(rig.noted("carplay.iap2.no_return_after_freeze").isEmpty, "醒来的那一下不判")
+        let twoAfterWaking = await rig.pass(seconds: 2)
+        XCTAssertFalse(twoAfterWaking, "从醒来重新数：才 2 秒")
+        let ended = await rig.pass(seconds: 1)
+        XCTAssertTrue(ended, "醒来之后满 3 秒")
+        XCTAssertEqual(rig.noted("carplay.iap2.no_return_after_freeze").first?["waitedMs"], "3000")
+    }
+
+    /// 数了 2 秒之后内容源又说了一声「刚被暂停过」：这一回从零数起，不把上一回的 2 秒算进来。
+    func testAFreshFreezeNoteInTheMiddleOfTheCountStartsItOver() async throws {
+        let rig = try await FreezeRecallRig()
+        let recalled = await rig.losePhone(afterFreeze: true)
+        XCTAssertTrue(recalled)
+        let early = await rig.pass(seconds: 2)
+        XCTAssertFalse(early, "数了 2 秒")
+
+        await rig.handle.noteRecallAfterFreeze()
+        let twoMore = await rig.pass(seconds: 2)
+        XCTAssertFalse(twoMore, "这一回才数了 2 秒")
+        let ended = await rig.pass(seconds: 1)
+        XCTAssertTrue(ended, "这一回满 3 秒")
+        XCTAssertEqual(rig.noted("carplay.iap2.no_return_after_freeze").first?["waitedMs"], "3000")
+    }
+
+    /// 那一句请求发出去之后，链路上接着又来字节（手机在链路层的确认；真机上每一句都有）：不是手机的回音，
+    /// 3 秒它没来连照样收场。真机上暂停 107 秒的那一回，醒来之后 9 句请求收到了 9 个确认，手机始终没来——把链路上有
+    /// 字节当成「它还活着、再等等」的话，那一回照旧要等满 30 秒、以失败收场。
+    func testBytesOnTheLinkAreNotAnAnswerFromThePhone() async throws {
+        let rig = try await FreezeRecallRig()
+        let recalled = await rig.losePhone(afterFreeze: true)
+        XCTAssertTrue(recalled)
+        for second in 1...2 {
+            try await rig.host.sayCarPlayIsAvailable()
+            for _ in 0..<200 where rig.noted("carplay.iap2.carplay_available").count < 1 + second {
+                try? await Task.sleep(nanoseconds: 5_000_000)
+            }
+            let early = await rig.pass(seconds: 1)
+            XCTAssertFalse(early, "第 \(second) 秒")
+        }
+        let ended = await rig.pass(seconds: 1)
+        XCTAssertTrue(ended, "链路上一直有字节，可手机没来连：满 3 秒收场")
+        let reason = await rig.endedReason()
+        XCTAssertEqual(reason, "no_return_after_freeze")
+    }
+
+    /// 「刚被暂停过」只管醒来之后紧接着的那一轮：说了之后手机好好地连着、过了十几秒才走的（没开「恢复后重新
+    /// 连接」的那一遍，醒来不挂断手机，它多半还在），是平常的那一种，照旧等满 30 秒。
+    func testAFreezeNoteGoesStaleWhenThePhoneOnlyLeavesMuchLater() async throws {
+        let rig = try await FreezeRecallRig()
+        await rig.handle.noteRecallAfterFreeze()
+        rig.clock.advance(by: .seconds(15))
+
+        let lost = await rig.losePhone(afterFreeze: false)
+        XCTAssertTrue(lost)
+        let early = await rig.pass(seconds: 10)
+        XCTAssertFalse(early, "那一声是十几秒之前的事了：不走短时限")
+        await rig.handle.deactivate()
+    }
+
+    /// 说了之后几秒之内手机就走了：还是「被暂停之后」的那一轮，短时限照办。
+    func testAFreezeNoteStillCountsWhenThePhoneLeavesWithinSeconds() async throws {
+        let rig = try await FreezeRecallRig()
+        await rig.handle.noteRecallAfterFreeze()
+        rig.clock.advance(by: .seconds(5))
+
+        let lost = await rig.losePhone(afterFreeze: false)
+        XCTAssertTrue(lost)
+        let early = await rig.pass(seconds: 2)
+        XCTAssertFalse(early)
+        let ended = await rig.pass(seconds: 1)
+        XCTAssertTrue(ended, "3 秒手机没来：收场")
+    }
+
+    /// 把这几样事乱着先后摆（一秒一秒地过、接收端连上断开、本机上网掉网、链路上来字节、又被暂停一回、闹钟
+    /// 晚响），照着一份写在这里的规矩算「该不该已经收场」，和激活器实际做的逐拍对。规矩：
+    /// - 只有「被暂停之后」的那一轮才数；
+    /// - 只数本机在网上（上一拍也在）、接收端又连着的那几拍，数满 3 拍收场；
+    /// - 又被暂停一回（内容源说了一声、或者闹钟自己晚了才响）从零数起，晚响的那一拍不数；
+    /// - 网回来的那一拍补发那一句，从这一句起重新数；
+    /// - 链路上来不来字节不改变什么（手机在链路层照样确认每一句，可就是不来）。
+    func testEveryOrderOfEventsKeepsToTheRulesOfTheShortLimit() async throws {
+        var seed: UInt64 = 0x00C0_FFEE
+        func next(_ bound: Int) -> Int {
+            seed &+= 0x9E37_79B9_7F4A_7C15
+            var z = seed
+            z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+            z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+            return Int((z ^ (z >> 31)) % UInt64(bound))
+        }
+        for scenario in 0..<120 {
+            let rig = try await FreezeRecallRig()
+            var online = true
+            var wasOnline = true
+            var receiver = true
+            // 激活器该是什么样（照上面的规矩）。
+            var watching = next(2) == 0
+            var silent = 0
+            var ended = false
+            var trace = ["#\(scenario) 手机走了（被暂停之后：\(watching)）"]
+            let recalled = await rig.losePhone(afterFreeze: watching)
+            XCTAssertTrue(recalled, trace.joined(separator: " → "))
+            for _ in 0..<(8 + next(9)) where !ended {
+                // 过一秒占一半；上网掉网多给一些（掉了再回来、回来之后再数的那几种先后才摆得出来）。
+                let roll = next(20)
+                switch roll < 2 ? 0 : roll < 6 ? 1 : roll < 8 ? 2 : roll < 9 ? 3 : roll < 10 ? 4 : 5 {
+                case 0:
+                    receiver.toggle()
+                    await rig.handle.setReceiverConnected(receiver)
+                    trace.append("接收端连着：\(receiver)")
+                case 1:
+                    online.toggle()
+                    rig.wifiIP.set(online ? "192.168.43.230" : nil)
+                    trace.append("本机在网上：\(online)")
+                case 2:
+                    let before = rig.noted("carplay.iap2.carplay_available").count
+                    try await rig.host.sayCarPlayIsAvailable()
+                    for _ in 0..<400 where rig.noted("carplay.iap2.carplay_available").count == before {
+                        try? await Task.sleep(nanoseconds: 5_000_000)
+                    }
+                    trace.append("链路上来了字节")
+                case 3:
+                    await rig.handle.noteRecallAfterFreeze()
+                    watching = true
+                    silent = 0
+                    trace.append("又被暂停了一回")
+                case 4:
+                    await rig.oversleep(seconds: 20)
+                    if online, watching { silent = 0 }
+                    wasOnline = online
+                    trace.append("闹钟晚了 20 秒才响")
+                    let judgedOnWaking = !rig.noted("carplay.iap2.no_return_after_freeze").isEmpty
+                    XCTAssertFalse(judgedOnWaking, trace.joined(separator: " → "))
+                default:
+                    let did = await rig.pass(seconds: 1)
+                    if online, wasOnline {
+                        if watching, receiver {
+                            silent += 1
+                            ended = silent >= 3
+                        }
+                    } else if online, watching {
+                        // 网回来的那一拍补发那一句：从这一句起重新数。
+                        silent = 0
+                    }
+                    wasOnline = online
+                    trace.append("过一秒")
+                    XCTAssertEqual(did, ended, trace.joined(separator: " → "))
+                    if did != ended { ended = true }
+                }
+            }
+            await rig.handle.deactivate()
+        }
+    }
+
+    /// 那个短时限关着（`nil`）：被暂停过也照旧等满 30 秒。
+    func testWithTheShortLimitOffAFreezeRecallWaitsTheFullHalfMinute() async throws {
+        let rig = try await FreezeRecallRig(limit: nil)
+        let recalled = await rig.losePhone(afterFreeze: true)
+        XCTAssertTrue(recalled)
+        let early = await rig.pass(seconds: 29)
+        XCTAssertFalse(early)
+        _ = await rig.pass(seconds: 1)
+        XCTAssertEqual(rig.noted("carplay.iap2.control_reconnect_timeout").count, 1)
+    }
+
     /// 开投即明知会走换网快重关联时，`expectsWiFiReassociateAtStart` /
     /// `holdsSinkUntilWiFiReady` 为 true 且一起步就报 `isReconnectingWiFi = true`；
     /// 暖连免换、网络自行切换、激活失败、手机一直不来（45 s 超时）均保证释放回 false，绝不卡死在等放行。
@@ -4420,6 +4983,68 @@ final class IAP2AccessorySessionTests: XCTestCase {
             notes.snapshot().contains { $0.topic == "carplay.iap2.control_reconnect_timeout" }
         }
         XCTAssertTrue(timedOut, "满 30 拍活跃步进后应触发 control_reconnect_timeout")
+        await handle.deactivate()
+    }
+
+    /// 个人热点、组合根照常给了 `currentWiFiAddress`（App 里一直给）：这个回调只认 Wi‑Fi 那块网卡，手机开着
+    /// 个人热点、没连别的 Wi‑Fi 时一直答 nil。投屏用的网络是热点，不是 Wi‑Fi——重连时限照样要数：手机不回来，
+    /// 满 30 拍以 `control_reconnect_timeout` 收场，不能因为「Wi‑Fi 没连着」一拍都不数、一直停在恢复中。
+    func testHotspotReconnectTimeoutStillCountsWhenTheWiFiProbeAlwaysSaysOffline() async throws {
+        let clock = VirtualClock()
+        let host = VirtualIAP2Host()
+        let notes = NoteRecorder()
+        let activator = IAP2SameDeviceActivator(
+            transport: host, signer: StubAuthSigner(), localAddress: "172.20.10.1",
+            wifi: nil, clock: clock,
+            timings: IAP2SameDeviceActivator.Timings(
+                synDelay: .milliseconds(100),
+                startSessionRetryDelays: [],
+                reassociateAfter: nil,
+                controlLostDebounce: .seconds(1),
+                maxControlLostResumes: 3,
+                controlReconnectTimeout: .seconds(30),
+                reconnectReassociateDelay: nil),
+            currentWiFiAddress: { nil },
+            currentLocalAddress: { "172.20.10.1" },
+            notes: notes)
+        let handle = try await activator.activateIAP2(
+            request: SameDeviceActivationRequest(
+                deviceName: "CastLink", deviceID: "02:11:22:33:44:59",
+                controlPort: 7000, prefer: .hd1080p30, usesPersonalHotspot: true))
+
+        clock.advance(by: .milliseconds(100))
+        let firstSent = await waitUntil { await host.startSessionCount() == 1 }
+        XCTAssertTrue(firstSent)
+        await handle.notifyControlAccepted()
+        await handle.notifyControlConnected()
+
+        let beforeDebounce = clock.scheduledCount
+        await handle.notifyControlLost(stillGone: { true })
+        let debounce = await clock.newTimer(since: beforeDebounce, lasting: .seconds(1))
+        XCTAssertTrue(debounce)
+        let beforeReconnect = clock.scheduledCount
+        clock.advance(by: .seconds(1))
+        let sawReconnect = await waitUntil {
+            notes.snapshot().contains { $0.topic == "carplay.iap2.reconnect_started" }
+        }
+        XCTAssertTrue(sawReconnect)
+        let firstStepArmed = await clock.newTimer(since: beforeReconnect, lasting: .seconds(1))
+        XCTAssertTrue(firstStepArmed)
+
+        for step in 1...29 {
+            let rearmed = await clock.advance(by: .seconds(1), thenAwaitTimer: .seconds(1))
+            XCTAssertTrue(rearmed, "第 \(step) 拍后应继续挂下一拍 1 秒步进")
+            if !rearmed { break }
+        }
+        XCTAssertFalse(
+            notes.snapshot().contains { $0.topic == "carplay.iap2.control_reconnect_timeout" },
+            "未满 30 秒不得提前超时")
+
+        clock.advance(by: .seconds(1))
+        let timedOut = await waitUntil {
+            notes.snapshot().contains { $0.topic == "carplay.iap2.control_reconnect_timeout" }
+        }
+        XCTAssertTrue(timedOut, "个人热点下满 30 拍应触发 control_reconnect_timeout")
         await handle.deactivate()
     }
 
@@ -5529,6 +6154,7 @@ private actor VirtualIAP2Host: IAP2ByteTransport {
                         startSessionMessage = msg
                         startSessionMessages.append(msg)
                         startSessionMessagesCount += 1
+                        try acknowledge(packet)
                     default:
                         break
                     }
@@ -5564,6 +6190,18 @@ private actor VirtualIAP2Host: IAP2ByteTransport {
         let frame = try IAP2LinkPacket(
             control: IAP2LinkPacket.Control.ack, sequence: nextSeq(),
             acknowledgement: 0x10, session: 1, payload: try message.encoded()
+        ).encoded()
+        continuation?.yield(frame)
+    }
+
+    /// 真手机在链路层对每一句 `0x4301` 都单独回一个确认（只有 9 字节包头、不带消息）。真机记录里 60 条会话有
+    /// 57 条收到的字节数正好是握手的 230 字节加上每发一句 9 字节（另外 3 条少一个确认：没等到就收场了）——连
+    /// 暂停 107 秒之后请不回来的那一回也是：链路那一层照应不误，只是手机不来连。假手机照这个样子回，用例才
+    /// 不会把「链路上有字节」当成手机有了回音。
+    private func acknowledge(_ packet: IAP2LinkPacket) throws {
+        let frame = try IAP2LinkPacket(
+            control: IAP2LinkPacket.Control.ack, sequence: hostSeq, acknowledgement: packet.sequence,
+            session: 0, payload: Data()
         ).encoded()
         continuation?.yield(frame)
     }

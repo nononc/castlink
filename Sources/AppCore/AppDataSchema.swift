@@ -317,6 +317,7 @@ public enum AppDataSchema {
                     || store.data(forKey: "castlink.receiverFormats") != nil
                     || store.data(forKey: InterfaceSizeStore.key) != nil
                     || store.data(forKey: ReceiverMicrophoneStore.key) != nil
+                    || store.data(forKey: ReceiverBluetoothStore.key) != nil
                     || store.data(forKey: CarAutoConnectStore.key) != nil
                     || store.data(forKey: RememberedCars.key) != nil
                     || store.data(forKey: CarDataRegistry.connectedEndpointsKey) != nil

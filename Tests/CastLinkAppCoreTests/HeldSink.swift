@@ -14,6 +14,8 @@ final class HeldSink: ProjectionSink, @unchecked Sendable {
     let capabilities: SinkCapabilities
     /// 手机的网络要断一下之前要不要先收场（亿连车机那样的要，车机浏览器那样的不要）。
     let wantsGoodbyeBeforeLinkLoss: Bool
+    /// 这种接收端录不录得了它那头的麦克风（亿连那样的录得了）。
+    let recordsMicrophone: Bool
 
     /// 发现里报的是哪一台：平常是 `HeldSink.peer`；要它有个网络地址（看手机和它在不在一个网段上）的用例自己给。
     let announced: DiscoveredPeer
@@ -21,11 +23,12 @@ final class HeldSink: ProjectionSink, @unchecked Sendable {
     /// - Parameter wantsAudio: 这台接收端收不收声音（收的话声音被它别的音源占了之后编排器恢复声音时会来叫它恢复）。
     init(
         wantsGoodbyeBeforeLinkLoss: Bool = false, wantsAudio: Bool = false,
-        announcing peer: DiscoveredPeer = HeldSink.peer
+        recordsMicrophone: Bool = false, announcing peer: DiscoveredPeer = HeldSink.peer
     ) {
         id = peer.sinkID
         announced = peer
         self.wantsGoodbyeBeforeLinkLoss = wantsGoodbyeBeforeLinkLoss
+        self.recordsMicrophone = recordsMicrophone
         capabilities = SinkCapabilities(
             codecs: [.h264], maxWidth: 1920, maxHeight: 1080, maxFPS: 30, wantsAudio: wantsAudio,
             sendsInput: false)
@@ -79,6 +82,7 @@ final class HeldSink: ProjectionSink, @unchecked Sendable {
     private var failure: (any Error)?
     private var standingFailure: (any Error)?
     private var microphone: Bool?
+    private var bluetoothAddress: String?
     private var frames: [[VideoFrame]] = []
     private var tornDown = 0
     private var listeners: [AsyncThrowingStream<PeerEvent, any Error>.Continuation] = []
@@ -94,6 +98,8 @@ final class HeldSink: ProjectionSink, @unchecked Sendable {
     func failEveryConnect(_ error: (any Error)?) { lock.withLock { standingFailure = error } }
     /// 之后建好的会话上，接收端说自己有没有麦克风；nil 是不说。
     func sayMicrophone(_ has: Bool?) { lock.withLock { microphone = has } }
+    /// 之后建好的会话上，接收端报的它自己的蓝牙地址；nil 是不报。
+    func sayBluetoothAddress(_ address: String?) { lock.withLock { bluetoothAddress = address } }
 
     func releaseConnects() {
         let waiting = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
@@ -211,16 +217,17 @@ final class HeldSink: ProjectionSink, @unchecked Sendable {
         if let failure { throw failure }
         let (alive, lifeline) = AsyncStream<Never>.makeStream()
         let (audioOutputChanges, audioOutput) = AsyncStream<SinkAudioOutput>.makeStream()
-        let (microphone, identity) = lock.withLock { () -> (Bool?, String?) in
+        let (microphone, identity, bluetooth) = lock.withLock { () -> (Bool?, String?, String?) in
             lifelines.append(lifeline)
             audioOutputs.append(audioOutput)
             let said = identityAt[peer.id] ?? self.identity
             sessionsMade.append((peer, said))
-            return (self.microphone, said)
+            return (self.microphone, said, bluetoothAddress)
         }
         return Session(
             owner: self, number: session, negotiated: format, alive: alive, receiverHasMicrophone: microphone,
-            receiverIdentity: identity, audioOutputChanges: audioOutputChanges)
+            receiverBluetoothAddress: bluetooth, receiverIdentity: identity,
+            audioOutputChanges: audioOutputChanges)
     }
 
     /// 卡着的时候等放行；等的那个任务被取消也放它走。
@@ -272,6 +279,7 @@ final class HeldSink: ProjectionSink, @unchecked Sendable {
         let negotiated: NegotiatedFormat
         let alive: AsyncStream<Never>
         let receiverHasMicrophone: Bool?
+        let receiverBluetoothAddress: String?
         let receiverIdentity: String?
         let audioOutputChanges: AsyncStream<SinkAudioOutput>
         let inputEvents = AsyncStream<InputEvent> { _ in }

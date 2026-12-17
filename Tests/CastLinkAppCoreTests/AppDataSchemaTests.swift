@@ -25,6 +25,7 @@ final class AppDataSchemaTests: XCTestCase {
         ReceiverMemory(store: store).rememberFormat(.hd1080p30, of: Self.car)
         InterfaceSizeStore(store: store).setChoice(.dotsPerInch(120), for: Self.car)
         ReceiverMicrophoneStore(store: store).remember(true, of: Self.car)
+        ReceiverBluetoothStore(store: store).remember("AA:BB:CC:DD:EE:01", of: Self.car)
         CarAutoConnectStore(store: store).set(false, for: key)
         RememberedCars(store: store).used(Self.car, at: Date(timeIntervalSince1970: 1_800_000_000))
         // 含一条孤立的动态前缀蓝牙摘要键，确认按前缀彻底清除。

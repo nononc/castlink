@@ -290,8 +290,14 @@ final class LiveStatsLinesTests: XCTestCase {
         XCTAssertEqual(
             chinese.liveStatsLines(two).lines[2].value, "第一路 44.1 kHz 有信号 · 第二路 16 kHz 无数据 · 麦克风 16 kHz 等待数据")
         let quiet = stats(audio: LiveStats.Audio(state: .idle, lanes: [], microphone: .off))
-        XCTAssertEqual(chinese.liveStatsLines(quiet).lines[2].value, "暂无声音 · 麦克风关闭")
-        // 转车机麦克风的那一项开着、车机在握手里明说它没有麦克风：直说，不写成「关闭」。
+        // 这一遍通话和 Siri 的声音经车机走（默认就是）、这会儿手机没在要麦克风：这一行不提麦克风——默认开着，
+        // 每一遍投屏平常都是这个样子，写「麦克风关闭」像是功能没开，写别的也只是多一句没用的话。用上了才写。
+        XCTAssertEqual(chinese.liveStatsLines(quiet).lines[2].value, "暂无声音")
+        XCTAssertEqual(
+            chinese.liveStatsLines(quiet).lines[2].value,
+            chinese.liveStatsLines(stats(audio: LiveStats.Audio(state: .idle, lanes: [], microphone: nil)))
+                .lines[2].value, "和这一遍不转麦克风时一个样")
+        // 接收端明说它没有麦克风、这一头也不硬请它录的那一种：直说。
         let none = stats(audio: LiveStats.Audio(state: .idle, lanes: [], microphone: .receiverHasNone))
         XCTAssertEqual(chinese.liveStatsLines(none).lines[2].value, "暂无声音 · 车机报告无麦克风")
         XCTAssertTrue(

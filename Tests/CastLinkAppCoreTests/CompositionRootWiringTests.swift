@@ -101,6 +101,25 @@ final class CompositionRootWiringTests: XCTestCase {
         XCTAssertTrue(live.contains("func observeAudio(forCast number: Int?)"))
     }
 
+    /// 实验功能「向手机报告车机蓝牙地址」要的地址，真机上从手机这一刻的声音出口里读：只看蓝牙音乐、蓝牙通话那
+    /// 两种端口，交出去的是系统给的端口标识（地址由控制器那一头取，有用例看着）。读的那一头只在 iOS 上有，用例
+    /// 跑不到，按句子钉住；组合根把它接给控制器。
+    func testTheBluetoothAudioPortsAreReadFromTheCurrentOutputRouteAndGivenToTheController() throws {
+        let adapter = try code("Sources/Adapters/AppleMedia/BluetoothAudioPorts.swift")
+        for line in [
+            "return AVAudioSession.sharedInstance().currentRoute.outputs",
+            ".filter { $0.portType == .bluetoothA2DP || $0.portType == .bluetoothHFP }",
+            ".map(\\.uid)",
+        ] {
+            XCTAssertTrue(adapter.contains(line), "BluetoothAudioPorts.swift 里没有 \(line)")
+        }
+        XCTAssertFalse(adapter.contains("note("), "读出来的标识不往记录里写")
+        let environment = try code("App/CastLinkApp/LiveEnvironment.swift")
+        XCTAssertTrue(
+            environment.contains(
+                "environment.bluetoothAudioPortUIDs = { BluetoothAudioPorts.currentUIDs() }"))
+    }
+
     func testTheLinesNothingElseWatchesAreStillThere() throws {
         let environment = try code("App/CastLinkApp/LiveEnvironment.swift")
         for wired in [
@@ -109,7 +128,9 @@ final class CompositionRootWiringTests: XCTestCase {
             // 通话和路由变化时读的是投屏在用的那条亿连连接的音乐计数。
             "musicProbe: musicProbe,",
             "keepAlive = LiveKeepAlive(",
-            "clock: clock, notes: notes, experiments: experiments,",
+            "clock: clock, notes: notes,",
+            // 实验功能「通话时继续播放静音」：保活的规则每次来问的是那一组此刻生效的值。
+            "playsThroughCalls: { experiments.isOn(Experiments.silenceThroughCalls) }",
             "musicProbe?.fields(at: $0) ?? []",
             // 连成过的车机地址跨启动记着。
             "endpointMemory: EasyConnEndpointMemory(store: store),",
@@ -126,6 +147,8 @@ final class CompositionRootWiringTests: XCTestCase {
         for wired in [
             "audioWatch?.start(forCast: number)", "audioWatch?.stop()", "audioWatch?.disturbed(",
             "resume: heard.resume", "previousHFP: heard.previousHFP", "currentHFP: heard.currentHFP",
+            // 组合根给的「通话时照不照播」原样交给规则。
+            "playsThroughCalls: playsThroughCalls)",
         ] {
             XCTAssertTrue(keepAlive.contains(wired), "LiveKeepAlive.swift 里没有 \(wired)")
         }

@@ -20,6 +20,12 @@ public protocol CastKeepAlive: Sendable {
     /// 只有实际开投才观察通话：`cast.start` 的编号，收场时为 nil。快捷指令找车也要开保活，
     /// 但没有投屏编号。这个通知由控制器同步给，不跟保活的异步命令排队，不得等待系统或改变声音会话。
     func observeAudio(forCast number: Int?)
+    /// 实际开投的那一刻、和那一遍到此为止的那一刻各叫一次：这一遍投屏要不要开着定位——开投那一刻设置里「投屏
+    /// 期间使用定位」的值（和「投屏时传输声音」同一刻读，这一遍里不变），收场时为 false。车机换了画面布局、
+    /// 控制器把这一次停了重来的时候中间不报 false（那中间一直算在投），重来的那一趟报的还是开投时的值。
+    /// 快捷指令找车的那一段只有保活、没有投屏，不叫——定位跟的是这一声，不是 `castWillStart()`。和上面那一声
+    /// 一样由控制器同步给，不跟保活的异步命令排队，实现的一方不得在里面等系统。
+    func castUsesLocation(_ uses: Bool)
     /// 一次投屏要开始了：接收端还没连、内容源还没起。这时 App 几乎总在前台（用户刚点的投屏）；
     /// 少见的例外是点完马上切走，那一次控制器会紧接着再叫 `appDidEnterBackgroundWhileCasting()`。
     /// 车机换了画面布局、控制器自己把这一次停了重来的时候不再叫（那中间一直算在投）。
@@ -35,6 +41,7 @@ public protocol CastKeepAlive: Sendable {
 
 extension CastKeepAlive {
     public func observeAudio(forCast number: Int?) {}
+    public func castUsesLocation(_ uses: Bool) {}
 }
 
 /// 把上面四个时刻按控制器定下的先后一个一个送给保活：前一个办完才送下一个。

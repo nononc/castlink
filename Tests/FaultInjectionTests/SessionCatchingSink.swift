@@ -19,6 +19,7 @@ struct SessionCatchingSink: ProjectionSink {
     var id: SinkID { inner.id }
     var capabilities: SinkCapabilities { inner.capabilities }
     var wantsGoodbyeBeforeLinkLoss: Bool { inner.wantsGoodbyeBeforeLinkLoss }
+    var recordsMicrophone: Bool { inner.recordsMicrophone }
     func discover(env: RuntimeEnv) -> AsyncStream<DiscoveredPeer> { inner.discover(env: env) }
     func peerEvents(env: RuntimeEnv) -> AsyncThrowingStream<PeerEvent, any Error> {
         inner.peerEvents(env: env)

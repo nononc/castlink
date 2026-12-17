@@ -184,6 +184,98 @@ final class CastSettingsTests: XCTestCase {
         XCTAssertEqual(SettingsStore(store: store).load(), CastSettings(showsPreview: false))
     }
 
+    /// 「投屏期间使用定位」默认开；旧存档里没有这一项、类型不对都按开读；关掉的存得住。
+    func testLocationWhileCastingDefaultsOnAndAnOffSurvivesTheStore() throws {
+        func decode(_ json: String) throws -> CastSettings {
+            try JSONDecoder().decode(CastSettings.self, from: Data(json.utf8))
+        }
+        XCTAssertTrue(CastSettings().locationWhileCasting)
+        XCTAssertTrue(try decode(#"{"sendsAudio": false}"#).locationWhileCasting, "旧存档里没有这一项")
+        XCTAssertTrue(try decode(#"{"locationWhileCasting": "no"}"#).locationWhileCasting, "类型不对")
+        XCTAssertFalse(try decode(#"{"locationWhileCasting": false}"#).locationWhileCasting)
+        let store = InMemoryKeyValueStore()
+        SettingsStore(store: store).save(CastSettings(locationWhileCasting: false))
+        XCTAssertEqual(SettingsStore(store: store).load(), CastSettings(locationWhileCasting: false))
+        XCTAssertNotEqual(CastSettings(locationWhileCasting: false), CastSettings())
+    }
+
+    /// 「恢复后重新连接」默认开；旧存档里没有这一项、类型不对都按开读；关掉的存得住。
+    func testReconnectsAfterResumeDefaultsOnAndAnOffSurvivesTheStore() throws {
+        func decode(_ json: String) throws -> CastSettings {
+            try JSONDecoder().decode(CastSettings.self, from: Data(json.utf8))
+        }
+        XCTAssertTrue(CastSettings().reconnectsAfterResume)
+        XCTAssertTrue(try decode(#"{"sendsAudio": false}"#).reconnectsAfterResume, "旧存档里没有这一项")
+        XCTAssertTrue(try decode(#"{"reconnectsAfterResume": 0}"#).reconnectsAfterResume, "类型不对")
+        XCTAssertFalse(try decode(#"{"reconnectsAfterResume": false}"#).reconnectsAfterResume)
+        let store = InMemoryKeyValueStore()
+        SettingsStore(store: store).save(CastSettings(reconnectsAfterResume: false))
+        XCTAssertEqual(SettingsStore(store: store).load(), CastSettings(reconnectsAfterResume: false))
+        XCTAssertNotEqual(CastSettings(reconnectsAfterResume: false), CastSettings())
+    }
+
+    /// 「通话和 Siri 使用车机」默认开；旧存档里没有这一项、类型不对都按开读；关掉的存得住。
+    func testVoiceThroughCarDefaultsOnAndAnOffSurvivesTheStore() throws {
+        func decode(_ json: String) throws -> CastSettings {
+            try JSONDecoder().decode(CastSettings.self, from: Data(json.utf8))
+        }
+        XCTAssertTrue(CastSettings().voiceThroughCar)
+        XCTAssertTrue(try decode(#"{"sendsAudio": false}"#).voiceThroughCar, "旧存档里没有这一项")
+        XCTAssertTrue(try decode(#"{"voiceThroughCar": "off"}"#).voiceThroughCar, "类型不对")
+        XCTAssertFalse(try decode(#"{"voiceThroughCar": false}"#).voiceThroughCar)
+        let store = InMemoryKeyValueStore()
+        SettingsStore(store: store).save(CastSettings(voiceThroughCar: false))
+        XCTAssertEqual(SettingsStore(store: store).load(), CastSettings(voiceThroughCar: false))
+        XCTAssertNotEqual(CastSettings(voiceThroughCar: false), CastSettings())
+    }
+
+    /// 实验功能里原来的「Siri 使用车机麦克风」「通话使用车机喇叭和麦克风」并成了设置里的「通话和 Siri 使用车机」
+    /// （默认开）。存档里还留着那两项的（开着、关着、没拨过都一样）：读出来不碍事，那两条当场丢掉；新开关照
+    /// 自己的默认值和存着的值，不看那两项拨成了什么。
+    func testTheStaleCarVoiceExperimentsAreDroppedAndDoNotDecideTheSwitch() throws {
+        for stale in [
+            #"{"siriCarMic": "on", "carCallAudio": "on"}"#, #"{"siriCarMic": "off"}"#, #"{}"#,
+        ] {
+            let json = #"{"experiments": \#(stale), "sendsAudio": true}"#
+            let settings = try JSONDecoder().decode(CastSettings.self, from: Data(json.utf8))
+            XCTAssertTrue(settings.voiceThroughCar, stale)
+            XCTAssertEqual(settings.experiments, ExperimentChoices(), stale)
+            let saved = String(decoding: try JSONEncoder().encode(settings), as: UTF8.self)
+            XCTAssertFalse(saved.contains("siriCarMic"), "再存的时候不带它")
+            XCTAssertFalse(saved.contains("carCallAudio"))
+        }
+        let kept = try JSONDecoder().decode(
+            CastSettings.self,
+            from: Data(#"{"voiceThroughCar": false, "experiments": {"carCallAudio": "on"}}"#.utf8))
+        XCTAssertFalse(kept.voiceThroughCar, "用户关掉的新开关不被旧的那一项带回开")
+    }
+
+    /// 实验功能里原来的「通话期间的处理」撤了，它的两档各成了设置里的一个开关（都默认开）。存档里还留着它的
+    /// （选过哪一档都一样）：读出来不碍事，那一条当场丢掉；两个开关照自己的默认值和存着的值，不看它选的是什么
+    /// ——选过「关闭」的不因此把两个开关关上，原来那一项的「关闭」是「两种办法都不试」，不是用户对新开关的意思。
+    func testAStaleCallHandlingChoiceIsDroppedAndDoesNotDecideTheTwoSwitches() throws {
+        for option in ["location", "rebuild", "off"] {
+            let json =
+                #"{"sendsAudio": false, "experiments": {"callFreeze": "\#(option)", "cornerMasks": "on"}}"#
+            let settings = try JSONDecoder().decode(CastSettings.self, from: Data(json.utf8))
+            XCTAssertTrue(settings.locationWhileCasting, option)
+            XCTAssertTrue(settings.reconnectsAfterResume, option)
+            XCTAssertNil(settings.experiments.option("callFreeze"), option)
+            XCTAssertNil(Experiments.find("callFreeze"), "表里没有这一项了")
+            XCTAssertTrue(settings.cornerMasks, "别的项照读")
+            XCTAssertFalse(settings.sendsAudio)
+            let saved = try JSONEncoder().encode(settings)
+            XCTAssertFalse(String(decoding: saved, as: UTF8.self).contains("callFreeze"), "再存的时候不带它")
+        }
+        let kept = try JSONDecoder().decode(
+            CastSettings.self,
+            from: Data(
+                #"{"locationWhileCasting": false, "reconnectsAfterResume": false, "experiments": {"callFreeze": "location"}}"#
+                    .utf8))
+        XCTAssertFalse(kept.locationWhileCasting, "存着的关照读")
+        XCTAssertFalse(kept.reconnectsAfterResume)
+    }
+
     /// 「圆角」（cornerMasks）默认关；缺项或类型不对按关读；通过 `experiments` 存取。
     func testCornerMasksDefaultsOffAndSurvivesTheStore() throws {
         func decode(_ json: String) throws -> CastSettings {

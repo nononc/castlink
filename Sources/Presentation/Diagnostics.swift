@@ -191,17 +191,30 @@ public struct DiagnosticsRecord: Codable, Equatable, Sendable {
         /// 「投屏时传输声音」拨成了开还是关。它对下一次投屏生效：这一条说的是用户拨成了什么、几时拨的（拨了这一条
         /// 会再记一次）；哪一遍照哪个值走，看那一遍 `phase` 记录里 `audio` 是不是 `off:leftToPhone`。老记录里没有这一项。
         public var sendsAudio: Bool?
+        /// 「投屏期间使用定位」拨成了开还是关。也对下一次投屏生效：这一条说的是用户拨成了什么、几时拨的（拨了
+        /// 这一条会再记一次）；开着开的那一遍另有 `app.keepalive.location` 的几笔。老记录里没有这一项。
+        public var locationWhileCasting: Bool?
+        /// 「恢复后重新连接」拨成了开还是关。同样对下一次投屏生效：哪一遍真照它配了，看那一遍
+        /// `carplay.same_device.started` 里有没有 `recallAfterFreezeMs`。老记录里没有这一项。
+        public var reconnectsAfterResume: Bool?
+        /// 「通话和 Siri 使用车机」拨成了开还是关。同样对下一次投屏生效：哪一遍真照它配了，看那一遍
+        /// `carplay.same_device.started` 里的 `voiceAudio`。老记录里没有这一项。
+        public var voiceThroughCar: Bool?
 
         public init(
             maxFrameRate: Int, resolution: String,
             preferredSource: String?,
-            receiverProtocol: String? = nil, sendsAudio: Bool? = nil
+            receiverProtocol: String? = nil, sendsAudio: Bool? = nil, locationWhileCasting: Bool? = nil,
+            reconnectsAfterResume: Bool? = nil, voiceThroughCar: Bool? = nil
         ) {
             self.maxFrameRate = maxFrameRate
             self.resolution = resolution
             self.preferredSource = preferredSource
             self.receiverProtocol = receiverProtocol
             self.sendsAudio = sendsAudio
+            self.locationWhileCasting = locationWhileCasting
+            self.reconnectsAfterResume = reconnectsAfterResume
+            self.voiceThroughCar = voiceThroughCar
         }
     }
 
@@ -1199,7 +1212,8 @@ public final class DiagnosticsRecorder {
         DiagnosticsRecord.Settings(
             maxFrameRate: settings.maxFrameRate, resolution: settings.resolution.rawValue,
             preferredSource: settings.preferredSource, receiverProtocol: receiverProtocol?.raw,
-            sendsAudio: settings.sendsAudio)
+            sendsAudio: settings.sendsAudio, locationWhileCasting: settings.locationWhileCasting,
+            reconnectsAfterResume: settings.reconnectsAfterResume, voiceThroughCar: settings.voiceThroughCar)
     }
 }
 

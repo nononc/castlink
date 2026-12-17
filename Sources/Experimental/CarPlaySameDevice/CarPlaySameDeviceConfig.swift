@@ -82,17 +82,19 @@ public struct CarPlaySameDeviceConfig: Sendable, Equatable {
     public var declaresAudio: Bool
     /// `GET /info` 的 `displays[0]` 是否带 `widthPhysical`/`heightPhysical`（默认 true；false 供调试开关 `-CastLinkNoPhysicalSize`）。
     public var declaresPhysicalSize: Bool
-    /// 是否把下行 Siri / 通话音频（`speechrecognition` / `telephony`）解码转发给接收端（默认 false；
-    /// 供调试开关 `-CastLinkForwardVoiceAudio`）。
+    /// 是否把下行 Siri / 通话音频（`speechrecognition` / `telephony`）解码转发给接收端（默认 false）。设置里的
+    /// 「通话和 Siri 使用车机」开着、声音又经投屏走的那一遍由组合根打开（`SourceRequest.carriesVoice`）；调试
+    /// 开关 `-CastLinkForwardVoiceAudio` 也打得开。
     public var forwardsVoiceAudio: Bool
-    /// 仅把下行 Siri 音频（`speechrecognition`）解码转发给接收端，通话流保持原样（默认 false；
-    /// 供实验开关 `Experiments.siriCarMic`）。
+    /// 仅把下行 Siri 音频（`speechrecognition`）解码转发给接收端，通话流保持原样（默认 false）。**现在没有哪里
+    /// 打开它**：原先由实验功能「Siri 使用车机麦克风」打开，那一项并进了「通话和 Siri 使用车机」（开的是上面
+    /// 不分通话和 Siri 的那一个）。
     public var forwardsSiriAudio: Bool
-    /// 是否启用车机麦克风上行回传（流 100 向手机发送 PCM/Opus RTP，默认 false；
-    /// 供调试开关 `-CastLinkCarMicUplink`）。
+    /// 是否启用车机麦克风上行回传（流 100 向手机发送 PCM/Opus RTP，默认 false）。和 `forwardsVoiceAudio` 同一处
+    /// 打开（设置里的「通话和 Siri 使用车机」）；调试开关 `-CastLinkCarMicUplink` 也打得开。
     public var enablesMicrophoneUplink: Bool
-    /// 仅在 Siri 语音识别流（`speechrecognition`）上启用车机麦克风上行回传，通话流保持原样（默认 false；
-    /// 供实验开关 `Experiments.siriCarMic`）。
+    /// 仅在 Siri 语音识别流（`speechrecognition`）上启用车机麦克风上行回传，通话流保持原样（默认 false）。**现在
+    /// 没有哪里打开它**，缘由同 `forwardsSiriAudio`。
     public var enablesSiriMicrophoneUplink: Bool
     /// 是否在音频 `/feedback` 里改用 `"sr"`（浮点采样率）并附 `"timestampRawNs"`（默认 false；
     /// 供调试开关 `-CastLinkAudioFeedbackV2`，待真机回归验证 `airplayd` 不再报无效时间戳且声音无退化）。
@@ -108,18 +110,37 @@ public struct CarPlaySameDeviceConfig: Sendable, Equatable {
     /// 避免已配对手机抢在 `start()` 返回前连入时首包先发白天再切夜间。
     public var initialNightMode: Bool
     /// 出过画面之后我们的进程被冻住这么久以上（通话把保活的静音打断、系统把 App 挂起），醒来就把手机这一通
-    /// 挂断、请它重新连一次（默认 nil：不管；供实验功能 `Experiments.callFreeze` 的「恢复后重新连接」，用的数是
-    /// `freezeWorthRecalling`）。
+    /// 挂断、请它重新连一次（默认 nil：不管）。设置里的「恢复后重新连接」（默认开）开着、声音又经投屏走的那一遍
+    /// 由组合根打开（`SourceRequest.reconnectsAfterResume`，用的数是 `freezeWorthRecalling`）。真机上只试过一通：
+    /// 手机 1.1 秒后连回来、画面照写，可用户看到车机上画面没回来，原因没查明——还要在车上再验。
     ///
     /// 为什么：冻住的这一段车载连接多半还在，可手机那一头的声音从此对不上拍，醒来之后断断续续一分多钟（真机
     /// 上冻 28.8 秒那一次手机 70 秒里丢了 14.8 秒声音；冻得久到连接自己重建的那一次声音是好的）。代价是画面
     /// 断几秒。怎么认「被冻过」见 `FreezeLookout`。
+    ///
+    /// 有的请不回来（和冻了多久对不上：真机上 187 秒的一回请回来了，107 秒的一回没有）：冻 107 秒那一次，在
+    /// 原来那条配件链路上请了 33 秒它没来，从头另起一个内容源 6 秒就连上了——手机在我们被冻的时候已经把这
+    /// 一通收了。所以这一轮重请只等 3 秒（`IAP2SameDeviceActivator.Timings.freezeRecallTimeout`：本机在网上、
+    /// 接收端连着、手机的控制连接没进来）就以 `ContentSourceInterruption.phoneSilentAfterFreeze` 结束，控制器
+    /// 对同一台接收端重新开始一次。
     public var recallsPhoneAfterFreeze: TimeSpan?
+    /// 出过画面之后看着我们的进程有没有被冻过这么久以上，醒来对配件那一头说一声「刚被暂停过」
+    /// （`IAP2ActivationHandle.noteRecallAfterFreeze`），不挂断手机（默认 nil：不看）。组合根每一遍都打开（用的数
+    /// 是 `freezeWorthRecalling`），不看「恢复后重新连接」开没开：手机在暂停期间自己把这一通收了、醒来请不回来
+    /// 的，和我们挂断之后请不回来是同一回事，同样要早点收场、从头另起（真机上没开那一项的三回都是这样以失败
+    /// 收的场）。`recallsPhoneAfterFreeze` 给了的那一遍照它的门槛看、说完再挂断，这一项不另起作用。
+    public var watchesForFreeze: TimeSpan?
     /// Phase 1 `SETUP` 答应的功能列表覆盖（`nil` 沿用默认 `["viewAreas"]`，H.265 时带 `"hevc"`）。
     public var enabledCarPlayFeatures: [String]?
     /// 设备 MAC 标识（6 字节本地管理单播 MAC，格式 `XX:XX:XX:XX:XX:XX`）。
     /// 用于 iAP2 识别/`0x4301`、Bonjour `deviceid` 与 RTSP `GET /info` 的 `deviceID`/`bluetoothIDs`。
     public var deviceID: String
+    /// `GET /info` 的 `bluetoothIDs` 里设备标识之外另报的蓝牙地址（`AA:BB:CC:DD:EE:FF`），接在设备标识后面。默认
+    /// 没有。实验功能「向手机报告车机蓝牙地址」开着、这台接收端以前在握手里报过地址的那一遍，由组合根填上那个
+    /// 地址（`SourceRequest.receiverBluetoothAddress`）：正规的车载会话里车机报的是它自己的蓝牙地址，手机据此在
+    /// 会话期间停用和它的蓝牙通话、蓝牙音乐。设备标识照旧排头一个——iAP2 识别、`0x4301`、Bonjour 报的都是它，
+    /// 那几处不动。**手机对我们这种会话照不照做，真机上没验过。**
+    public var otherBluetoothIDs: [String] = []
     /// AirPlay 配对标识（可打印 UUID 文本，真机侧与 `accessoryLTSK`/`accessoryLTPK` 一并持久化）。
     /// 用于 Bonjour TXT `pi` 与 `pair-setup` M6 / `pair-verify` M2 的配件标识符（UTF-8）。
     public var pairingID: String

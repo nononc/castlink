@@ -7,11 +7,11 @@
   first  这一轮自动跑的头一次启动：现在这个进程是别人（多半是用户）留下的。
          有一遍正在投 → 不许；最后一条记录离现在不到「安静秒数」→ 不许。
   mine   这一轮里后面的启动：现在这个进程是脚本上一遍自己带 -CastLinkAutoCast 起的。
-         这个进程里人点的投屏（cast.start 的 by 不是 auto / heard / format）比脚本自动点的
+         这个进程里人点的投屏（cast.start 的 by 不是 auto / heard / format / freeze）比脚本自动点的
          （debug.autocast state=starting）多 → 不许：有人拿起手机自己点了开始。
          正在投的那一遍是自动点的、是「上次的车机出现了控制器自己去连的」（by=auto，这时自动投只记
-         already_casting）、是蓝牙里听到车机控制器自己去连的（by=heard）、或者是换画面格式重开的
-         （by=format），都不算人点的。
+         already_casting）、是蓝牙里听到车机控制器自己去连的（by=heard）、是换画面格式重开的
+         （by=format）、或者是被系统暂停之后手机没有回音、控制器重新开始的（by=freeze），都不算人点的。
          进程里一条 debug.autocast 都没有 → 它不是脚本起的（多半是用户划掉 App 自己重开的）：
          按 first 的规矩判。
 
@@ -52,7 +52,7 @@ class Seen:
     def __init__(self):
         self.starts = 0  # cast.start 一共几条
         self.ends = 0  # cast.end 一共几条
-        self.by_person = 0  # 其中 by 不是 auto / format 的：人点的，或者脚本的自动投替人点的
+        self.by_person = 0  # 其中 by 不是 auto / heard / format / freeze 的：人点的，或者脚本的自动投替人点的
         self.autos = 0  # debug.autocast state=starting：脚本的自动投点下去了几次
         self.scripted = False  # 见过 debug.autocast：这个进程是带 -CastLinkAutoCast 起的
         self.last = None  # 最后一条带时刻的记录
@@ -91,7 +91,7 @@ def read(path):
             topic = note.get("topic")
             if topic == "cast.start":
                 seen.starts += 1
-                if fields_of(note).get("by") not in ("auto", "heard", "format"):
+                if fields_of(note).get("by") not in ("auto", "heard", "format", "freeze"):
                     seen.by_person += 1
             elif topic == "cast.end":
                 seen.ends += 1

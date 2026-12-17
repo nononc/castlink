@@ -150,8 +150,8 @@ extension CastPresentation {
         }
     }
 
-    /// 只在单路、正在传输且有有效电平时标绿。源有包不等于有信号，更不能推断车机已播放。
-    func audioLine(_ audio: LiveStats.Audio) -> [LiveStatsLines.Part] {
+    /// 诊断只在单路、正在传输且有有效电平时标绿。首页旁白要念出图标代表哪一路，即使只有一路。
+    func audioLine(_ audio: LiveStats.Audio, nameSingleLane: Bool = false) -> [LiveStatsLines.Part] {
         func signal(_ lane: LiveStats.AudioLane) -> String {
             guard lane.flowing else { return copy.liveNoData }
             guard let level = lane.level else { return copy.liveData }
@@ -160,7 +160,7 @@ extension CastPresentation {
         var parts = [LiveStatsLines.Part(copy.audioState(audio.state))]
         switch audio.state {
         case .playing, .idle:
-            if let only = audio.lanes.first, audio.lanes.count == 1 {
+            if !nameSingleLane, let only = audio.lanes.first, audio.lanes.count == 1 {
                 parts = [
                     LiveStatsLines.Part(copy.kilohertz(Self.kilohertz(only.sampleRate))),
                     LiveStatsLines.Part(signal(only), tone: audio.sendingSignal ? .good : .plain),
@@ -177,7 +177,9 @@ extension CastPresentation {
             break
         }
         switch audio.microphone {
-        case .off?: parts.append(LiveStatsLines.Part(copy.liveMicrophoneOff))
+        // 转着麦克风、这会儿手机没在要（没在通话、没在用 Siri）：不提。设置里「通话和 Siri 使用车机」默认开着，
+        // 每一遍投屏平常都是这个样子；首页那一行同样只在用上、出毛病时才画车麦。
+        case .off?: break
         case .receiverHasNone?: parts.append(LiveStatsLines.Part(copy.liveMicrophoneNone))
         case .on(let sampleRate)?:
             let mic = copy.liveMicrophone(Self.kilohertz(sampleRate))

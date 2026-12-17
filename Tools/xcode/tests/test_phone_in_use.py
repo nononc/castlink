@@ -110,6 +110,12 @@ class PhoneInUseTests(unittest.TestCase):
         # 同一个进程里再有一遍人点的，照样算。
         self.assertFalse(self.verdict("mine", lines + by_hand(5))[0])
 
+    def test_a_restart_after_a_freeze_left_the_phone_silent_is_not_a_person(self):
+        # App 被系统暂停过、醒来请不回手机，控制器对同一台车重新开始的那一趟（by=freeze）：没有人点。
+        lines = automatic_pass(40) + [note("cast.end", 30, n="1"), note("cast.start", 30, n="2", by="freeze")]
+        self.assertTrue(self.verdict("mine", lines)[0])
+        self.assertFalse(self.verdict("mine", lines + by_hand(5))[0])
+
     def test_a_cast_start_that_does_not_say_who_started_it_counts_as_a_person(self):
         lines = automatic_pass(147, 135) + [note("cast.start", 20, n="2")]
         self.assertFalse(self.verdict("mine", lines)[0])
@@ -261,7 +267,8 @@ class PhoneInUseTests(unittest.TestCase):
             '"cast.end"',
             '"by": startedBy',
             'automatic ? (becauseHeard ? "heard" : "auto") : "user"',
-            'startedBy: "format"',
+            'case .format: startedBy = "format"',
+            'case .phoneSilentAfterFreeze: startedBy = "freeze"',
             'note("debug.autocast", ["sink": sink, "state": "waiting"])',
             'note("debug.autocast", ["sink": sink, "state": "starting"])',
             'note("debug.autocast", ["sink": sink, "state": "already_casting"])',

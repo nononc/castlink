@@ -146,8 +146,8 @@ public final class CastViewModel: ObservableObject {
     @Published public private(set) var bluetoothAvailability: BluetoothAvailability?
     /// 定位权限这一头：问现在是哪一种、去问权限。组合根没接这件事（演示、预览、别的平台）时为 nil。
     public let locationAccessSource: (any LocationAccessing)?
-    /// 这个 App 的定位权限此刻是哪一种；没接、还没听到头一次的为 nil。只有「实验功能」里「通话期间的处理」
-    /// 用它：选着「通话时使用定位」而权限不是「始终」时，那一行说得出这一档这会儿不生效。
+    /// 这个 App 的定位权限此刻是哪一种；没接、还没听到头一次的为 nil。只有设置里的「投屏期间使用定位」用它：
+    /// 开着而没有定位权限时，那一组说得出这一项这会儿不生效。
     @Published public private(set) var locationAccess: LocationAccess?
     /// 最近一次听到时车机广播里的名字：点了之后那一组的名字不换（办着、没成的情形里不带名字）。
     public private(set) var bluetoothCarName: String?
@@ -786,9 +786,23 @@ public final class CastViewModel: ObservableObject {
         }
     }
 
+    /// 等到本地显示层确有新画面才开始计时，旧一轮的到期不能影响后一次操作。
+    var previewRecoveryNoticeID: UInt? {
+        guard cardPreviewHasPicture, canOperatePreview else { return nil }
+        return previewOperation.recoveryNoticeID
+    }
+
+    func previewRecoveryNoticeExpired(_ id: UInt) {
+        guard previewRecoveryNoticeID == id else { return }
+        selectPreviewMode(.watching)
+    }
+
     /// 「观看 / 操作」两段。从「操作」切走的那一下把还按着的手指放开。
+    /// 已在观看时再点「观看」，只撤掉已经显示的恢复提示。
     public func selectPreviewMode(_ mode: PreviewOperation.Mode) {
-        guard previewOperation.isOpen, previewOperation.mode != mode else { return }
+        guard previewOperation.isOpen, previewOperation.mode != mode || previewRecoveryNoticeID != nil else {
+            return
+        }
         guard mode == .watching || (canOperatePreview && cardPreviewHasPicture) else { return }
         if previewOperation.select(mode) { controller.previewStoppedOperating() }
     }
@@ -1137,17 +1151,30 @@ public final class CastViewModel: ObservableObject {
     }
 
     /// 「实验功能」里几选一的那一种：选一档。
-    ///
-    /// 选的是「通话期间的处理」的「通话时使用定位」：当场去问定位权限（那一档要「始终」才管用）。人正在这一页
-    /// 上、知道为什么问；等到下一次开投再问的话，多半是在后台开的投，系统不弹窗。已经有答案的不会再弹。
     public func chooseExperiment(_ id: String, _ option: String) {
         changeSettings { $0.experiments.choose(id, option) }
-        if id == Experiments.callFreeze, Experiments.callFreezeRemedy(option) == .location {
-            locationAccessSource?.request()
-        }
     }
 
-    /// 「通话时使用定位」缺定位权限、还没问过时那一页上的按钮：去问（系统的弹窗）。
+    /// 「投屏期间使用定位」：对下一次投屏生效。
+    ///
+    /// 开的那一下当场去问定位权限：人正在这一页上、知道为什么问；等到下一次开投再问的话，可能是在后台开的投，
+    /// 系统不弹窗。已经有答案的不会再弹。
+    public func setLocationWhileCasting(_ on: Bool) {
+        changeSettings { $0.locationWhileCasting = on }
+        if on { locationAccessSource?.request() }
+    }
+
+    /// 「恢复后重新连接」：对下一次投屏生效。
+    public func setReconnectsAfterResume(_ on: Bool) {
+        changeSettings { $0.reconnectsAfterResume = on }
+    }
+
+    /// 「通话和 Siri 使用车机」：对下一次投屏生效。
+    public func setVoiceThroughCar(_ on: Bool) {
+        changeSettings { $0.voiceThroughCar = on }
+    }
+
+    /// 「投屏期间使用定位」开着、还没问过定位权限时那一组里的按钮：去问（系统的弹窗）。
     public func requestLocationAccess() {
         locationAccessSource?.request()
     }

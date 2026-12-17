@@ -8,7 +8,7 @@ import SwiftUI
 /// （`PreviewOperation`、`CastPresentation.previewOperation`），这里只画：
 ///
 /// - 放在根视图最上面一层，黑底盖住整个屏（标签栏、导航栏都盖住）。
-/// - 横放时控件在上沿，竖放时模式和切方向靠下。画面按比例放，触摸只在画面内生效。
+/// - 画面等比撑满安全区的一边。半透明工具栏优先停在空白处，拖动不会改变画面或把手势交给车机。
 /// - 要横屏而手机竖着拿时，把这一整块转 90°（`PreviewStageLayout`）——用户多半开着方向锁，不靠转手机。收触摸的那一层
 ///   跟着一起转，系统交来的位置已经是它自己坐标系里的，所以换算那一头不用知道方向。
 /// - 首页有预览时复用同一个显示层（`PreviewDisplayLink`）；首页小图关着时，只在这一页订阅画面。
@@ -38,6 +38,10 @@ struct PreviewOperationView: View {
     @ObservedObject var model: CastViewModel
     let screen: PreviewOperationScreen
     private var upright: Bool { screen.orientation == .portrait }
+    @Namespace private var stageSpace
+    @State private var parked: PreviewCapsule?
+    @GestureState private var translation = CGSize.zero
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var body: some View {
         // 这个框留在安全区里：`size` 是安全区里的宽高，这一页整个摆在它里面（转过来也是）；铺到屏四边的只有下面
@@ -54,8 +58,10 @@ struct PreviewOperationView: View {
                 orientation: screen.orientation)
             stage(layout)
                 .frame(width: CGFloat(layout.width), height: CGFloat(layout.height))
+                .coordinateSpace(name: stageSpace)
                 .rotationEffect(.degrees(layout.rotationDegrees))
                 .position(x: proxy.size.width / 2, y: proxy.size.height / 2)
+                .onChange(of: layout) { _ in parked = nil }
         }
         .background(StageColor.backdrop.ignoresSafeArea())
         .environment(\.colorScheme, .dark)
@@ -63,6 +69,15 @@ struct PreviewOperationView: View {
         .dynamicTypeSize(...DynamicTypeSize.xLarge)
         .accessibilityAddTraits(.isModal)
         .accessibilityAction(.escape) { model.closePreviewOperation() }
+        // 中断或车机接管时，把「操作」重新露出来，避免停在中央的胶囊挡住恢复提示。
+        .onChange(of: screen.notice != nil) { showing in
+            if showing { parked = nil }
+        }
+        .task(id: model.previewRecoveryNoticeID) { [id = model.previewRecoveryNoticeID] in
+            guard let id else { return }
+            try? await Task.sleep(for: .seconds(PreviewOperation.recoveryNoticeSeconds))
+            if !Task.isCancelled { model.previewRecoveryNoticeExpired(id) }
+        }
         // 「车机屏幕正在操作」那一句：每被挡一次从头数两秒
         .task(id: model.previewRefusals) {
             guard model.previewOperation.isBlockedByCar else { return }
@@ -72,156 +87,158 @@ struct PreviewOperationView: View {
     }
 
     private func stage(_ layout: PreviewStageLayout) -> some View {
-        let width = layout.width - layout.padding.leading - layout.padding.trailing
-        let compact = width < (upright ? 352 : 570)
+        let rect = layout.pictureRect(videoWidth: screen.width, videoHeight: screen.height)
+        let start =
+            parked.flatMap { $0.stage == layout ? $0 : nil } ?? PreviewCapsule(in: layout, picture: rect)
+        let dock = start.moved(dx: translation.width, dy: translation.height)
+        let frame = dock.frame
         return ZStack(alignment: .topLeading) {
-            VStack(spacing: 0) {
-                bar(compact: compact)
-                Spacer(minLength: 0)
-                if upright {
-                    HStack(spacing: compact ? 12 : 20) {
-                        modes(compact: compact)
-                        rotateButton(compact: compact)
+            if let rect {
+                picture(excluding: dock.relative(to: rect))
+                    .frame(width: rect.width, height: rect.height)
+                    .position(x: rect.x + rect.width / 2, y: rect.y + rect.height / 2)
+            }
+            controls(start)
+                .frame(width: frame.width, height: frame.height)
+                .background {
+                    if reduceTransparency {
+                        Capsule().fill(StageColor.control)
+                    } else {
+                        Capsule().fill(.thinMaterial)
+                            .overlay(Capsule().fill(StageColor.control.opacity(0.55)))
                     }
-                    .frame(height: CGFloat(PreviewStageLayout.handbarHeight))
-                    .padding(.bottom, CGFloat(PreviewStageLayout.handbarBottom))
                 }
-            }
-            .padding(
-                EdgeInsets(
-                    top: CGFloat(layout.padding.top), leading: CGFloat(layout.padding.leading),
-                    bottom: CGFloat(layout.padding.bottom), trailing: CGFloat(layout.padding.trailing)))
-            if let rect = layout.pictureRect(videoWidth: screen.width, videoHeight: screen.height) {
-                let midX = CGFloat(rect.x + rect.width / 2)
-                picture
-                    .frame(width: CGFloat(rect.width), height: CGFloat(rect.height))
-                    .position(x: midX, y: CGFloat(rect.y + rect.height / 2))
-                guidance
-                    .frame(width: max(0, CGFloat(width) - 26), height: upright ? 32 : 22, alignment: .top)
-                    .position(
-                        x: midX,
-                        y: CGFloat(rect.y + rect.height + layout.hintGap) + (upright ? 16 : 11))
-            }
+                .overlay {
+                    Capsule().strokeBorder(.white.opacity(0.22), lineWidth: 0.8).allowsHitTesting(false)
+                }
+                .shadow(color: .black.opacity(0.25), radius: 8, y: 4)
+                .position(x: frame.x + frame.width / 2, y: frame.y + frame.height / 2)
         }
     }
 
-    // MARK: 画面外的操作
+    // MARK: 悬浮工具栏
 
-    /// 「完成」始终在右上。竖屏把模式和旋转拆到下沿，避免小屏或英文里按钮只剩省略号。
-    private func bar(compact: Bool) -> some View {
-        HStack(spacing: compact ? 6 : 10) {
-            carLabel.frame(maxWidth: .infinity, alignment: .leading)
-            if !upright {
-                modes(compact: compact)
-                HStack(spacing: compact ? 6 : 10) {
-                    rotateButton(compact: compact)
-                    done
+    @ViewBuilder
+    private func controls(_ dock: PreviewCapsule) -> some View {
+        if dock.isCollapsed {
+            grip(dock)
+        } else {
+            let rail = dock.isVertical
+            let stack = rail ? AnyLayout(VStackLayout(spacing: 1)) : AnyLayout(HStackLayout(spacing: 0))
+            stack {
+                grip(dock)
+                modeButton(.watching, title: screen.watchTitle, symbol: "eye", rail: rail)
+                modeButton(.operating, title: screen.operateTitle, symbol: "hand.tap", rail: rail)
+                Rectangle().fill(.white.opacity(0.22))
+                    .frame(width: rail ? 26 : 1, height: rail ? 1 : 26)
+                    .padding(rail ? .vertical : .horizontal, 5)
+                Button {
+                    model.togglePreviewOrientation()
+                } label: {
+                    toolLabel(
+                        screen.orientationTitle, symbol: "rectangle.landscape.rotate", rail: rail, row: .icon)
                 }
-                .frame(maxWidth: compact ? nil : .infinity, alignment: .trailing)
+                .accessibilityLabel(screen.orientationTitle)
+                Button {
+                    model.closePreviewOperation()
+                } label: {
+                    toolLabel(screen.doneTitle, symbol: "checkmark", rail: rail, row: .title)
+                }
+                .accessibilityHint(model.copy.previewExitHint)
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.white)
+            .padding(rail ? .bottom : .trailing, 6)
+        }
+    }
+
+    /// 坐标空间固定在整块安全区，不随手柄走。取消时 GestureState 自动还原，松手才保存最终位置。
+    private func grip(_ dock: PreviewCapsule) -> some View {
+        let drag = DragGesture(minimumDistance: 4, coordinateSpace: .named(stageSpace))
+            .updating($translation) { value, offset, _ in offset = value.translation }
+            .onEnded { value in
+                parked = dock.moved(dx: value.translation.width, dy: value.translation.height, snap: true)
+            }
+        return Group {
+            if dock.isCollapsed {
+                HStack(spacing: 6) {
+                    Image(systemName: screen.acceptsTouches ? "hand.tap" : "eye")
+                        .font(.system(size: 19, weight: .medium))
+                        .frame(width: 40, height: 40)
+                        .background(
+                            screen.acceptsTouches ? StageColor.active : StageColor.watch, in: Circle())
+                    if !dock.isVertical {
+                        Image(systemName: "chevron.right").font(.system(size: 12, weight: .semibold))
+                    }
+                }
+                .frame(width: dock.frame.width, height: dock.frame.height)
             } else {
-                done
-            }
-        }
-        .padding(.horizontal, upright ? 18 : 1)
-        .padding(.bottom, upright ? 8 : 2)
-        .frame(height: CGFloat(PreviewStageLayout.barHeight))
-    }
-
-    private var carLabel: some View {
-        HStack(spacing: 9) {
-            Circle().fill(screen.canSelectOperation ? Color.green : Color.orange)
-                .frame(width: 9, height: 9)
-                .accessibilityHidden(true)
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 16) {
-                    Text(screen.title)
-                    Text(screen.status).castFont(14, weight: .medium).foregroundStyle(StageColor.secondary)
+                HStack(spacing: 3) {
+                    ForEach(0..<2, id: \.self) { _ in
+                        VStack(spacing: 3) {
+                            ForEach(0..<3, id: \.self) { _ in Circle().frame(width: 4, height: 4) }
+                        }
+                    }
                 }
-                .fixedSize()
-                Text(screen.title).lineLimit(1)
+                .rotationEffect(.degrees(dock.isVertical ? 90 : 0))
+                .foregroundStyle(StageColor.secondary)
+                .frame(width: 44, height: 44)
             }
         }
-        .castFont(17, weight: .semibold)
         .foregroundStyle(.white)
+        .contentShape(Rectangle())
+        .gesture(drag.exclusively(before: TapGesture().onEnded { parked = dock.toggled() }))
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(screen.title + model.copy.spokenPause + screen.status)
-        .accessibilityAddTraits(.isHeader)
+        .accessibilityLabel(dock.isCollapsed ? model.copy.previewExpand : model.copy.previewCollapse)
+        .accessibilityValue(screen.title + model.copy.spokenPause + screen.status)
+        .accessibilityHint(model.copy.previewMoveHint)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction { parked = dock.toggled() }
     }
 
-    private var done: some View {
-        Button(screen.doneTitle) { model.closePreviewOperation() }
-            .buttonStyle(StageButtonStyle(prominent: true, width: 70))
-            .fixedSize(horizontal: true, vertical: false)
-    }
-
-    private func rotateButton(compact: Bool) -> some View {
-        Button {
-            model.togglePreviewOrientation()
-        } label: {
-            ViewThatFits(in: .horizontal) {
-                Label(screen.orientationTitle, systemImage: "rectangle.landscape.rotate")
-                    .labelStyle(.titleAndIcon).fixedSize()
-                Image(systemName: "rectangle.landscape.rotate")
-            }
-        }
-        .buttonStyle(
-            StageButtonStyle(prominent: false, width: compact ? 52 : upright ? 120 : 88, tall: upright)
-        )
-        .accessibilityLabel(screen.orientationTitle)
-    }
-
-    /// 「观看 / 操作」两段。
-    private func modes(compact: Bool) -> some View {
-        HStack(spacing: 0) {
-            modeButton(.watching, title: screen.watchTitle, compact: compact)
-            modeButton(.operating, title: screen.operateTitle, compact: compact)
-        }
-        .padding(3)
-        .background(StageColor.control, in: Capsule())
-        .fixedSize(horizontal: true, vertical: false)
-    }
-
-    private func modeButton(_ mode: PreviewOperation.Mode, title: String, compact: Bool) -> some View {
+    private func modeButton(
+        _ mode: PreviewOperation.Mode, title: String, symbol: String, rail: Bool
+    ) -> some View {
         let selected = screen.mode == mode
         let unavailable = mode == .operating && !screen.canSelectOperation
         let tint = mode == .watching ? StageColor.watch : StageColor.active
         return Button {
             model.selectPreviewMode(mode)
         } label: {
-            Text(title).castFont(compact ? 14 : 16, weight: .semibold).lineLimit(1)
-                .foregroundStyle(selected ? Color.white : StageColor.secondary)
-                .padding(.horizontal, compact ? 8 : 10)
-                .frame(minWidth: compact ? 56 : upright ? 90 : 84, minHeight: upright ? 48 : 44)
-                .background(selected && !unavailable ? tint : Color.clear, in: Capsule())
-                .contentShape(Rectangle())
+            toolLabel(title, symbol: symbol, rail: rail, row: .both)
+                .background(
+                    selected && !unavailable ? tint : Color.clear,
+                    in: RoundedRectangle(cornerRadius: rail ? 19 : 22, style: .continuous))
         }
-        .buttonStyle(.plain)
+        .accessibilityLabel(title)
         .disabled(unavailable)
         .opacity(unavailable ? 0.55 : 1)
         .accessibilityAddTraits(selected && !unavailable ? [.isSelected] : [])
     }
 
-    // MARK: 画面
+    private enum RowLabel { case icon, title, both }
 
-    private var guidance: some View {
-        HStack(spacing: 7) {
-            if screen.acceptsTouches {
-                Image(systemName: "hand.tap").foregroundStyle(CastPalette.rgb(0x83b6ff))
+    private func toolLabel(_ title: String, symbol: String, rail: Bool, row: RowLabel) -> some View {
+        let stack = rail ? AnyLayout(VStackLayout(spacing: 2)) : AnyLayout(HStackLayout(spacing: 5))
+        return stack {
+            if rail || row != .title {
+                Image(systemName: symbol).font(.system(size: rail ? 18 : 19, weight: .medium))
                     .accessibilityHidden(true)
             }
-            Text(screen.guidance)
-                .lineLimit(2)
-                .minimumScaleFactor(0.8)
-                .multilineTextAlignment(.center)
+            if rail || row != .icon {
+                Text(title).castFont(rail ? 11.5 : 15, weight: .semibold)
+                    .lineLimit(1).minimumScaleFactor(0.65)
+            }
         }
-        .castFont(upright ? 15 : 14, weight: .medium)
-        .foregroundStyle(model.previewOperation.isBlockedByCar ? Color.orange : StageColor.secondary)
-        .allowsHitTesting(false)
+        .padding(.horizontal, rail ? 2 : 4)
+        .frame(width: rail ? 48 : row == .both ? 76 : 45.5, height: rail ? 48 : 44)
+        .contentShape(Rectangle())
     }
 
-    private var picture: some View {
-        let surface = RoundedRectangle(cornerRadius: upright ? 10 : 18)
-        return ZStack {
+    // MARK: 画面
+
+    private func picture(excluding controls: PreviewRect) -> some View {
+        ZStack {
             Color.black
             if model.showsPreview {
                 PreviewBorrowedDisplay(link: model.previewDisplay)
@@ -230,13 +247,14 @@ struct PreviewOperationView: View {
             }
             if !screen.canSelectOperation {
                 Color.black.opacity(0.72).allowsHitTesting(false)
-                if let notice = screen.notice {
-                    recoveryNotice(notice).allowsHitTesting(false)
-                }
+            }
+            if let notice = screen.notice {
+                recoveryNotice(notice).allowsHitTesting(false)
             }
             if screen.acceptsTouches {
                 let generation = model.previewOperation.gestureGeneration
-                PreviewTouchSurface(videoWidth: screen.width, videoHeight: screen.height) { touch in
+                PreviewTouchSurface(videoWidth: screen.width, videoHeight: screen.height, controls: controls)
+                { touch in
                     model.previewTouch(touch, generation: generation)
                 } stopped: {
                     model.previewTouchesReleased(generation: generation)
@@ -244,25 +262,22 @@ struct PreviewOperationView: View {
                 .id(generation)
             }
         }
-        // 画面与触摸共用内轮廓，四角不伸出蓝框。边框只占画面外侧预留的 3 点。
-        .clipShape(surface)
-        .contentShape(surface)
+        .clipped()
+        .contentShape(Rectangle())
         .overlay {
             if screen.acceptsTouches {
-                RoundedRectangle(cornerRadius: upright ? 13 : 21)
-                    .strokeBorder(StageColor.edge, lineWidth: 3)
-                    .padding(-3)
-                    .allowsHitTesting(false)
+                Rectangle().strokeBorder(StageColor.edge, lineWidth: 1.5).allowsHitTesting(false)
             }
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(pictureLabel)
+        .accessibilityHint(screen.notice == nil ? screen.guidance : "")
         .accessibilityAddTraits(screen.acceptsTouches ? [.allowsDirectInteraction] : [.isImage])
     }
 
     private func recoveryNotice(_ notice: String) -> some View {
         VStack(spacing: 7) {
-            if !upright {
+            if !upright && !screen.canSelectOperation {
                 Image(systemName: "arrow.clockwise").font(.title2).foregroundStyle(StageColor.secondary)
             }
             Text(notice).castFont(upright ? 16 : 19, weight: .semibold)
@@ -308,24 +323,6 @@ private struct FullScreenOnlyPreview: View {
                 if !active { model.cardPreviewChanged(nil, playing: false, hasPicture: false, from: block) }
             }
             .onDisappear { model.cardPreviewChanged(nil, playing: false, hasPicture: false, from: block) }
-    }
-}
-
-/// 全屏下的「完成」和切方向。操作区始终在视频之外。
-private struct StageButtonStyle: ButtonStyle {
-    let prominent: Bool
-    let width: CGFloat
-    var tall = false
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .castFont(16, weight: .semibold).lineLimit(1)
-            .foregroundStyle(prominent ? CastPalette.rgb(0x142039) : Color.white)
-            .padding(.horizontal, 10)
-            .frame(minWidth: width, minHeight: tall ? 52 : 46)
-            .background(prominent ? CastPalette.rgb(0xf3f5fc) : StageColor.control, in: Capsule())
-            .contentShape(Rectangle())
-            .opacity(configuration.isPressed ? 0.55 : 1)
     }
 }
 

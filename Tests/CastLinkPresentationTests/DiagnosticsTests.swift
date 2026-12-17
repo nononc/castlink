@@ -82,6 +82,76 @@ final class DiagnosticsTests: XCTestCase {
         XCTAssertNil(try JSONDecoder().decode(DiagnosticsRecord.Settings.self, from: minimal).sendsAudio)
     }
 
+    /// 「投屏期间使用定位」也对下一次投屏生效：设置那一条带着它，拨了再记一次——读诊断的人看得出哪一遍开投时
+    /// 它是开着的（那一遍另有 `app.keepalive.location` 的几笔）。老记录里没有这一项，照读。
+    func testTheSettingsRecordSaysWhetherLocationIsUsedWhileCasting() async throws {
+        let world = try await DemoWorld.freeze(at: .carNearby)
+        let store = InMemoryDiagnosticsStore()
+        let recorder = DiagnosticsRecorder(store: store, now: Ticks().now)
+        func location() -> [Bool?] {
+            store.records().filter { $0.kind == .settings }.map { $0.settings?.locationWhileCasting }
+        }
+
+        recorder.record(await world.controller.snapshot)
+        XCTAssertEqual(location(), [true], "默认开着")
+        var settings = await world.controller.snapshot.settings
+        settings.locationWhileCasting = false
+        await world.controller.updateSettings(settings)
+        recorder.record(await world.controller.snapshot)
+        XCTAssertEqual(location(), [true, false], "拨关：再记一条")
+        recorder.record(await world.controller.snapshot)
+        XCTAssertEqual(location(), [true, false], "没变就不记")
+
+        let minimal = Data(#"{"maxFrameRate":60,"resolution":"automatic"}"#.utf8)
+        XCTAssertNil(
+            try JSONDecoder().decode(DiagnosticsRecord.Settings.self, from: minimal).locationWhileCasting)
+    }
+
+    /// 「恢复后重新连接」同样：设置那一条带着它，拨了再记一次。哪一遍真照它配了，看那一遍
+    /// `carplay.same_device.started` 里有没有 `recallAfterFreezeMs`。
+    func testTheSettingsRecordSaysWhetherTheCastReconnectsAfterResuming() async throws {
+        let world = try await DemoWorld.freeze(at: .carNearby)
+        let store = InMemoryDiagnosticsStore()
+        let recorder = DiagnosticsRecorder(store: store, now: Ticks().now)
+        func reconnects() -> [Bool?] {
+            store.records().filter { $0.kind == .settings }.map { $0.settings?.reconnectsAfterResume }
+        }
+
+        recorder.record(await world.controller.snapshot)
+        XCTAssertEqual(reconnects(), [true], "默认开着")
+        var settings = await world.controller.snapshot.settings
+        settings.reconnectsAfterResume = false
+        await world.controller.updateSettings(settings)
+        recorder.record(await world.controller.snapshot)
+        XCTAssertEqual(reconnects(), [true, false], "拨关：再记一条")
+
+        let minimal = Data(#"{"maxFrameRate":60,"resolution":"automatic"}"#.utf8)
+        XCTAssertNil(
+            try JSONDecoder().decode(DiagnosticsRecord.Settings.self, from: minimal).reconnectsAfterResume)
+    }
+
+    /// 「通话和 Siri 使用车机」同样：设置那一条带着它，拨了再记一次。哪一遍真照它配了，看那一遍
+    /// `carplay.same_device.started` 里的 `voiceAudio`。
+    func testTheSettingsRecordSaysWhetherVoiceGoesThroughTheCar() async throws {
+        let world = try await DemoWorld.freeze(at: .carNearby)
+        let store = InMemoryDiagnosticsStore()
+        let recorder = DiagnosticsRecorder(store: store, now: Ticks().now)
+        func voice() -> [Bool?] {
+            store.records().filter { $0.kind == .settings }.map { $0.settings?.voiceThroughCar }
+        }
+
+        recorder.record(await world.controller.snapshot)
+        XCTAssertEqual(voice(), [true], "默认开着")
+        var settings = await world.controller.snapshot.settings
+        settings.voiceThroughCar = false
+        await world.controller.updateSettings(settings)
+        recorder.record(await world.controller.snapshot)
+        XCTAssertEqual(voice(), [true, false], "拨关：再记一条")
+
+        let minimal = Data(#"{"maxFrameRate":60,"resolution":"automatic"}"#.utf8)
+        XCTAssertNil(try JSONDecoder().decode(DiagnosticsRecord.Settings.self, from: minimal).voiceThroughCar)
+    }
+
     /// 关着开的投，那一遍的 `phase` 记录里声音写 `off:leftToPhone`：读记录的人靠它知道这一遍的声音没经投屏走。
     /// 旧版的 `off:turnedOff` 是另一回事（接管了不发），现在不再记。
     func testACastThatLeftAudioToThePhoneSaysSoInItsPhaseRecords() async throws {

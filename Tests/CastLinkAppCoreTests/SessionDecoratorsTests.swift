@@ -215,6 +215,7 @@ private struct FixedFormatSink: ProjectionSink {
         codecs: [.h264], maxWidth: 1920, maxHeight: 1080, maxFPS: 60, wantsAudio: false, sendsInput: false)
     let format: NegotiatedFormat
     var wantsGoodbyeBeforeLinkLoss = false
+    var recordsMicrophone = false
     /// 被告诉过几次「一次投屏开始了」。
     let castsBegun = Counter()
 
@@ -262,6 +263,7 @@ private struct FixedFormatSink: ProjectionSink {
                 viewers: 2)
         }
         var receiverHasMicrophone: Bool? { false }
+        var receiverBluetoothAddress: String? { "AA:BB:CC:DD:EE:01" }
         var negotiated: NegotiatedFormat { formats.current ?? initial }
         var formatChanges: AsyncStream<NegotiatedFormat> { formats.subscribe() }
         var presenceChanges: AsyncStream<SinkPresence> { presence.subscribe() }
@@ -1004,6 +1006,15 @@ final class SessionDecoratorsTests: XCTestCase {
         XCTAssertEqual(session.receiverHasMicrophone, false)
     }
 
+    /// 接收端在握手里报的蓝牙地址同样是里层会话的：包装层不转的话等于它从来没报过。
+    func testTheBluetoothAddressTheReceiverReportedComesFromTheInnerSession() async throws {
+        let peer = DiscoveredPeer(id: "fixed-1", name: "固定格式", sinkID: SinkID("fixed"))
+        let session = try await TailoredSink(
+            inner: FixedFormatSink(format: format), maxFrameRate: 30, sourceProvidesAudio: true
+        ).connect(to: peer, env: env)
+        XCTAssertEqual(session.receiverBluetoothAddress, "AA:BB:CC:DD:EE:01")
+    }
+
     func testTheEarlySourceGetsOnlyThisSinksAVCRecoveryCheck() throws {
         let limited = TailoredSink(
             inner: EasyConnReverseSink(), maxFrameRate: 30, sourceProvidesAudio: false)
@@ -1030,6 +1041,12 @@ final class SessionDecoratorsTests: XCTestCase {
             inner: FixedFormatSink(format: format, wantsGoodbyeBeforeLinkLoss: true), maxFrameRate: 30,
             sourceProvidesAudio: false)
         XCTAssertTrue(clingy.wantsGoodbyeBeforeLinkLoss)
+        // 「录不录得了麦克风」同样照里层的：不转的话用到的是协议的默认（录不了），通话和 Siri 就不经这台走了。
+        XCTAssertFalse(limited.recordsMicrophone)
+        let recording = TailoredSink(
+            inner: FixedFormatSink(format: format, recordsMicrophone: true), maxFrameRate: 30,
+            sourceProvidesAudio: false)
+        XCTAssertTrue(recording.recordsMicrophone)
         // 「一次投屏开始了」也转给里层：不转的话浏览器接收端分不清这一次投屏和上一次。
         limited.castBegins()
         limited.castBegins()

@@ -97,12 +97,14 @@ public struct PreviewTouchMapper: Sendable {
     /// 当前正按着的手指数。
     public var activeContactCount: Int { active.count }
 
-    /// 把容器坐标 `(x, y)` 换算成原视频画面归一化 `TouchEvent`；落在黑边按下或超槽位时返回 nil。
+    /// 把容器坐标 `(x, y)` 换算成原视频画面归一化 `TouchEvent`；落在黑边或工具栏按下时返回 nil。
+    /// `controls` 也用容器坐标。只在按下时裁决归属，画面上的手指后来经过胶囊仍能正常抬起。
     ///
     /// 在册手指收到 `.ended` / `.cancelled` 时，即便此刻视图退化（`contentRect == nil`）或坐标非有限，
     /// 仍必释放槽位并沿用该指最后一次已知坐标回报，避免槽位泄漏或远端手指粘连。
     public mutating func map(
-        fingerID: Int, phase: TouchEvent.Phase, x: Double, y: Double, in geometry: PreviewGeometry
+        fingerID: Int, phase: TouchEvent.Phase, x: Double, y: Double, in geometry: PreviewGeometry,
+        excluding controls: PreviewRect? = nil
     ) -> TouchEvent? {
         switch phase {
         case .ended, .cancelled:
@@ -120,6 +122,11 @@ public struct PreviewTouchMapper: Sendable {
 
         case .began:
             guard x.isFinite, y.isFinite, let rect = geometry.contentRect else { return nil }
+            if let controls, x >= controls.x, x <= controls.x + controls.width,
+                y >= controls.y, y <= controls.y + controls.height
+            {
+                return nil
+            }
             let rawU = (x - rect.x) / rect.width
             let rawV = (y - rect.y) / rect.height
             // 按下落在黑边上：不响应，也不登记此手指。

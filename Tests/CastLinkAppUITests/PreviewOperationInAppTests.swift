@@ -95,7 +95,7 @@ final class PreviewOperationInAppTests: XCTestCase {
     }
 
     #if canImport(AppKit)
-    /// 竖屏两边给视频各留 13 点，3 点蓝框画在画面外，不顶到屏边也不占用画面。
+    /// 竖屏铺满可用宽度，操作框内描、不能挤小画面。切到观看时两侧都没有蓝线。
     func testTheSideEdgesOfTheControlBorderStayOnScreenInPortrait() async throws {
         let rig = try await operatingRig()
         rig.model.togglePreviewOrientation()
@@ -105,16 +105,39 @@ final class PreviewOperationInAppTests: XCTestCase {
             renderer.scale = 2
             let image = try XCTUnwrap(renderer.cgImage)
             let pixels = NSBitmapImageRep(cgImage: image)
-            // 该画幅下视频的中线在 y = 215 点。两侧各取屏边、蓝框和视频内侧三个位置。
-            return try [1, 23, 28, image.width - 29, image.width - 24, image.width - 2].map { x in
-                let color = try XCTUnwrap(pixels.colorAt(x: x, y: 430)?.usingColorSpace(.sRGB))
+            return try [1, 6, 23, image.width - 24, image.width - 7, image.width - 2].map { x in
+                let color = try XCTUnwrap(pixels.colorAt(x: x, y: image.height / 2)?.usingColorSpace(.sRGB))
                 return color.blueComponent > 0.75 && color.redComponent < 0.35
             }
         }
-        XCTAssertEqual(try edges(), [false, true, false, false, true, false])
+        XCTAssertEqual(try edges(), [true, false, false, false, false, true])
         rig.model.selectPreviewMode(.watching)
         XCTAssertEqual(try edges(), Array(repeating: false, count: 6))
         await finish(rig)
+    }
+
+    /// 2:1 源在 726 × 369 的框里几乎没黑边。蓝色选中块必须真的盖在图上；上下不留固定栏。
+    func testTheFloatingControlsSitOnThePictureWhenNeitherGutterFits() async throws {
+        let rig = try await operatingRig()
+        defer { rig.model.stop() }
+        let preview = CastPreview(rowID: rig.car.peer.id, width: 1920, height: 960)
+        rig.model.cardPreviewChanged(preview, playing: true, hasPicture: true)
+        rig.model.cardPreviewChanged(preview, playing: true, hasPicture: true)
+        rig.model.selectPreviewMode(.operating)
+        let screen = PreviewOperationLayer(model: rig.model).frame(width: 726, height: 369)
+        let renderer = ImageRenderer(content: screen)
+        renderer.scale = 2
+        let image = try XCTUnwrap(renderer.cgImage)
+        let pixels = NSBitmapImageRep(cgImage: image)
+        func blue(_ x: Int, _ y: Int) throws -> Bool {
+            let color = try XCTUnwrap(pixels.colorAt(x: x * 2, y: y * 2)?.usingColorSpace(.sRGB))
+            return color.blueComponent > 0.75 && color.redComponent < 0.35
+        }
+        XCTAssertTrue(try blue(130, 3))
+        XCTAssertTrue(try blue(130, 365))
+        XCTAssertTrue(try blue(365, 319), "胶囊的操作选中块在图内，下部居中")
+        XCTAssertFalse(try blue(365, 20), "不再有固定顶栏")
+        await rig.world.controller.stopCasting()
     }
     #endif
 
@@ -390,6 +413,50 @@ final class PreviewOperationInAppTests: XCTestCase {
         rig.model.previewTouch(marker)
         try await until("新画面到了之后按下的那一下到了内容源") { rig.world.touches.count >= 3 }
         XCTAssertEqual(rig.world.touches, [down, touch(.cancelled, 0.4, 0.6), marker])
+        await finish(rig)
+    }
+
+    func testWatchButtonDismissesTheRestoredPictureMessageWithoutForwardingTouches() async throws {
+        let rig = try await operatingRig()
+        rig.model.cardPreviewChanged(rig.preview, playing: true, hasPicture: false)
+        rig.model.cardPreviewChanged(rig.preview, playing: true, hasPicture: true)
+        XCTAssertEqual(rig.model.previewOperationScreen?.notice, rig.model.copy.previewUpdated)
+        rig.model.selectPreviewMode(.watching)
+        XCTAssertNil(rig.model.previewOperationScreen?.notice, "继续观看不需要先打开远程触控")
+        XCTAssertEqual(rig.model.previewOperationScreen?.mode, .watching)
+        XCTAssertEqual(rig.model.previewOperationScreen?.acceptsTouches, false)
+        rig.model.previewTouch(touch(.began, 0.4, 0.6))
+        rig.model.previewTouch(touch(.ended, 0.4, 0.6))
+        rig.model.selectPreviewMode(.operating)
+        let marker = touch(.began, 0.1, 0.2)
+        rig.model.previewTouch(marker)
+        try await until("收到恢复操作后的第一下") { !rig.world.touches.isEmpty }
+        XCTAssertEqual(rig.world.touches, [marker])
+        await finish(rig)
+    }
+
+    func testRecoveryCountdownStartsWithFreshVideoAndIgnoresLateExpirations() async throws {
+        let rig = try await operatingRig()
+        func recover() throws -> UInt {
+            rig.model.cardPreviewChanged(rig.preview, playing: true, hasPicture: false)
+            XCTAssertNil(rig.model.previewRecoveryNoticeID, "断线和等首帧的时间不扣提示时长")
+            rig.model.selectPreviewMode(.watching)
+            rig.model.cardPreviewChanged(rig.preview, playing: true, hasPicture: true)
+            return try XCTUnwrap(rig.model.previewRecoveryNoticeID)
+        }
+        let first = try recover()
+        rig.model.selectPreviewMode(.operating)
+        rig.model.previewRecoveryNoticeExpired(first)
+        XCTAssertTrue(rig.model.previewOperationScreen?.acceptsTouches == true, "迟到的到期不能撤掉主动操作")
+        let second = try recover()
+        XCTAssertNotEqual(first, second)
+        rig.model.previewRecoveryNoticeExpired(first)
+        XCTAssertEqual(rig.model.previewOperationScreen?.notice, rig.model.copy.previewUpdated)
+        rig.model.previewRecoveryNoticeExpired(second)
+        XCTAssertNil(rig.model.previewOperationScreen?.notice)
+        XCTAssertTrue(rig.model.previewOperation.needsConfirmation)
+        XCTAssertEqual(rig.model.previewOperationScreen?.mode, .watching)
+        XCTAssertEqual(rig.model.previewOperationScreen?.acceptsTouches, false)
         await finish(rig)
     }
 

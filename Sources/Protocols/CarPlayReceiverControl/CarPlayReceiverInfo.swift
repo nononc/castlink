@@ -55,6 +55,12 @@ public enum CarPlayReceiverInfo {
         public var physicalSizeEnabled: Bool
         /// CarPlay 主屏的车机入口。图稿由接收端提供，协议层不读资源包。
         package var vehicleIcons: [(pixels: Int, png: Data)] = []
+        /// `bluetoothIDs` 里设备标识之外另报的蓝牙地址（`AA:BB:CC:DD:EE:FF`），接在设备标识后面。默认没有。
+        ///
+        /// 给谁用：真正出声、连着手机蓝牙的那台车机的蓝牙地址。正规的车载会话里这一项是车机自己的蓝牙地址，
+        /// 手机据此在会话期间停用和它的蓝牙通话、蓝牙音乐；我们的设备标识是自己编的，手机在蓝牙上见不到它。
+        /// 设备标识照旧排头一个（别处报的也是它，五处要一致），另外的接在后面。
+        public var otherBluetoothIDs: [String] = []
 
         public init(
             name: String, deviceID: String, width: Int, height: Int, maxFPS: Int = 60,
@@ -199,6 +205,14 @@ public enum CarPlayReceiverInfo {
         ]
     }
 
+    /// `bluetoothIDs` 里写哪几个：设备标识排头一个，后面是另外给的（`Config.otherBluetoothIDs`），重复的只写
+    /// 一遍。
+    package static func bluetoothIDs(config: Config) -> [String] {
+        var listed = [config.deviceID]
+        for other in config.otherBluetoothIDs where !listed.contains(other) { listed.append(other) }
+        return listed
+    }
+
     /// `GET /info` 的完整 plist。
     public static func infoPlist(config: Config) -> BinaryPlist.Value {
         let (width, height) = sanitizedDisplaySize(width: config.width, height: config.height)
@@ -255,7 +269,7 @@ public enum CarPlayReceiverInfo {
             "statusFlags": .integer(4),
             "model": .string("CastLink1,1"), "manufacturer": .string("CastLink"),
             "deviceID": .string(config.deviceID),
-            "bluetoothIDs": .array([.string(config.deviceID)]),
+            "bluetoothIDs": .array(bluetoothIDs(config: config).map { .string($0) }),
             "name": .string(config.name),
             "rightHandDrive": .bool(config.rightHandDrive),
             "keepAliveLowPower": .bool(false), "keepAliveSendStatsAsBody": .bool(false),

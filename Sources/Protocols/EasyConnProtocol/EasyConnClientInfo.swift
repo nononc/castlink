@@ -93,6 +93,43 @@ public struct EasyConnClientInfo: Equatable, Sendable {
         return info
     }
 
+    /// 车机报的蓝牙地址（`btAddress`）整理成 `AA:BB:CC:DD:EE:FF`（大写、冒号隔开）。六段两位十六进制的才算——
+    /// 冒号隔开、连字符隔开、不带分隔的都认；没报、不是一个地址的为 nil。明摆着是占位的也不算：全零、全 F、
+    /// `02:00:00:00:00:00`（安卓上应用读不到真的蓝牙地址时系统给的就是它，车机多是安卓）。
+    ///
+    /// 只在本机用（车载界面的源拿它告诉手机蓝牙上那台车机就是它），不进诊断记录。
+    public var bluetoothAddress: String? {
+        guard let reported = btAddress?.trimmingCharacters(in: .whitespacesAndNewlines), !reported.isEmpty
+        else { return nil }
+        // 照字节看，不照字看：车机报来的是别人的话，正好 12 个字节、里面却是多字节的字的，照「两个字一段」去切
+        // 会切到头外面。十六进制只认 ASCII 的那几个。
+        let bytes = Array(reported.utf8)
+        let (colon, hyphen) = (UInt8(ascii: ":"), UInt8(ascii: "-"))
+        let groups: [ArraySlice<UInt8>]
+        if bytes.contains(colon) {
+            groups = bytes.split(separator: colon, omittingEmptySubsequences: false)
+        } else if bytes.contains(hyphen) {
+            groups = bytes.split(separator: hyphen, omittingEmptySubsequences: false)
+        } else {
+            guard bytes.count == 12 else { return nil }
+            groups = stride(from: 0, to: 12, by: 2).map { bytes[$0..<$0 + 2] }
+        }
+        func isHexDigit(_ byte: UInt8) -> Bool {
+            switch byte {
+            case UInt8(ascii: "0")...UInt8(ascii: "9"), UInt8(ascii: "a")...UInt8(ascii: "f"),
+                UInt8(ascii: "A")...UInt8(ascii: "F"):
+                return true
+            default: return false
+            }
+        }
+        guard groups.count == 6, groups.allSatisfy({ $0.count == 2 && $0.allSatisfy(isHexDigit) }) else {
+            return nil
+        }
+        let address = groups.map { String(decoding: $0, as: UTF8.self).uppercased() }.joined(separator: ":")
+        let placeholders = ["00:00:00:00:00:00", "FF:FF:FF:FF:FF:FF", "02:00:00:00:00:00"]
+        return placeholders.contains(address) ? nil : address
+    }
+
     /// 车机在会话里报的编号，和它在局域网上宣告的那个编号放在一起看的结果。只有结果——两头的原文、算出来的
     /// 摘要都不带出去。
     public struct IdentityCheck: Equatable, Sendable {

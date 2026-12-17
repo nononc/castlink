@@ -17,6 +17,7 @@ import UIKit
 struct PreviewTouchSurface: UIViewRepresentable {
     let videoWidth: Int
     let videoHeight: Int
+    let controls: PreviewRect
     let send: @MainActor (TouchEvent) -> Void
     let stopped: @MainActor () -> Void
 
@@ -39,6 +40,7 @@ struct PreviewTouchSurface: UIViewRepresentable {
     private func configure(_ view: PreviewTouchView) {
         view.videoWidth = videoWidth
         view.videoHeight = videoHeight
+        view.controls = controls
         view.send = send
         view.stopped = stopped
     }
@@ -47,6 +49,7 @@ struct PreviewTouchSurface: UIViewRepresentable {
 final class PreviewTouchView: UIView {
     var videoWidth = 0
     var videoHeight = 0
+    var controls: PreviewRect?
     var send: (@MainActor (TouchEvent) -> Void)?
     var stopped: (@MainActor () -> Void)?
     private var mapper = PreviewTouchMapper()
@@ -90,7 +93,7 @@ final class PreviewTouchView: UIView {
             let place = touch.location(in: self)
             let event = mapper.map(
                 fingerID: ObjectIdentifier(touch).hashValue, phase: phase, x: Double(place.x),
-                y: Double(place.y), in: geometry)
+                y: Double(place.y), in: geometry, excluding: controls)
             if let event { send?(event) }
         }
     }
@@ -100,6 +103,7 @@ final class PreviewTouchView: UIView {
 struct PreviewTouchSurface: View {
     let videoWidth: Int
     let videoHeight: Int
+    let controls: PreviewRect
     let send: @MainActor (TouchEvent) -> Void
     let stopped: @MainActor () -> Void
 
