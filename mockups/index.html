@@ -986,10 +986,11 @@
           <button class="chip" data-preset="audio-displaced">车机切换至收音机</button>
           <button class="chip" data-preset="settings-audio-off">设置 · 关闭声音传输</button>
         </div>
-        <h4 data-next-only>通话期间被系统暂停（字段 <code>settings.locationWhileCasting</code>、<code>settings.reconnectsAfterResume</code>）</h4>
+        <h4 data-next-only>通话期间被系统暂停（字段 <code>settings.callKeepAlive</code>、<code>settings.reconnectsAfterResume</code>）</h4>
         <div class="chips" data-next-only>
-          <button class="chip" data-preset="settings-location-on">设置 · 定位尚未允许</button>
-          <button class="chip" data-preset="settings-location-denied">设置 · 定位权限已关闭</button>
+          <button class="chip" data-preset="keepalive-menu">设置 · 通话期间保持运行的下拉</button>
+          <button class="chip" data-preset="settings-location-on">设置 · 使用定位 · 尚未允许</button>
+          <button class="chip" data-preset="settings-location-denied">设置 · 使用定位 · 权限已关闭</button>
         </div>
         <h4>连接失败（每个阶段一种）</h4>
         <div class="chips">
@@ -1968,7 +1969,7 @@ const COPY_V2 = {
     experiments: {
       section: '实验功能', turnedOn: (n) => `已开启 ${n} 项`, footer: '以下功能仍在测试，可能不稳定，也可能在后续版本中移除。更改过默认设置的项目会记入诊断信息。',
       effects: { nextCast: '下次投屏时生效。', nextLaunch: '重新打开 CastLink 后生效。' },
-      titles: { videoBackpressure: '画面积压时暂缓取帧', quietWhenSilent: '无声时不发送声音数据', cornerMasks: '屏幕圆角遮罩', audioFeedbackV2: '新的声音进度回报方式', ignoreActivation: '车机未激活时继续投屏', carBluetoothAddress: '向手机报告车机蓝牙地址', silenceThroughCalls: '通话时继续播放静音', wifiChannel: '车机热点信道' },
+      titles: { videoBackpressure: '画面积压时暂缓取帧', quietWhenSilent: '无声时不发送声音数据', cornerMasks: '屏幕圆角遮罩', audioFeedbackV2: '新的声音进度回报方式', ignoreActivation: '车机未激活时继续投屏', carBluetoothAddress: '向手机报告车机蓝牙地址', wifiChannel: '车机热点信道' },
       notes: {
         videoBackpressure: '发往车机的画面积压时，暂缓向手机请求新帧，以减少卡顿和发热。',
         quietWhenSilent: '手机无声时不再向车机发送静音数据，以减少发热。重新出声时，开头可能缺失少许。',
@@ -1978,7 +1979,6 @@ const COPY_V2 = {
         // = CastCopy.experimentNote(carBluetoothAddress)：把车机连接时给的蓝牙地址报给手机，手机据此在投屏期间停用和这台车机的
         // 蓝牙通话、蓝牙音乐；车机没给地址、还没连过这台车机的不生效
         carBluetoothAddress: '将开始投屏时手机正在使用的蓝牙音频设备（通常为车机）的地址报告给手机，以便手机在投屏期间停用与该设备的蓝牙通话和蓝牙音乐。当时手机使用的是蓝牙耳机的，被停用的将是耳机。',
-        silenceThroughCalls: 'CastLink 在后台靠播放静音保持运行，通话会中断静音。开启后在通话期间继续播放，以验证能否避免通话较长时被系统暂停。可能影响通话声音。',
         wifiChannel: '请手机连接车机热点时告知的信道。用于验证与车机热点实际所用信道一致时，能否缩短连接用时。',
       },
       // = CastCopy.experimentDisabledNote：这一项因为别的设置关着暂时用不了时，说明整句换成这一句（开关灰着、拨不动）
@@ -2059,14 +2059,21 @@ const COPY_V2 = {
     audioFooter: '关闭后投屏不传输声音，手机的声音（包括 Siri 与通话）仍由手机自行播放，已连接车机蓝牙时经车机蓝牙播放；开始投屏时会请车机切换到蓝牙音乐，以便使用方向盘的切歌按键。更改将于下次投屏时生效。',
     // 投着的时候拨了这个开关（= CastCopy.sendsAudioPending）：这一次投屏照开投时的走，页脚后面接这一句（往哪边拨都是它）
     audioPending: '本次投屏仍按开始时的设置进行。',
-    // 设置里的「投屏期间使用定位」（= CastCopy.locationWhileCasting / locationWhileCastingFooter）：开着的那一遍投屏从开投到
-    // 收场开着定位，系统不暂停后台的 App。管不管用真机上还没验过，页脚写「以便」。access：开着而没有定位权限时页脚上面
-    // 多的那一句（= CastCopy.locationAccessWarning；「使用 App 期间」「始终」都够，没有这一句）；allow：还没问过时那个
-    // 按钮（= CastCopy.allowLocationAccess），不许用的那一种用「前往设置」（L.openSettings）
-    location: {
-      title: '投屏期间使用定位',
-      footer: '通话较长时，系统可能暂停在后台运行的 CastLink，投屏画面随之停止；开启后在投屏期间使用定位，以便通话期间保持运行，状态栏会显示定位标记，不读取也不保存位置信息。在后台开始的投屏，需在开始后打开一次 CastLink，此项方可生效；更改将于下次投屏时生效。',
-      access: { undetermined: '尚未允许使用定位，此项暂不生效。', denied: '定位权限已关闭，此项不生效。请在系统设置中允许 CastLink 使用定位。' },
+    // 设置里的「通话期间保持运行」（= CastCopy.callKeepAlive / callKeepAliveOption / callKeepAliveFooter）：三档里选一档，默认
+    // 「播放静音」。页脚是三句接起来：为什么要它（why）、选着的那一档做什么（what）、几时算数（tail）——只说选着的那一档。
+    // access：选着「使用定位」而没有定位权限时页脚上面多的那一句（= CastCopy.locationAccessWarning；「使用 App 期间」「始终」
+    // 都够，没有这一句）；allow：还没问过时那个按钮（= CastCopy.allowLocationAccess），不许用的那一种用「前往设置」（L.openSettings）
+    callKeepAlive: {
+      title: '通话期间保持运行',
+      options: { silence: '播放静音', location: '使用定位', off: '关闭' },
+      why: '通话较长时，系统可能暂停在后台运行的 CastLink，投屏画面随之停止。',
+      what: {
+        silence: '「播放静音」在通话期间继续播放用于保持后台运行的静音；通话声音出现异常或投屏画面仍然停止时，可改用「使用定位」。',
+        location: '「使用定位」在投屏期间使用定位，状态栏会显示定位标记，不读取也不保存位置信息；在后台开始的投屏，需在开始后打开一次 CastLink 方可生效。',
+        off: '「关闭」时不作处理：通话较长时投屏画面停止，通话结束后恢复。',
+      },
+      tail: '更改将于下次投屏时生效。',
+      access: { undetermined: '尚未允许使用定位，此选项暂不生效。', denied: '定位权限已关闭，此选项不生效。请在系统设置中允许 CastLink 使用定位。' },
       allow: '允许使用定位',
     },
     // 设置里的「恢复后重新连接」（= CastCopy.reconnectAfterResume / reconnectAfterResumeFooter）：App 被系统暂停过，恢复运行时
@@ -2394,7 +2401,7 @@ const COPY_V2 = {
     experiments: {
       section: 'Experimental Features', turnedOn: (n) => `${n} On`, footer: 'These features are still being tested. They may be unstable and may be removed in a later version. Items changed from their defaults are noted in the diagnostics.',
       effects: { nextCast: 'Takes effect at the next cast.', nextLaunch: 'Takes effect after CastLink is reopened.' },
-      titles: { videoBackpressure: 'Pause Frame Requests When Backlogged', quietWhenSilent: 'Send No Audio Data While Silent', cornerMasks: 'Corner Masks', audioFeedbackV2: 'New Audio Progress Reporting', ignoreActivation: 'Keep Casting to an Unactivated Car', carBluetoothAddress: 'Report Car Bluetooth Address to Phone', silenceThroughCalls: 'Keep Silent Audio Playing During Calls', wifiChannel: 'Car Hotspot Channel' },
+      titles: { videoBackpressure: 'Pause Frame Requests When Backlogged', quietWhenSilent: 'Send No Audio Data While Silent', cornerMasks: 'Corner Masks', audioFeedbackV2: 'New Audio Progress Reporting', ignoreActivation: 'Keep Casting to an Unactivated Car', carBluetoothAddress: 'Report Car Bluetooth Address to Phone', wifiChannel: 'Car Hotspot Channel' },
       notes: {
         videoBackpressure: 'When video for the car backs up, new frames aren’t requested from the phone for a moment, to reduce stutter and heat.',
         quietWhenSilent: 'While the phone is silent, no silent audio is sent to the car, to reduce heat. When sound resumes, its very beginning may be cut off.',
@@ -2402,7 +2409,6 @@ const COPY_V2 = {
         audioFeedbackV2: 'Reports audio playback progress to the phone using the standard sample rate and timestamp format, to verify whether the phone’s audio clock warnings go away.',
         ignoreActivation: 'A projection app on the car that isn’t activated drops the connection after checking its license. With this on, the connection is kept. Nothing goes online, and the car isn’t activated.',
         carBluetoothAddress: 'Tells the phone the address of the Bluetooth audio device it is using when casting starts (usually the car), so that the phone can stop using Bluetooth calls and Bluetooth audio with that device while casting. If the phone is using Bluetooth headphones at that moment, the headphones are what stops.',
-        silenceThroughCalls: 'CastLink stays running in the background by playing silent audio, which a call interrupts. When on, it keeps playing during calls, to verify whether this stops the system from pausing CastLink during a long call. May affect call audio.',
         wifiChannel: 'The channel given to the phone when it is asked to join the car’s hotspot. Used to verify whether the phone joins sooner when it matches the channel the hotspot actually uses.',
       },
       blocked: { audio: (L) => `Turn on ${L.sendsAudio} first.`, voice: (L) => `Turn on ${L.voice.title} first.` },
@@ -2455,9 +2461,16 @@ const COPY_V2 = {
     notCastable: 'The device at this address may not support casting.', notCastableHow: 'Make sure the phone is connected to the car’s hotspot, or use Connect Manually.',
     audioFooter: 'When off, casting sends no audio. The phone keeps playing its own sound, including Siri and calls, over the car’s Bluetooth when connected. When casting starts, the car is asked to switch to Bluetooth audio so the steering wheel’s track buttons can be used. Changes take effect on the next cast.',
     audioPending: 'This cast continues with the setting it started with.',
-    location: {
-      title: 'Use Location While Casting',
-      footer: 'During a long call the system may pause CastLink in the background, which stops the cast picture; when on, CastLink uses location while casting so that it can keep running during calls, shows the location indicator in the status bar, and never reads or stores the location. For a cast started in the background, this takes effect only after CastLink has been opened once during that cast; changes take effect on the next cast.',
+    callKeepAlive: {
+      title: 'Keep Running During Calls',
+      options: { silence: 'Play Silent Audio', location: 'Use Location', off: 'Off' },
+      why: 'During a long call the system may pause CastLink in the background, which stops the cast picture.',
+      what: {
+        silence: 'During calls, Play Silent Audio keeps playing the silent audio that keeps CastLink running in the background. If call audio sounds wrong or the picture still stops, try Use Location instead.',
+        location: 'Use Location uses location while casting, shows the location indicator in the status bar, and never reads or stores the location. For a cast started in the background, it takes effect only after CastLink has been opened once during that cast.',
+        off: 'Off does nothing about this: the picture stops during a long call and comes back after the call ends.',
+      },
+      tail: 'Changes take effect on the next cast.',
       access: { undetermined: 'Location access hasn’t been allowed yet, so this has no effect.', denied: 'Location access is off, so this has no effect. Allow location for CastLink in Settings.' },
       allow: 'Allow Location Access',
     },
@@ -2720,8 +2733,8 @@ const ICON = {
   reconnect: () => svg('<path d="M4.5 12a7.5 7.5 0 0 1 12.8-5.3M19.5 12a7.5 7.5 0 0 1-12.8 5.3"/><path d="M17.6 3.2v3.9h-3.9M6.4 20.8v-3.9h3.9"/>', { sw: 1.8 }),
   // = SF Symbols 的 phone.fill（设置里「通话和 Siri 使用车机」那一行）
   phoneCall: () => svg('<path d="M6.6 3.8 9 3.4l1.7 4.2-1.9 1.5a11 11 0 0 0 6.1 6.1l1.5-1.9 4.2 1.7-.4 2.4a2.6 2.6 0 0 1-2.6 2.2C10.3 19.6 4.4 13.7 4.4 6.4a2.6 2.6 0 0 1 2.2-2.6Z" style="fill:currentColor"/>', { sw: 1.4 }),
-  // = SF Symbols location.fill：设置里「投屏期间使用定位」那一行
-  location: () => svg('<path d="M20 4 3.5 11.2l7.2 2.1 2.1 7.2L20 4Z" style="fill:currentColor"/>', { sw: 1.6 }),
+  // = SF Symbols phone.circle.fill：设置里「通话期间保持运行」那一行（一个实心圆，里面镂出电话）
+  phoneCircle: () => svg('<path fill-rule="evenodd" d="M12 2.6a9.4 9.4 0 1 0 0 18.8 9.4 9.4 0 0 0 0-18.8ZM9.1 7.2l1.4-.2 1 2.5-1.1.9a6.5 6.5 0 0 0 3.6 3.6l.9-1.1 2.5 1-.2 1.4a1.5 1.5 0 0 1-1.5 1.3c-4.3 0-7.8-3.5-7.8-7.8a1.5 1.5 0 0 1 1.2-1.6Z" style="fill:currentColor;stroke:none"/>', { sw: 0 }),
   mic: () => svg('<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21M8.5 21h7"/><path d="M4 4l16 16"/>', { sw: 1.8 }),
 };
 const SB = {
@@ -3042,8 +3055,9 @@ const defaultWorld = () => ({
   // 带着蓝牙）。认得出时车机表里亮的是它自己那一行；认不出（没经蓝牙连成过）时算在上次用的那一台名下
   bt: 'unknown', bleCar: null, bleNamed: true, bleKnown: false, blePairs: false, bleOutcome: 'ok',
   // 这个 App 的定位权限（= LocationAccess）：'undetermined' 没问过 / 'whenInUse' 使用 App 期间 / 'denied' 不许用 / 'always' 始终。
-  // 只有设置里的「投屏期间使用定位」用它：开着而没权限（没问过、不许用）时那一项不生效，那一组要说出来。那一项默认
-  // 开着，头一次开投时系统会问；原型里弹不出系统的询问，平常就当成已经给过「使用 App 期间」，没问过、不许用的两种用预设看
+  // 只有设置里「通话期间保持运行」的「使用定位」那一档用它：选着它而没权限（没问过、不许用）时那一档不生效，那一组要
+  // 说出来。真机上选它的那一下系统会问；原型里弹不出系统的询问，平常就当成已经给过「使用 App 期间」，没问过、不许用的
+  // 两种用预设看
   location: 'whenInUse',
   // carNowhere：车机这一回哪里都没露面（人不在车旁边、车机没开）——带着存着的热点请系统去连，等满时限也连不上，蓝牙里也听不到
   carNowhere: false,
@@ -3060,14 +3074,14 @@ const defaultWorld = () => ({
     family: { key: 'family', sink: 'easyconn.reverse', name: '家里的车', identity: 'HU-0002', host: '192.168.43.90', port: 10930, online: false, behavior: 'ok', size: [1920, 720] },
   },
 });
-// = CastSettings 的默认值（帧率上限默认 60）
-const defaultSettings = () => ({ resolution: 'automatic', maxFrameRate: 60, preferredSource: null, sendsAudio: true, interfaceSize: null, showsPreview: true, locationWhileCasting: true, reconnectsAfterResume: true, voiceThroughCar: true, experiments: {} });
+// = CastSettings 的默认值（帧率上限默认 60；「通话期间保持运行」默认「播放静音」）
+const defaultSettings = () => ({ resolution: 'automatic', maxFrameRate: 60, preferredSource: null, sendsAudio: true, interfaceSize: null, showsPreview: true, callKeepAlive: 'silence', reconnectsAfterResume: true, voiceThroughCar: true, experiments: {} });
 /// = Experiments.all（Sources/AppCore/Experiments.swift）：做完了、真机还没验过的功能，一项一个开关或者几档里选一档。
 /// 次序照表；用户没拨过的是默认（开关关着，标了 defaultOn 的那一项开着；几选一是头一档），存档里只记和默认不一样的（= ExperimentChoices）
 const EXPERIMENTS = [
   { id: 'videoBackpressure', effect: 'nextCast' }, { id: 'quietWhenSilent', effect: 'nextCast' }, { id: 'cornerMasks', effect: 'nextCast' },
   { id: 'audioFeedbackV2', effect: 'nextCast' }, { id: 'ignoreActivation', effect: 'nextCast', defaultOn: true },
-  { id: 'carBluetoothAddress', effect: 'nextCast' }, { id: 'silenceThroughCalls', effect: 'nextCast' },
+  { id: 'carBluetoothAddress', effect: 'nextCast' },
   { id: 'wifiChannel', effect: 'nextCast', choices: ['ch36', 'ch149', 'ch153', 'ch157', 'ch161'] },
 ];
 /// 这一个开关现在开着吗（= ExperimentChoices.isOn）：存着 on / off 的照存着的；没存的按默认
@@ -3094,6 +3108,8 @@ const AUDIO_SINKS = new Set(['easyconn.reverse', 'browser.receiver']);
 /// = CastSettings.Resolution：分辨率上限的各档，照这个先后列在设置里，最大的一档排最后；「自动」没有框（不设上限）。
 /// 只是上限：超出框的按比例缩进去，没超出的不放大
 const RESOLUTIONS = ['automatic', 'hd720', 'hd1080', 'uhd2160'];
+// = CastSettings.CallKeepAlive.allCases：「通话期间保持运行」的三档，照这个先后列，头一档是默认
+const CALL_KEEP_ALIVE = ['silence', 'location', 'off'];
 const RESOLUTION_BOX = { hd720: [1280, 720], hd1080: [1920, 1080], uhd2160: [3840, 2160] };
 const defaultUI = () => ({ tab: 'cast', castStack: [], detailFor: null, detailPeer: null, detailCar: null, settingsStack: [], menu: null, sheet: null, dialog: null, toast: null, history: [], historySession: null, dismissedFailure: null, anim: null, onboarding: null, helpSymptom: null,
   // = CastViewModel.certificateImport：最近一次选证书文件之后的情形 { chosen, problem, stored }；没在选时是空的
@@ -3875,6 +3891,8 @@ class Proto {
   updateSettings(s) {
     // 帧率上限收在 30…120（= CastSettings.maxFrameRate）：发给手机的上限最低就是 30，存更低的等于没选，屏上却照显示那个数
     s = { ...s, maxFrameRate: Math.min(120, Math.max(30, s.maxFrameRate ?? 60)) };
+    // 「通话期间保持运行」认不出的档按默认「播放静音」（= CastSettings 解码时的做法）
+    if (!CALL_KEEP_ALIVE.includes(s.callKeepAlive)) s = { ...s, callKeepAlive: CALL_KEEP_ALIVE[0] };
     // 「投屏时传输声音」对下一次投屏生效：正投着的这一次不动（= CastController.audioSettingChanged）。
     this.snap.settings = clone(s); this.store.settings = clone(s);
     this.snap.selectedSource = this.pickSource(s);
@@ -4513,6 +4531,9 @@ class Proto {
       case 'close-menu': ui.menu = null; break;
       case 'fps': this.updateSettings({ ...s.settings, maxFrameRate: Number(data.id) }); ui.menu = null; break;
       case 'res': this.updateSettings({ ...s.settings, resolution: data.id }); ui.menu = null; break;
+      // 「通话期间保持运行」（= CastViewModel.setCallKeepAlive）：对下一次投屏生效。真机上选「使用定位」的那一下弹系统的定位
+      // 权限询问；原型里弹不出来，权限留在原样（没问过的那一组跟着说「尚未允许」、给按钮）
+      case 'callKeepAlive': this.updateSettings({ ...s.settings, callKeepAlive: data.id }); ui.menu = null; break;
       // 车机详情里的「自动连接」开关（= CastViewModel.setCarAutoConnect）
       case 'toggle-car-auto': this.setCarAutoConnect(!this.autoConnects(data.id), data.id); break;
       // 车机详情最下面的「删除此车机」：先问一句（和「移除 MFi 证书」「清空诊断信息」那两个确认框一个样子）；确认了整组删掉、
@@ -4542,14 +4563,11 @@ class Proto {
         break;
       }
       case 'toggle-audio': this.updateSettings({ ...s.settings, sendsAudio: !s.settings.sendsAudio }); break;
-      // 「投屏期间使用定位」（= CastViewModel.setLocationWhileCasting）：对下一次投屏生效。真机上开的那一下弹系统的定位权限
-      // 询问；原型里弹不出来，权限留在原样（没问过的那一组跟着说「尚未允许」、给按钮）
-      case 'toggle-location': this.updateSettings({ ...s.settings, locationWhileCasting: !s.settings.locationWhileCasting }); break;
       // 「恢复后重新连接」（= CastViewModel.setReconnectsAfterResume）：对下一次投屏生效；「投屏时传输声音」关着时拨不动
       case 'toggle-reconnect': if (s.settings.sendsAudio) this.updateSettings({ ...s.settings, reconnectsAfterResume: s.settings.reconnectsAfterResume === false }); break;
       // 「通话和 Siri 使用车机」（= CastViewModel.setVoiceThroughCar）：对下一次投屏生效；「投屏时传输声音」关着时拨不动
       case 'toggle-voice': if (s.settings.sendsAudio) this.updateSettings({ ...s.settings, voiceThroughCar: s.settings.voiceThroughCar === false }); break;
-      // 那一组里的按钮（= LocationSettingRow.Action）。真机上一个弹系统的定位权限询问，一个去系统设置里这个 App 的那一页；
+      // 那一组里的按钮（= CallKeepAliveSettingRow.Action）。真机上一个弹系统的定位权限询问，一个去系统设置里这个 App 的那一页；
       // 原型里都当成用户给了「使用 App 期间」
       case 'request-location': case 'open-settings-location': this.world.location = 'whenInUse'; break;
       // 预览那一块：占位 → 显示 → 暂停 → 显示
@@ -4887,12 +4905,12 @@ class Proto {
       case 'cars-new-while-casting': stream(10); this.ui.castStack = []; this.setCarOnline('family', true); this.advance(800); break;
       case 'settings-audio-off': stream(3); this.stopCasting(); this.updateSettings({ ...this.snap.settings, sendsAudio: false }); this.ui.tab = 'settings'; break;
       case 'settings': stream(3); this.stopCasting(); this.ui.tab = 'settings'; break;
-      // 设置里「投屏期间使用定位」开着（默认）而没有定位权限：settings-location-on 还没问过（按钮是「允许使用定位」），
+      // 设置里「通话期间保持运行」选着「使用定位」而没有定位权限：settings-location-on 还没问过（按钮是「允许使用定位」），
       // settings-location-denied 不许用（按钮是「前往设置」）
       case 'settings-location-on': case 'settings-location-denied':
         stream(3); this.stopCasting();
         w.location = name === 'settings-location-denied' ? 'denied' : 'undetermined';
-        this.updateSettings({ ...this.snap.settings, locationWhileCasting: true }); this.ui.tab = 'settings'; break;
+        this.updateSettings({ ...this.snap.settings, callKeepAlive: 'location' }); this.ui.tab = 'settings'; this.ui.reveal = 'call-keepalive-group'; break;
       case 'car-away': stream(5); this.setCarAway(true); this.ui.castStack = ['session']; break;
       // 屏幕 DPI：每台接收端一项，默认自动。车机的像素是出过画面时记下的（= ReceiverMemory）：
       // 我的车 1904×672（自动 135）；车机浏览器 1920×1080（自动 202）；「没投过」那一种不记
@@ -4908,6 +4926,8 @@ class Proto {
       // 后一种里我的车照真车机要 60 帧（别的预设里虚拟车机要 30）
       case 'fps-menu': stream(3); this.stopCasting(); this.ui.tab = 'settings'; this.ui.menu = 'fps'; break;
       case 'res-menu': stream(3); this.stopCasting(); this.ui.tab = 'settings'; this.ui.menu = 'res'; break;
+      // 那一行在设置页下半截：先把那一组滚到看得见的地方，菜单才摆得进屏里
+      case 'keepalive-menu': stream(3); this.stopCasting(); this.ui.tab = 'settings'; this.ui.reveal = 'call-keepalive-group'; this.ui.menu = 'callKeepAlive'; break;
       case 'fps-car': this.world.cars.headunit.fps = 60; stream(14); this.ui.castStack = ['session']; break;
       // 投屏画面预览：投屏后可开启小图，关闭小图时仍可进入全屏。
       case 'preview-home': stream(14); this.ui.castStack = []; break;
@@ -5182,14 +5202,17 @@ function audioSettingB(app) {
   const active = app.snap.session && app.active ? !!app.active.carriesAudio : null;
   return { pending: active != null && active !== app.snap.settings.sendsAudio };
 }
-/// = CastPresentation.locationSetting(_ settings:access:)：「投屏期间使用定位」对下一次投屏生效。开着而没有定位权限
-/// （app.world.location 是没问过、不许用）时这一项不生效：多一句提醒 warning 和去处 action——没问过的去问
-/// （request-location），不许用的去系统设置（open-settings-location）。关着的、有权限的、不知道权限（null）的照平常画
-function locationSettingB(app, L) {
-  const on = !!app.snap.settings.locationWhileCasting, access = app.world?.location ?? null;
-  const warning = on && access != null ? L.location.access[access] ?? null : null;
-  return { on, warning,
-    action: warning ? (access === 'undetermined' ? { act: 'request-location', title: L.location.allow } : { act: 'open-settings-location', title: L.openSettings }) : null };
+/// = CastPresentation.callKeepAliveSetting(_ settings:access:)：「通话期间保持运行」对下一次投屏生效，三档里选一档；页脚
+/// 说的是选着的那一档。选着「使用定位」而没有定位权限（app.world.location 是没问过、不许用）时这一档不生效：多一句提醒
+/// warning 和去处 action——没问过的去问（request-location），不许用的去系统设置（open-settings-location）。别的两档
+/// 用不着定位，有权限的、不知道权限（null）的也照平常画
+function callKeepAliveSettingB(app, L, lang) {
+  const C = L.callKeepAlive, stored = app.snap.settings.callKeepAlive, access = app.world?.location ?? null;
+  const selected = CALL_KEEP_ALIVE.includes(stored) ? stored : CALL_KEEP_ALIVE[0];
+  const warning = selected === 'location' && access != null ? C.access[access] ?? null : null;
+  return { selected, label: C.options[selected], warning,
+    footer: [C.why, C.what[selected], C.tail].join(lang === 'zh' ? '' : ' '),
+    action: warning ? (access === 'undetermined' ? { act: 'request-location', title: C.allow } : { act: 'open-settings-location', title: L.openSettings }) : null };
 }
 /// = CastPresentation.reconnectSetting(_ snapshot:)：「恢复后重新连接」对下一次投屏生效。「投屏时传输声音」关着时用不上
 /// （声音不经投屏走，没有恢复后声音断续这回事）：置灰，开关照存着的值画，页脚换成原因
@@ -5228,12 +5251,13 @@ function settingsPageV2(app, L, lang) {
   h += group(null, `<div class="row has-tile${voice.enabled ? '' : ' experiment-off'}"><span class="tile" style="--tile:var(--red)">${ICON.phoneCall()}</span><span class="rt"><span class="t one">${esc(L.voice.title)}</span></span>` +
     `<button class="switch ${voice.on ? 'on' : ''}" role="switch" aria-checked="${voice.on}" aria-label="${esc(L.voice.title)}" data-act="toggle-voice"${voice.enabled ? '' : ' disabled'}><i></i></button></div>`,
     esc(voice.footer), 'voice-setting-group');
-  // = SettingsView.locationSection：一个开关；开着而没有定位权限时开关下面多一个按钮（去问权限 / 去系统设置），页脚上面
-  // 多一句提醒的颜色的话
-  const loc = locationSettingB(app, L);
-  h += group(null, switchRow('var(--tint)', ICON.location(), L.location.title, loc.on, 'toggle-location') +
-    (loc.action ? row({ act: loc.action.act, title: `<span class="tint">${esc(loc.action.title)}</span>`, cls: 'location-action' }) : ''),
-    (loc.warning ? `<span class="warn-text">${esc(loc.warning)}</span>` : '') + esc(L.location.footer), 'location-setting-group');
+  // = SettingsView.callKeepAliveSection：一行下拉，和「画面」那两行一样就地弹出来选（Picker 的 .menu 样式），行右边是选着的
+  // 那一档；选着「使用定位」而没有定位权限时那一行下面多一个按钮（去问权限 / 去系统设置），页脚上面多一句提醒的颜色的话。
+  // 标题一行放不下（英文）就折行，不截断
+  const keep = callKeepAliveSettingB(app, L, lang);
+  h += group(null, row({ act: 'open-menu', data: { id: 'callKeepAlive' }, tile: 'var(--tint)', icon: ICON.phoneCircle(), title: esc(L.callKeepAlive.title), trail: `${esc(keep.label)}${ICON.upDown()}`, cls: 'menu-row', one: false }) +
+    (keep.action ? row({ act: keep.action.act, title: `<span class="tint">${esc(keep.action.title)}</span>`, cls: 'location-action' }) : ''),
+    (keep.warning ? `<span class="warn-text">${esc(keep.warning)}</span>` : '') + esc(keep.footer), 'call-keepalive-group');
   // = SettingsView.backgroundSections 里的第二组：一个开关、一句页脚；置灰时标题和开关都淡下去、拨不动
   const rec = reconnectSettingB(app, L);
   h += group(null, `<div class="row has-tile${rec.enabled ? '' : ' experiment-off'}"><span class="tile" style="--tile:var(--tint)">${ICON.reconnect()}</span><span class="rt"><span class="t one">${esc(L.reconnect.title)}</span></span>` +
@@ -6944,7 +6968,8 @@ function renderMain(app, lang) {
   const html = statusBar(app) + navHTML(page) + `<div class="content ${ui.anim ?? ''}${page.wide ? ' wide-home' : ''}" data-route="${ui.tab}:${route ?? 'root'}">${page.body}</div>` + tabBarHTML(ui.tab, L) + menu;
   return html;
 }
-/// 设置 ›「画面」里就地弹出来的那两个菜单（= SettingsView.videoSection 里那两个 Picker 的几档）；现在的那一档左边打勾。
+/// 设置里就地弹出来的菜单：「画面」的那两个（= SettingsView.videoSection 里那两个 Picker 的几档）和「通话期间保持运行」
+/// 的那一个（= SettingsView.callKeepAliveSection）；现在的那一档左边打勾。
 /// 帧率上限（CastPresentation.frameRateOptions）：30 / 60，存着的值不在里面时也列出来（只会比 30 高：更低的存不下，
 /// 见 updateSettings）；
 /// 分辨率上限（CastSettings.Resolution.allCases）：自动 / 1280 × 720 / 1920 × 1080 / 3840 × 2160
@@ -6953,6 +6978,8 @@ function menuB(app, L) {
   const menus = {
     fps: () => ({ title: L.maxFrameRate, current: st.maxFrameRate, options: [...new Set([30, 60, Math.max(30, st.maxFrameRate)])].sort((a, b) => a - b), label: (n) => L.fps(n) }),
     res: () => ({ title: L.resolutionLimit, current: st.resolution, options: RESOLUTIONS, label: (o) => L.res[o] }),
+    // = SettingsView.callKeepAliveSection 里那个 Picker 的三档
+    callKeepAlive: () => ({ title: L.callKeepAlive.title, current: CALL_KEEP_ALIVE.includes(st.callKeepAlive) ? st.callKeepAlive : CALL_KEEP_ALIVE[0], options: CALL_KEEP_ALIVE, label: (o) => L.callKeepAlive.options[o] }),
   };
   if (!menus[which]) return '';
   const { title, current, options, label } = menus[which]();
@@ -7451,6 +7478,8 @@ const OVERVIEW = [
   ]],
   ['⑤ 设置与记录', [
     ['设置', 'settings', '投屏协议、画面、声音、诊断信息、实验功能、关于；没有「连接」那一组，诊断信息里没有「投屏记录」入口'],
+    ['设置 · 通话期间保持运行的下拉', 'keepalive-menu', '一行下拉，就地弹出三档：播放静音（默认）、使用定位、关闭；页脚说的是选着的那一档'],
+    ['设置 · 使用定位 · 尚未允许', 'settings-location-on', '选着「使用定位」而还没允许定位：页脚上面多一句提醒，那一行下面多一个「允许使用定位」'],
     ['投屏记录', 'recent-casts', '从车机详情进（返回写那台车机的名字）；每一次投屏一行'],
     ['一次投屏的记录', 'cast-detail', '车载界面的步骤、投屏这一层、复制原始记录'],
     ['手动连接 · 输入校验', 'manual-error', 'cast(toHost:port:via:) 抛 .invalidPort'],

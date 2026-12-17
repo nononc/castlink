@@ -6,10 +6,10 @@ import Foundation
 import CoreLocation
 import UIKit
 
-/// 设置里的「投屏期间使用定位」（`CastSettings.locationWhileCasting`，默认开）：开着的那一遍投屏，从开投到收场一直开着
-/// 定位，系统不把后台的 App 挂起。这一遍开不开由控制器说（实际开投时带着那一刻设置里的值，经
-/// `LiveKeepAlive.castUsesLocation` 到这里的 `castBegan` / `castEnded`）；快捷指令在后台等车的那一段没有投屏，
-/// 不会来叫。
+/// 设置里的「通话期间保持运行」选着「使用定位」（`CastSettings.CallKeepAlive.location`）的那一遍投屏：从开投到
+/// 收场一直开着定位，系统不把后台的 App 挂起。这一遍开不开由控制器说（实际开投时带着那一刻设置里的值，经
+/// `LiveKeepAlive.castKeepsRunningDuringCalls` 到这里的 `castBegan` / `castEnded`）；快捷指令在后台等车的
+/// 那一段没有投屏，不会来叫。
 ///
 /// 为什么是定位：通话把保活的静音打断，系统给后台的那几十秒用完 App 就被冻住，画面跟着停。声明了「定位」后台
 /// 模式的 App 只要定位开着就不会被冻。苹果的文档里是这么写的（`developer.apple.com/documentation/corelocation/`
@@ -85,7 +85,7 @@ final class CastLocationKeepAlive: LocationAccessing {
         }
     }
 
-    /// 开投的那一刻叫（设置里这一项开着才叫）：开定位，一直开到 `castEnded`。这一刻开不成的（没权限、在后台）
+    /// 开投的那一刻叫（设置里选着「使用定位」才叫）：开定位，一直开到 `castEnded`。这一刻开不成的（没权限、在后台）
     /// 记着要开，权限给了、App 回到前台时再开。
     func castBegan() {
         DispatchQueue.main.async { [worker] in

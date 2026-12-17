@@ -66,15 +66,11 @@ final class BackgroundKeepAliveTests: XCTestCase {
         let keepAlive: BackgroundKeepAlive
         /// 设置里的开关：用例里随时拨。
         let allowed = Switch(true)
-        /// 该让着通话的时候是不是照播（实验功能「通话时继续播放静音」）：用例里随时拨，默认不照播。
-        let throughCalls = Switch(false)
 
         init() {
             let allowed = allowed
-            let throughCalls = throughCalls
             keepAlive = BackgroundKeepAlive(
-                playback: playback, clock: clock, notes: notes, isAllowed: { allowed.isOn },
-                playsThroughCalls: { throughCalls.isOn })
+                playback: playback, clock: clock, notes: notes, isAllowed: { allowed.isOn })
         }
 
         /// 记下的每一条，写成 `status=… reason=… n=…` 的样子。
@@ -501,7 +497,7 @@ final class BackgroundKeepAliveTests: XCTestCase {
     /// 旧播放器还报着「在播」也一样。
     func testAMediaResetInsideTheThroughCallGapIsRebuiltOnceTheGapIsOver() {
         let world = Rig()
-        world.throughCalls.turn(true)
+        world.keepAlive.castKeepsRunningDuringCalls(with: .silence)
         world.keepAlive.start()
         world.playback.inCall(true)
         world.playback.silence()
@@ -518,7 +514,7 @@ final class BackgroundKeepAliveTests: XCTestCase {
     /// 这一次占了）：正播着的这一次用的是旧播放器，它播完不能把「要新建」一起清掉。
     func testAPlayThatWasUnderWayWhenTheMediaServicesResetDoesNotCancelTheRebuild() {
         let world = Rig()
-        world.throughCalls.turn(true)
+        world.keepAlive.castKeepsRunningDuringCalls(with: .silence)
         world.keepAlive.start()
         world.playback.inCall(true)
         world.playback.silence()
@@ -729,13 +725,13 @@ final class BackgroundKeepAliveTests: XCTestCase {
         XCTAssertEqual(world.playback.log, ["play"])
     }
 
-    // MARK: - 通话的时候照播（实验功能「通话时继续播放静音」）
+    // MARK: - 通话的时候照播（设置里「通话期间保持运行」选着「播放静音」的那一遍投屏）
 
-    /// 来电把静音打断：开着这一项的不等「结束」，当场重新播。这一笔带 `call=1`，这次打断就算过去了——之后每
+    /// 来电把静音打断：选着「播放静音」的那一遍不等「结束」，当场重新播。这一笔带 `call=1`，这次打断就算过去了——之后每
     /// 一眼只是看一眼。
     func testPlayingThroughCallsAnInterruptionDuringACallIsReplayedAtOnce() {
         let world = Rig()
-        world.throughCalls.turn(true)
+        world.keepAlive.castKeepsRunningDuringCalls(with: .silence)
         world.keepAlive.start()
         world.playback.inCall(true)
         world.playback.silence()
@@ -751,10 +747,10 @@ final class BackgroundKeepAliveTests: XCTestCase {
         XCTAssertEqual(world.playback.log, ["play", "play"], "在播着：不再去动它")
     }
 
-    /// 不是通话的打断（语音助手、导航播报——播放那一头没说该让着）：开着这一项也照旧让着，等「结束」。
+    /// 不是通话的打断（语音助手、导航播报——播放那一头没说该让着）：选着「播放静音」也照旧让着，等「结束」。
     func testPlayingThroughCallsLeavesAnInterruptionThatIsNotACallAlone() {
         let world = Rig()
-        world.throughCalls.turn(true)
+        world.keepAlive.castKeepsRunningDuringCalls(with: .silence)
         world.keepAlive.start()
         world.playback.silence()
 
@@ -768,7 +764,7 @@ final class BackgroundKeepAliveTests: XCTestCase {
     /// 通话当中静音没在播（打断那一下没赶上、被系统又停了一次）：每 2 秒的那一眼照样重新播，不记「让着」。
     func testPlayingThroughCallsTheWatchReplaysDuringACall() {
         let world = Rig()
-        world.throughCalls.turn(true)
+        world.keepAlive.castKeepsRunningDuringCalls(with: .silence)
         world.keepAlive.start()
         world.playback.inCall(true)
         world.playback.silence()
@@ -784,7 +780,7 @@ final class BackgroundKeepAliveTests: XCTestCase {
     func testAThroughCallRevivalThatFailsIsTriedAgainOnlyEveryFiveSeconds() {
         XCTAssertEqual(BackgroundKeepAlive.throughCallReplayGap, .seconds(5))
         let world = Rig()
-        world.throughCalls.turn(true)
+        world.keepAlive.castKeepsRunningDuringCalls(with: .silence)
         world.keepAlive.start()
         world.playback.inCall(true)
         world.playback.silence()
@@ -814,7 +810,7 @@ final class BackgroundKeepAliveTests: XCTestCase {
     /// 一次地连着去激活声音会话。
     func testAThroughCallReplayThatIsStoppedAgainAtOnceIsNotRepeatedWithinFiveSeconds() {
         let world = Rig()
-        world.throughCalls.turn(true)
+        world.keepAlive.castKeepsRunningDuringCalls(with: .silence)
         world.keepAlive.start()
         world.playback.inCall(true)
         world.playback.silence()
@@ -841,7 +837,7 @@ final class BackgroundKeepAliveTests: XCTestCase {
     /// 那一下就占下的，只有一头去播。
     func testTwoThroughCallReplaysArrivingTogetherPlayOnlyOnce() {
         let world = Rig()
-        world.throughCalls.turn(true)
+        world.keepAlive.castKeepsRunningDuringCalls(with: .silence)
         world.keepAlive.start()
         world.playback.inCall(true)
         world.playback.silence()
@@ -859,7 +855,7 @@ final class BackgroundKeepAliveTests: XCTestCase {
     func testThroughCallAttemptsAreNotedTwentyTimesThenEveryTenth() {
         XCTAssertEqual(BackgroundKeepAlive.throughCallNotesKept, 20)
         let world = Rig()
-        world.throughCalls.turn(true)
+        world.keepAlive.castKeepsRunningDuringCalls(with: .silence)
         world.keepAlive.start()
         world.playback.inCall(true)
         world.playback.silence()
@@ -885,7 +881,7 @@ final class BackgroundKeepAliveTests: XCTestCase {
     /// 额度按一次保活数：停了再开，又从头逐条记。
     func testTheThroughCallNoteBudgetStartsOverWithEachRun() {
         let world = Rig()
-        world.throughCalls.turn(true)
+        world.keepAlive.castKeepsRunningDuringCalls(with: .silence)
         world.keepAlive.start()
         world.playback.inCall(true)
         world.playback.silence()
@@ -911,10 +907,10 @@ final class BackgroundKeepAliveTests: XCTestCase {
             ])
     }
 
-    /// 通话当中声音的去向进出蓝牙通话：开着这一项的不冷却，没在播就当场重新播。
+    /// 通话当中声音的去向进出蓝牙通话：选着「播放静音」的不冷却，没在播就当场重新播。
     func testPlayingThroughCallsAHandsFreeRouteChangeDoesNotQuietTheWatch() {
         let world = Rig()
-        world.throughCalls.turn(true)
+        world.keepAlive.castKeepsRunningDuringCalls(with: .silence)
         world.keepAlive.start()
         world.playback.inCall(true)
         world.playback.silence()
@@ -925,10 +921,11 @@ final class BackgroundKeepAliveTests: XCTestCase {
         XCTAssertEqual(world.recorded, ["status=started", "status=revived reason=route n=1 call=1"])
     }
 
-    /// 投屏开始的那一刻正在通话：开着这一项的直接播，不记「让着」；这一笔也带 `call=1`。
+    /// 保活开的那一刻正在通话、而且已经知道这一遍选着「播放静音」（投屏当中进后台补开的那几次）：直接播，
+    /// 不记「让着」；这一笔也带 `call=1`。
     func testPlayingThroughCallsACastStartingDuringACallPlays() async {
         let world = Rig()
-        world.throughCalls.turn(true)
+        world.keepAlive.castKeepsRunningDuringCalls(with: .silence)
         world.playback.inCall(true)
 
         await world.keepAlive.castWillStart()
@@ -937,10 +934,10 @@ final class BackgroundKeepAliveTests: XCTestCase {
         XCTAssertEqual(world.recorded, ["status=started call=1"])
     }
 
-    /// 投屏开始的那一刻正在通话、系统不让播：记 `failed call=1`，照样算开着；也从这一下起隔 5 秒才再试。
+    /// 同上而系统不让播：记 `failed call=1`，照样算开着；也从这一下起隔 5 秒才再试。
     func testACastStartingDuringACallThatTheSystemRefusesIsRetriedAfterFiveSeconds() async {
         let world = Rig()
-        world.throughCalls.turn(true)
+        world.keepAlive.castKeepsRunningDuringCalls(with: .silence)
         world.playback.inCall(true)
         world.playback.refuse(true)
 
@@ -955,10 +952,10 @@ final class BackgroundKeepAliveTests: XCTestCase {
         XCTAssertEqual(world.recorded, ["status=failed call=1", "status=revived reason=watchdog n=1 call=1"])
     }
 
-    /// 通话当中 App 进了后台、静音没在播：开着这一项的当场重新播，答「保着」。
+    /// 通话当中 App 进了后台、静音没在播：选着「播放静音」的当场重新播，答「保着」。
     func testPlayingThroughCallsEnteringTheBackgroundDuringACallReplays() async {
         let world = Rig()
-        world.throughCalls.turn(true)
+        world.keepAlive.castKeepsRunningDuringCalls(with: .silence)
         world.keepAlive.start()
         world.playback.inCall(true)
         world.playback.silence()
@@ -970,17 +967,53 @@ final class BackgroundKeepAliveTests: XCTestCase {
         XCTAssertEqual(world.recorded, ["status=started", "status=revived reason=background n=1 call=1"])
     }
 
-    /// 这一项每到要判断的时候现问：通话当中关掉，下一眼起照旧让着。
-    func testTurningPlayingThroughCallsOffDuringACallGoesBackToYielding() {
+    /// 一遍投屏照实际的先后：保活先开（那一刻还不知道这一遍选的哪一档），控制器随后才说选着「播放静音」。
+    /// 开的那一刻正在通话的先让着，说了之后的头一眼就播起来。
+    func testACastThatStartsDuringACallYieldsUntilItIsToldToPlayThroughThenPlays() async {
         let world = Rig()
-        world.throughCalls.turn(true)
+        world.playback.inCall(true)
+
+        await world.keepAlive.castWillStart()
+        XCTAssertEqual(world.playback.log, [], "还不知道选的哪一档：照旧让着")
+        world.keepAlive.castKeepsRunningDuringCalls(with: .silence)
+        world.clock.advance(by: .seconds(2))
+
+        XCTAssertEqual(world.playback.log, ["play"])
+        XCTAssertEqual(
+            world.recorded, ["status=held reason=call", "status=revived reason=watchdog n=1 call=1"])
+    }
+
+    /// 选着「使用定位」或者「关闭」的那一遍：静音照旧让着通话——定位那一档靠的是定位，不是静音。
+    func testOnlyPlaySilentAudioPlaysThroughCalls() {
+        for choice in [CastSettings.CallKeepAlive.location, .off] {
+            let world = Rig()
+            world.keepAlive.castKeepsRunningDuringCalls(with: choice)
+            world.keepAlive.start()
+            world.playback.inCall(true)
+            world.playback.silence()
+
+            world.keepAlive.disturbed(.interruptionBegan)
+            world.clock.advance(by: .seconds(20))
+
+            XCTAssertEqual(world.playback.log, ["play"], "\(choice)：通话中不去播")
+            XCTAssertEqual(
+                world.recorded,
+                ["status=started", "status=held reason=interruption", "status=held reason=call"],
+                "\(choice)")
+        }
+    }
+
+    /// 控制器说了「关闭」（那一遍投屏收场；快捷指令在后台等车的那一段没投上就收了）：从下一眼起照旧让着。
+    func testAfterTheCastIsOverCallsAreYieldedToAgain() {
+        let world = Rig()
+        world.keepAlive.castKeepsRunningDuringCalls(with: .silence)
         world.keepAlive.start()
         world.playback.inCall(true)
         world.playback.silence()
         world.clock.advance(by: .seconds(2))
         XCTAssertEqual(world.playback.log, ["play", "play"])
 
-        world.throughCalls.turn(false)
+        world.keepAlive.castKeepsRunningDuringCalls(with: .off)
         world.playback.silence()
         world.clock.advance(by: .seconds(10))
 

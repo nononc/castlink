@@ -146,8 +146,8 @@ public final class CastViewModel: ObservableObject {
     @Published public private(set) var bluetoothAvailability: BluetoothAvailability?
     /// 定位权限这一头：问现在是哪一种、去问权限。组合根没接这件事（演示、预览、别的平台）时为 nil。
     public let locationAccessSource: (any LocationAccessing)?
-    /// 这个 App 的定位权限此刻是哪一种；没接、还没听到头一次的为 nil。只有设置里的「投屏期间使用定位」用它：
-    /// 开着而没有定位权限时，那一组说得出这一项这会儿不生效。
+    /// 这个 App 的定位权限此刻是哪一种；没接、还没听到头一次的为 nil。只有设置里「通话期间保持运行」的「使用
+    /// 定位」那一档用它：选着而没有定位权限时，那一组说得出这一档这会儿不生效。
     @Published public private(set) var locationAccess: LocationAccess?
     /// 最近一次听到时车机广播里的名字：点了之后那一组的名字不换（办着、没成的情形里不带名字）。
     public private(set) var bluetoothCarName: String?
@@ -1155,13 +1155,13 @@ public final class CastViewModel: ObservableObject {
         changeSettings { $0.experiments.choose(id, option) }
     }
 
-    /// 「投屏期间使用定位」：对下一次投屏生效。
+    /// 「通话期间保持运行」：对下一次投屏生效。
     ///
-    /// 开的那一下当场去问定位权限：人正在这一页上、知道为什么问；等到下一次开投再问的话，可能是在后台开的投，
-    /// 系统不弹窗。已经有答案的不会再弹。
-    public func setLocationWhileCasting(_ on: Bool) {
-        changeSettings { $0.locationWhileCasting = on }
-        if on { locationAccessSource?.request() }
+    /// 选「使用定位」的那一下当场去问定位权限：人正在这一页上、知道为什么问；等到下一次开投再问的话，可能是在
+    /// 后台开的投，系统不弹窗。已经有答案的不会再弹。别的两档用不着定位，不问。
+    public func setCallKeepAlive(_ choice: CastSettings.CallKeepAlive) {
+        changeSettings { $0.callKeepAlive = choice }
+        if choice == .location { locationAccessSource?.request() }
     }
 
     /// 「恢复后重新连接」：对下一次投屏生效。
@@ -1174,7 +1174,7 @@ public final class CastViewModel: ObservableObject {
         changeSettings { $0.voiceThroughCar = on }
     }
 
-    /// 「投屏期间使用定位」开着、还没问过定位权限时那一组里的按钮：去问（系统的弹窗）。
+    /// 「通话期间保持运行」选着「使用定位」、还没问过定位权限时那一组里的按钮：去问（系统的弹窗）。
     public func requestLocationAccess() {
         locationAccessSource?.request()
     }

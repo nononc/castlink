@@ -1,7 +1,7 @@
 import CastLinkPorts
 import Foundation
 
-/// 「投屏期间使用定位」（`CastSettings.locationWhileCasting`）开着的那一遍投屏：这一刻开不开得了定位。
+/// 「通话期间保持运行」选着「使用定位」（`CastSettings.CallKeepAlive.location`）的那一遍投屏：这一刻开不开得了定位。
 ///
 /// 真去开定位的那一头在 App 里（只在苹果平台上编），开之前照这里问一句；没开成的原因记进诊断
 /// （`app.keepalive.location state=skipped reason=…`）。
@@ -35,7 +35,7 @@ public enum CastLocationStart: Equatable, Sendable {
     }
 }
 
-/// 「投屏期间使用定位」的定位权限几时去问（系统的弹窗）。真去问的那一头在 App 里（只在苹果平台上编），问之前
+/// 「通话期间保持运行」里「使用定位」那一档的定位权限几时去问（系统的弹窗）。真去问的那一头在 App 里（只在苹果平台上编），问之前
 /// 照这里问一句。
 ///
 /// 规矩：
@@ -49,9 +49,9 @@ public enum CastLocationStart: Equatable, Sendable {
 public struct CastLocationAsking: Equatable, Sendable {
     /// 谁要问。
     public enum Asker: Hashable, Sendable {
-        /// 用户在设置里点出来的（打开开关、点「允许使用定位」）。
+        /// 用户在设置里点出来的（选了「使用定位」、点「允许使用定位」）。
         case user
-        /// 开着这一项的一遍投屏开始了。
+        /// 选着「使用定位」的一遍投屏开始了。
         case cast
     }
 

@@ -82,29 +82,28 @@ final class DiagnosticsTests: XCTestCase {
         XCTAssertNil(try JSONDecoder().decode(DiagnosticsRecord.Settings.self, from: minimal).sendsAudio)
     }
 
-    /// 「投屏期间使用定位」也对下一次投屏生效：设置那一条带着它，拨了再记一次——读诊断的人看得出哪一遍开投时
-    /// 它是开着的（那一遍另有 `app.keepalive.location` 的几笔）。老记录里没有这一项，照读。
-    func testTheSettingsRecordSaysWhetherLocationIsUsedWhileCasting() async throws {
+    /// 「通话期间保持运行」也对下一次投屏生效：设置那一条带着选的那一档，改了再记一次——读诊断的人看得出哪一遍
+    /// 开投时选着哪一档。老记录里没有这一项（那时是开关「投屏期间使用定位」），照读。
+    func testTheSettingsRecordSaysWhichCallKeepAliveIsChosen() async throws {
         let world = try await DemoWorld.freeze(at: .carNearby)
         let store = InMemoryDiagnosticsStore()
         let recorder = DiagnosticsRecorder(store: store, now: Ticks().now)
-        func location() -> [Bool?] {
-            store.records().filter { $0.kind == .settings }.map { $0.settings?.locationWhileCasting }
+        func chosen() -> [String?] {
+            store.records().filter { $0.kind == .settings }.map { $0.settings?.callKeepAlive }
         }
 
         recorder.record(await world.controller.snapshot)
-        XCTAssertEqual(location(), [true], "默认开着")
+        XCTAssertEqual(chosen(), ["silence"], "默认「播放静音」")
         var settings = await world.controller.snapshot.settings
-        settings.locationWhileCasting = false
+        settings.callKeepAlive = .location
         await world.controller.updateSettings(settings)
         recorder.record(await world.controller.snapshot)
-        XCTAssertEqual(location(), [true, false], "拨关：再记一条")
+        XCTAssertEqual(chosen(), ["silence", "location"], "改了：再记一条")
         recorder.record(await world.controller.snapshot)
-        XCTAssertEqual(location(), [true, false], "没变就不记")
+        XCTAssertEqual(chosen(), ["silence", "location"], "没变就不记")
 
-        let minimal = Data(#"{"maxFrameRate":60,"resolution":"automatic"}"#.utf8)
-        XCTAssertNil(
-            try JSONDecoder().decode(DiagnosticsRecord.Settings.self, from: minimal).locationWhileCasting)
+        let old = Data(#"{"maxFrameRate":60,"resolution":"automatic","locationWhileCasting":true}"#.utf8)
+        XCTAssertNil(try JSONDecoder().decode(DiagnosticsRecord.Settings.self, from: old).callKeepAlive)
     }
 
     /// 「恢复后重新连接」同样：设置那一条带着它，拨了再记一次。哪一遍真照它配了，看那一遍

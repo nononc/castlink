@@ -15,14 +15,16 @@ final class ShortcutKeepAliveProbeTests: XCTestCase {
         private let lock = NSLock()
         private var entries: [String] = []
         private var observedCasts: [Int?] = []
-        private var locations: [Bool] = []
+        private var choices: [CastSettings.CallKeepAlive] = []
         private var alive = true
 
         var calls: [String] { lock.withLock { entries } }
         var audioScopes: [Int?] { lock.withLock { observedCasts } }
         func observeAudio(forCast number: Int?) { lock.withLock { observedCasts.append(number) } }
-        var locationScopes: [Bool] { lock.withLock { locations } }
-        func castUsesLocation(_ uses: Bool) { lock.withLock { locations.append(uses) } }
+        var callKeepAliveScopes: [CastSettings.CallKeepAlive] { lock.withLock { choices } }
+        func castKeepsRunningDuringCalls(with choice: CastSettings.CallKeepAlive) {
+            lock.withLock { choices.append(choice) }
+        }
         func answer(_ alive: Bool) { lock.withLock { self.alive = alive } }
 
         func castWillStart() async { lock.withLock { entries.append("willStart") } }
@@ -114,24 +116,65 @@ final class ShortcutKeepAliveProbeTests: XCTestCase {
         XCTAssertNil(session)
     }
 
-    /// 设置里「投屏期间使用定位」开着：定位只跟着真正的投屏——那一遍开投时报「要」、收场时报「不要」。后台等车的
-    /// 那 120 秒只有保活、没有投屏（保活照样点着），不报：不然车机一直没出现，也白开两分钟定位。
+    /// 设置里「通话期间保持运行」选着「使用定位」：定位只跟着真正的投屏——那一遍开投时报「使用定位」、收场时报
+    /// 「关闭」。后台等车的那 120 秒只有保活、没有投屏（保活照样点着），从头到尾不报「使用定位」：不然车机一直
+    /// 没出现，也白开两分钟定位。那一段点起来、收掉时报的都是「关闭」。
     func testLocationBelongsToTheRealCastNotTheShortcutProbe() async throws {
         let rig = Rig()
         var settings = await rig.controller.snapshot.settings
-        settings.locationWhileCasting = true
+        settings.callKeepAlive = .location
         await rig.controller.updateSettings(settings)
         let before = try await rig.aBackgroundRunWaitingForTheCar()
-        XCTAssertEqual(rig.keepAlive.locationScopes, [true, false], "只在第一遍真正投屏的起止各报一次")
+        XCTAssertEqual(
+            rig.keepAlive.callKeepAliveScopes, [.location, .off, .off],
+            "「使用定位」只在第一遍真正投屏开头报过一次；等车的这一段点起来时报的是「关闭」")
         XCTAssertEqual(
             Array(rig.keepAlive.calls.dropFirst(before.calls)), ["willStart"], "等车的这一段保活是点着的")
         for step in 1...12 {
             try await rig.tick(expecting: before.probes + 2 + step)
         }
         try await waitUntil("等车结束") { rig.probes.last == "state=done" }
-        XCTAssertEqual(rig.keepAlive.locationScopes, [true, false], "后台等车不开定位")
+        XCTAssertEqual(rig.keepAlive.callKeepAliveScopes, [.location, .off, .off, .off], "后台等车不开定位")
         let session = await rig.controller.snapshot.session
         XCTAssertNil(session)
+    }
+
+    /// 选着「播放静音」（默认）：后台等车的那一段虽然没有投屏，静音已经在保着进程——这一段点起来时就报「播放
+    /// 静音」，通着电话上车的那一回静音也不让着，进程撑得到车机出现；这一段到点没投上，收掉时报「关闭」。
+    func testTheShortcutProbePlaysSilentAudioThroughCallsWhenThatIsTheChoice() async throws {
+        let rig = Rig()
+        let before = try await rig.aBackgroundRunWaitingForTheCar()
+        XCTAssertEqual(
+            rig.keepAlive.callKeepAliveScopes, [.silence, .off, .silence],
+            "第一遍真正投屏的起止各报一次；等车的这一段点起来时再报「播放静音」")
+        XCTAssertEqual(
+            Array(rig.keepAlive.calls.dropFirst(before.calls)), ["willStart"], "等车的这一段保活是点着的")
+        for step in 1...12 {
+            try await rig.tick(expecting: before.probes + 2 + step)
+        }
+        try await waitUntil("等车结束") { rig.probes.last == "state=done" }
+        XCTAssertEqual(
+            rig.keepAlive.callKeepAliveScopes, [.silence, .off, .silence, .off], "到点没投上：撤掉")
+    }
+
+    /// 等车的那一段还没投上、人点了停止：这一段当场收掉，说过的「播放静音」一并撤掉。
+    func testStoppingBeforeTheCarAppearsTakesTheProbesChoiceBack() async throws {
+        let rig = Rig()
+        _ = try await rig.aBackgroundRunWaitingForTheCar()
+        XCTAssertEqual(rig.keepAlive.callKeepAliveScopes, [.silence, .off, .silence])
+        await rig.controller.stopCasting()
+        XCTAssertEqual(rig.probes.last, "state=released")
+        XCTAssertEqual(rig.keepAlive.callKeepAliveScopes, [.silence, .off, .silence, .off])
+    }
+
+    /// 选着「关闭」：等车的那一段报的也是「关闭」，静音照旧让着通话。
+    func testWithTheSettingOffTheShortcutProbeYieldsToCalls() async throws {
+        let rig = Rig()
+        var settings = await rig.controller.snapshot.settings
+        settings.callKeepAlive = .off
+        await rig.controller.updateSettings(settings)
+        _ = try await rig.aBackgroundRunWaitingForTheCar()
+        XCTAssertEqual(rig.keepAlive.callKeepAliveScopes, [.off, .off, .off])
     }
 
     /// 「在后台开始投屏」先把保活点起来（`shortcut.probe` 那一串照记）：经蓝牙向车机要热点的那

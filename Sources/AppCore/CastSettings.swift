@@ -29,6 +29,19 @@ public struct CastSettings: Sendable, Equatable, Codable {
         }
     }
 
+    /// 「通话期间保持运行」选的哪一档：通话把保活用的静音打断，通话一长系统就把后台的 App 挂起，画面跟着停；
+    /// 这一项定这一遍投屏靠哪一样不被挂起。各档照声明的先后列在设置里。
+    public enum CallKeepAlive: String, Sendable, Codable, CaseIterable {
+        /// 「播放静音」（默认）：通话期间保活的静音照播，不让着通话（`BackgroundKeepAlive` 的「通话的时候照播」）。
+        /// 不用定位权限，在后台开始的投屏也管用。
+        case silence
+        /// 「使用定位」：从开投到收场一直开着定位（位置本身不读不记）——声明了「定位」后台模式的 App 在定位开着
+        /// 的时候系统不挂起它。静音照旧让着通话。
+        case location
+        /// 「关闭」：两样都不做。通话一长 App 被挂起，等通话结束再恢复。
+        case off
+    }
+
     /// 帧率上限的最低档与常用选项（帧每秒）。发给手机的上限在协议层最低钳在 30，
     /// 低于 30 的档位不会生效，因此不再提供 15 / 24 两档；旧存档里低于 30 的值按最低档读出。
     public static let minimumFrameRate = 30
@@ -57,19 +70,19 @@ public struct CastSettings: Sendable, Equatable, Codable {
     /// 「首页显示投屏画面」：投屏时首页正在投的那一台下面显示同一画面。默认开。
     /// 只管首页放不放预览，控制器不读它；预览只在看得见的时候取帧。
     public var showsPreview: Bool
-    /// 「投屏期间使用定位」。默认开。
+    /// 「通话期间保持运行」。默认「播放静音」。
     ///
-    /// 开着的那一遍投屏，从开投到收场一直开着定位（位置本身不读不记）：通话把保活用的静音打断，通话一长系统
-    /// 就把后台的 App 挂起，画面跟着停；声明了「定位」后台模式的 App 在定位开着的时候系统不挂起它。开不开是
-    /// 开投那一下定的，所以**对下一次投屏生效**：控制器在实际开投的那一刻读它（和「投屏时传输声音」同一刻），
-    /// 告诉保活这一遍要不要开着定位（`CastKeepAlive.castUsesLocation`），这一遍里不变——换布局重来的那一趟也
-    /// 照开投时的值。快捷指令在后台等车的那一段没有投屏，不开。
+    /// 选哪一档是开投那一下定的，所以**对下一次投屏生效**：控制器在实际开投的那一刻读它（和「投屏时传输声音」
+    /// 同一刻），告诉保活这一遍靠哪一样（`CastKeepAlive.castKeepsRunningDuringCalls`），这一遍里不变——换布局
+    /// 重来的那一趟也照开投时的值。快捷指令在后台等车的那一段还没有投屏：定位不开；选着「播放静音」的，那
+    /// 一段的静音同样不让着通话（照那一段点起来时的值）。
     ///
-    /// 原先是实验功能「通话期间的处理」里的一档「通话时使用定位」（电话来了才在后台开定位）：真机上四通电话
-    /// 只保住一通，那一项撤下了，换成这一个开关——开投时 App 在前台，定位在前台开起来、退到后台接着用，是
-    /// 苹果文档写明的用法（车上试过一遍：两通 50 秒、75 秒的电话都没被挂起）。存档里那一项选着什么都不带到
-    /// 这里来。
-    public var locationWhileCasting: Bool
+    /// 来历：先有实验功能「通话期间的处理」里的一档「通话时使用定位」（电话来了才在后台开定位），真机上四通电话
+    /// 只保住一通；换成设置里的开关「投屏期间使用定位」——开投时在前台把定位开起来、退到后台接着用，是苹果文档
+    /// 写明的用法，可在后台开始的投屏里保不住。再有实验功能「通话时继续播放静音」，真机上在后台开始的一遍投屏
+    /// 里一通两分多钟的电话没有被挂起。两样并成这一项，默认「播放静音」。存档里原来那个开关、那一项实验功能
+    /// 拨成什么都不带到这里来。
+    public var callKeepAlive: CallKeepAlive
     /// 「恢复后重新连接」。默认开。
     ///
     /// App 在投屏当中被系统挂起过（通话一长、上面那一项又没保住或者没开），醒来之后手机那一头送来的投屏声音
@@ -111,7 +124,7 @@ public struct CastSettings: Sendable, Equatable, Codable {
         resolution: Resolution = .automatic, maxFrameRate: Int = 60,
         preferredSource: String? = nil, sendsAudio: Bool = true, showsPreview: Bool = true,
         cornerMasks: Bool = false, preferredReceiverProtocol: String? = nil,
-        experiments: ExperimentChoices = ExperimentChoices(), locationWhileCasting: Bool = true,
+        experiments: ExperimentChoices = ExperimentChoices(), callKeepAlive: CallKeepAlive = .silence,
         reconnectsAfterResume: Bool = true, voiceThroughCar: Bool = true
     ) {
         self.resolution = resolution
@@ -120,7 +133,7 @@ public struct CastSettings: Sendable, Equatable, Codable {
         self.preferredReceiverProtocol = preferredReceiverProtocol
         self.sendsAudio = sendsAudio
         self.showsPreview = showsPreview
-        self.locationWhileCasting = locationWhileCasting
+        self.callKeepAlive = callKeepAlive
         self.reconnectsAfterResume = reconnectsAfterResume
         self.voiceThroughCar = voiceThroughCar
         self.experiments = experiments
@@ -129,7 +142,8 @@ public struct CastSettings: Sendable, Equatable, Codable {
 
     /// 读旧版本或损坏的存档时宽容处理：缺的项、认不出的值都用默认值，不让一项读不出来毁掉全部设置。
     /// 存档里有现在已经没有的项（以前全局的那一条「车载界面大小」`interfaceSize`——现在每台接收端各存各的
-    /// 「屏幕 DPI」；「声音延迟」`audioDelayMilliseconds`——存过，可从来没有哪里用它）也照读，那一项不理会。
+    /// 「屏幕 DPI」；「声音延迟」`audioDelayMilliseconds`——存过，可从来没有哪里用它；「投屏期间使用定位」
+    /// `locationWhileCasting`——并进了「通话期间保持运行」）也照读，那一项不理会。
     public init(from decoder: any Decoder) throws {
         let defaults = CastSettings()
         let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -144,8 +158,8 @@ public struct CastSettings: Sendable, Equatable, Codable {
         sendsAudio = audio ?? defaults.sendsAudio
         let preview = try? container.decodeIfPresent(Bool.self, forKey: .showsPreview)
         showsPreview = preview ?? defaults.showsPreview
-        let location = try? container.decodeIfPresent(Bool.self, forKey: .locationWhileCasting)
-        locationWhileCasting = location ?? defaults.locationWhileCasting
+        let keepAlive = try? container.decodeIfPresent(String.self, forKey: .callKeepAlive)
+        callKeepAlive = keepAlive.flatMap(CallKeepAlive.init(rawValue:)) ?? defaults.callKeepAlive
         let reconnects = try? container.decodeIfPresent(Bool.self, forKey: .reconnectsAfterResume)
         reconnectsAfterResume = reconnects ?? defaults.reconnectsAfterResume
         let voice = try? container.decodeIfPresent(Bool.self, forKey: .voiceThroughCar)

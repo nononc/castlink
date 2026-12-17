@@ -864,19 +864,50 @@ public struct CastCopy: Sendable, Equatable {
             "This cast continues with the setting it started with."
         )
     }
-    /// 设置里的「投屏期间使用定位」（`CastSettings.locationWhileCasting`）：开关上的字。
-    public var locationWhileCasting: String { pick("投屏期间使用定位", "Use Location While Casting") }
-    /// 页脚：为什么要它、开了做什么、几时不灵、几时算数。真机上验过的只有几通电话，写「以便」，不写成一定管用。状态栏上
-    /// 的定位标记要说：整个投屏期间都亮着，不说的话用户以为 App 在偷偷定位。在后台开始的投屏要说：系统只认
+    /// 设置里的「通话期间保持运行」（`CastSettings.callKeepAlive`）：那一行上的字。
+    public var callKeepAlive: String { pick("通话期间保持运行", "Keep Running During Calls") }
+    /// 那一行下拉里的三档。
+    public func callKeepAliveOption(_ choice: CastSettings.CallKeepAlive) -> String {
+        switch choice {
+        case .silence: return pick("播放静音", "Play Silent Audio")
+        case .location: return pick("使用定位", "Use Location")
+        case .off: return pick("关闭", "Off")
+        }
+    }
+    /// 页脚：为什么要它，选着的那一档做什么、几时不灵，几时算数。只说选着的那一档——三档都写的话一屏放不下。
+    /// 「播放静音」真机上验过的只有一通电话，写明声音不对、画面照样停时换哪一档，不写成一定管用。「使用定位」要说状态栏上
+    /// 的定位标记（整个投屏期间都亮着，不说的话用户以为 App 在偷偷定位），也要说在后台开始的投屏：系统只认
     /// 「在前台用着、退到后台接着用」的定位，在后台新开的保不住——真机上从头到尾没到过前台的那一遍照样被暂停，
     /// 开投之后打开过一次 App 的那一遍保住了。
-    public var locationWhileCastingFooter: String {
-        pick(
-            "通话较长时，系统可能暂停在后台运行的 CastLink，投屏画面随之停止；开启后在投屏期间使用定位，以便通话期间保持运行，状态栏会显示定位标记，不读取也不保存位置信息。在后台开始的投屏，需在开始后打开一次 CastLink，此项方可生效；更改将于下次投屏时生效。",
-            "During a long call the system may pause CastLink in the background, which stops the cast picture; when on, CastLink uses location while casting so that it can keep running during calls, shows the location indicator in the status bar, and never reads or stores the location. For a cast started in the background, this takes effect only after CastLink has been opened once during that cast; changes take effect on the next cast."
+    public func callKeepAliveFooter(_ choice: CastSettings.CallKeepAlive) -> String {
+        let why = pick(
+            "通话较长时，系统可能暂停在后台运行的 CastLink，投屏画面随之停止。",
+            "During a long call the system may pause CastLink in the background, which stops the cast picture."
         )
+        let what: String
+        switch choice {
+        case .silence:
+            what = pick(
+                "「播放静音」在通话期间继续播放用于保持后台运行的静音；通话声音出现异常或投屏画面仍然停止时，可改用「使用定位」。",
+                "During calls, Play Silent Audio keeps playing the silent audio that keeps CastLink running "
+                    + "in the background. If call audio sounds wrong or the picture still stops, try Use "
+                    + "Location instead.")
+        case .location:
+            what = pick(
+                "「使用定位」在投屏期间使用定位，状态栏会显示定位标记，不读取也不保存位置信息；在后台开始的投屏，需在开始后打开一次 CastLink 方可生效。",
+                "Use Location uses location while casting, shows the location indicator in the status bar, "
+                    + "and never reads or stores the location. For a cast started in the background, it takes "
+                    + "effect only after CastLink has been opened once during that cast.")
+        case .off:
+            what = pick(
+                "「关闭」时不作处理：通话较长时投屏画面停止，通话结束后恢复。",
+                "Off does nothing about this: the picture stops during a long call and comes back after the "
+                    + "call ends.")
+        }
+        return sentences(
+            why, what, pick("更改将于下次投屏时生效。", "Changes take effect on the next cast."))
     }
-    /// 「投屏期间使用定位」开着而没有定位权限：页脚上面多这一句——这一项这会儿不生效、去哪里改。有权限
+    /// 「通话期间保持运行」选着「使用定位」而没有定位权限：页脚上面多这一句——这一档这会儿不生效、去哪里改。有权限
     /// （「使用 App 期间」就够）的没有这一句（nil）。
     public func locationAccessWarning(_ access: LocationAccess) -> String? {
         switch access {
@@ -884,11 +915,11 @@ public struct CastCopy: Sendable, Equatable {
             return nil
         case .undetermined:
             return pick(
-                "尚未允许使用定位，此项暂不生效。",
+                "尚未允许使用定位，此选项暂不生效。",
                 "Location access hasn’t been allowed yet, so this has no effect.")
         case .denied:
             return pick(
-                "定位权限已关闭，此项不生效。请在系统设置中允许 CastLink 使用定位。",
+                "定位权限已关闭，此选项不生效。请在系统设置中允许 CastLink 使用定位。",
                 "Location access is off, so this has no effect. Allow location for CastLink in Settings.")
         }
     }
@@ -1453,8 +1484,6 @@ public struct CastCopy: Sendable, Equatable {
         case Experiments.quietWhenSilent: return pick("无声时不发送声音数据", "Send No Audio Data While Silent")
         case Experiments.carBluetoothAddress:
             return pick("向手机报告车机蓝牙地址", "Report Car Bluetooth Address to Phone")
-        case Experiments.silenceThroughCalls:
-            return pick("通话时继续播放静音", "Keep Silent Audio Playing During Calls")
         case Experiments.wifiChannel: return pick("车机热点信道", "Car Hotspot Channel")
         default: return nil
         }
@@ -1496,14 +1525,6 @@ public struct CastCopy: Sendable, Equatable {
                     + "(usually the car), so that the phone can stop using Bluetooth calls and Bluetooth audio "
                     + "with that device while casting. If the phone is using Bluetooth headphones at that "
                     + "moment, the headphones are what stops.")
-        case Experiments.silenceThroughCalls:
-            return pick(
-                "CastLink 在后台靠播放静音保持运行，通话会中断静音。开启后在通话期间继续播放，以验证能否避免通话较长时被系统暂停。"
-                    + "可能影响通话声音。",
-                "CastLink stays running in the background by playing silent audio, which a call interrupts. When on, "
-                    + "it keeps playing during calls, to verify whether this stops the system from pausing CastLink "
-                    + "during a long call. May affect call audio."
-            )
         case Experiments.wifiChannel:
             return pick(
                 "请手机连接车机热点时告知的信道。用于验证与车机热点实际所用信道一致时，能否缩短连接用时。",

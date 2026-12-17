@@ -191,9 +191,11 @@ public struct DiagnosticsRecord: Codable, Equatable, Sendable {
         /// 「投屏时传输声音」拨成了开还是关。它对下一次投屏生效：这一条说的是用户拨成了什么、几时拨的（拨了这一条
         /// 会再记一次）；哪一遍照哪个值走，看那一遍 `phase` 记录里 `audio` 是不是 `off:leftToPhone`。老记录里没有这一项。
         public var sendsAudio: Bool?
-        /// 「投屏期间使用定位」拨成了开还是关。也对下一次投屏生效：这一条说的是用户拨成了什么、几时拨的（拨了
-        /// 这一条会再记一次）；开着开的那一遍另有 `app.keepalive.location` 的几笔。老记录里没有这一项。
-        public var locationWhileCasting: Bool?
+        /// 「通话期间保持运行」选的哪一档（`silence`、`location`、`off`）。也对下一次投屏生效：这一条说的是用户
+        /// 选成了什么、几时选的（改了这一条会再记一次）；选着「使用定位」开的那一遍另有 `app.keepalive.location`
+        /// 的几笔，选着「播放静音」的那一遍通话中照播的几笔在 `app.keepalive` 里带 `call=1`。老记录里没有这一项
+        /// （那时是一个开关「投屏期间使用定位」，记成 `locationWhileCasting`）。
+        public var callKeepAlive: String?
         /// 「恢复后重新连接」拨成了开还是关。同样对下一次投屏生效：哪一遍真照它配了，看那一遍
         /// `carplay.same_device.started` 里有没有 `recallAfterFreezeMs`。老记录里没有这一项。
         public var reconnectsAfterResume: Bool?
@@ -204,7 +206,7 @@ public struct DiagnosticsRecord: Codable, Equatable, Sendable {
         public init(
             maxFrameRate: Int, resolution: String,
             preferredSource: String?,
-            receiverProtocol: String? = nil, sendsAudio: Bool? = nil, locationWhileCasting: Bool? = nil,
+            receiverProtocol: String? = nil, sendsAudio: Bool? = nil, callKeepAlive: String? = nil,
             reconnectsAfterResume: Bool? = nil, voiceThroughCar: Bool? = nil
         ) {
             self.maxFrameRate = maxFrameRate
@@ -212,7 +214,7 @@ public struct DiagnosticsRecord: Codable, Equatable, Sendable {
             self.preferredSource = preferredSource
             self.receiverProtocol = receiverProtocol
             self.sendsAudio = sendsAudio
-            self.locationWhileCasting = locationWhileCasting
+            self.callKeepAlive = callKeepAlive
             self.reconnectsAfterResume = reconnectsAfterResume
             self.voiceThroughCar = voiceThroughCar
         }
@@ -1212,7 +1214,7 @@ public final class DiagnosticsRecorder {
         DiagnosticsRecord.Settings(
             maxFrameRate: settings.maxFrameRate, resolution: settings.resolution.rawValue,
             preferredSource: settings.preferredSource, receiverProtocol: receiverProtocol?.raw,
-            sendsAudio: settings.sendsAudio, locationWhileCasting: settings.locationWhileCasting,
+            sendsAudio: settings.sendsAudio, callKeepAlive: settings.callKeepAlive.rawValue,
             reconnectsAfterResume: settings.reconnectsAfterResume, voiceThroughCar: settings.voiceThroughCar)
     }
 }

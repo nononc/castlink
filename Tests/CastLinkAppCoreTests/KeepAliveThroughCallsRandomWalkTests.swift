@@ -5,8 +5,9 @@ import XCTest
 
 @testable import CastLinkAppCore
 
-/// 实验功能「通话时继续播放静音」开着时，通话状态来回变、系统把静音停掉、系统让不让播、打断和声音去向的通知、
-/// 进后台回前台，这些事随便排着来：照固定的种子排，每一遍都是同一串。不管怎么排，同一次保活里这几条都得成立：
+/// 设置里「通话期间保持运行」选着「播放静音」的一遍投屏里，通话状态来回变、系统把静音停掉、系统让不让播、
+/// 打断和声音去向的通知、进后台回前台，这些事随便排着来：照固定的种子排，每一遍都是同一串。不管怎么排，
+/// 同一次保活里这几条都得成立：
 /// - 正该让着（通话中）的时候去播，相邻两次至少隔 `throughCallReplayGap`——系统不让、或者播起来又被停掉，
 ///   都不连着去激活声音会话；
 /// - 带 `call=1` 的记录不超过额度：头 `throughCallNotesKept` 次逐条记，之后每 10 次一条；
@@ -72,9 +73,9 @@ final class KeepAliveThroughCallsRandomWalkTests: XCTestCase {
         let clock = VirtualClock()
         let playback = Playback(clock: clock)
         let notes = RecordingNotes()
-        let keepAlive = BackgroundKeepAlive(
-            playback: playback, clock: clock, notes: notes, playsThroughCalls: { true })
+        let keepAlive = BackgroundKeepAlive(playback: playback, clock: clock, notes: notes)
         keepAlive.start()
+        keepAlive.castKeepsRunningDuringCalls(with: .silence)
 
         var dice = Dice(state: seed)
         var trail: [String] = ["start"]

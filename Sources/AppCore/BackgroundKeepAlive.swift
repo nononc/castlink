@@ -23,8 +23,8 @@ public protocol SilentPlayback: Sendable {
     func stop()
     /// 现在是不是该让着别人——多半正在通话或录音：会话的类别是「录音」；或者是「边播边录」而模式不是默认的；
     /// 或者声音正从蓝牙通话（HFP）、听筒出去。只看种类，不读任何设备的名字。
-    /// 答「是」的时候规则不会来叫 `play`：这时候去激活声音会话，抢的是通话的声音。只有实验功能「通话时继续
-    /// 播放静音」开着的时候照样来叫（见 `BackgroundKeepAlive` 的说明「通话的时候照播」）。
+    /// 答「是」的时候规则不会来叫 `play`：这时候去激活声音会话，抢的是通话的声音。只有设置里「通话期间保持
+    /// 运行」选着「播放静音」的那一遍投屏照样来叫（见 `BackgroundKeepAlive` 的说明「通话的时候照播」）。
     func shouldYield() -> Bool
 }
 
@@ -58,10 +58,10 @@ public protocol SilentPlayback: Sendable {
 ///   长，就再也不起来，App 在后台被挂起。现在投屏一开始（用户让保活的话）就算开着、那一眼就挂上：让着的记
 ///   `held reason=call`，系统不让的记 `failed`，之后和中途被停掉一样对待——该让时让着，能播了就播起来（那一笔
 ///   是 `revived`，没有 `started`）。这样开着、还一次都没播起来的时候用户把开关关了，就不再去播。
-/// - **通话的时候照播**（`playsThroughCalls`，实验功能「通话时继续播放静音」，默认不照播）：让着的那一段没有
-///   静音在播，通话一长 App 就被挂起；这一项开着时，凡是播放那一头说该让着的时候（`shouldYield()`，多半正在
-///   通话）都不让——开的那一下直接播；「被打断」一开始就当场重新播，不等「结束」；进出蓝牙通话不冷却；
-///   每一眼也不再问该不该让。
+/// - **通话的时候照播**（设置里「通话期间保持运行」选着「播放静音」的那一遍投屏，和快捷指令在后台找车的
+///   那一段；控制器开头时说，收场时撤，`castKeepsRunningDuringCalls`）：让着的那一段没有静音在播，通话一长
+///   App 就被挂起；照播的时候，凡是播放那一头说该让着的时候（`shouldYield()`，多半正在通话）都不让——开的
+///   那一下直接播；「被打断」一开始就当场重新播，不等「结束」；进出蓝牙通话不冷却；每一眼也不再问该不该让。
 ///   这样播过一次，不论播没播起来，隔 `throughCallReplayGap`（5 秒）才再播：系统不让、或者播起来又被系统停掉
 ///   的时候，不连着去激活声音会话；隔着的那几眼什么都不记（不是让着）。播放那一头没说该让着的打断（语音助手、
 ///   导航播报）照旧让着。通话中重新激活声音会话对通话有没有影响、系统让不让、App 是否因此不被挂起，都要在
@@ -134,7 +134,7 @@ public final class BackgroundKeepAlive: @unchecked Sendable {
     public static let backgroundRetryDelays: [TimeSpan] = [
         .milliseconds(500), .milliseconds(1000), .milliseconds(1500),
     ]
-    /// 通话中照播（`playsThroughCalls`）：两次播之间至少隔多久，不论上一次播没播起来。比每 2 秒的那一眼疏——
+    /// 通话中照播：两次播之间至少隔多久，不论上一次播没播起来。比每 2 秒的那一眼疏——
     /// 系统不让、或者播起来又被系统停掉的时候不连着去激活声音会话；又要在系统给后台的那一段（约 30 秒）用完
     /// 之前多试几次。
     public static let throughCallReplayGap = TimeSpan.seconds(5)
@@ -146,8 +146,6 @@ public final class BackgroundKeepAlive: @unchecked Sendable {
     private let notes: (any DiagnosticNotes)?
     /// 用户让不让保活。每到要开的时候现问（设置随时会改）；不让的时候一次都不去播。
     private let isAllowed: @Sendable () -> Bool
-    /// 该让着通话的时候是不是照播（实验功能「通话时继续播放静音」）。每到要判断的时候现问。
-    private let playsThroughCalls: @Sendable () -> Bool
 
     private let lock = NSLock()
     private var running = false
@@ -179,25 +177,24 @@ public final class BackgroundKeepAlive: @unchecked Sendable {
     private var throughCallReplayAt: Instant?
     /// 这一次开着以来通话中照播了几次（开的那一下不算）：记录的额度按它数。
     private var throughCallTurns = 0
+    /// 该让着通话的时候是不是照播：控制器最近一次说的是「播放静音」（`castKeepsRunningDuringCalls`）。一次都
+    /// 没说过、说过「关闭」的不照播。
+    private var playsThroughCalls = false
 
-    /// - Parameters:
-    ///   - isAllowed: 用户让不让保活（设置里的开关）。不给就是一直让。
-    ///   - playsThroughCalls: 该让着通话的时候是不是照播（见类型说明「通话的时候照播」）。不给就是一直让着。
+    /// - Parameter isAllowed: 用户让不让保活（设置里的开关）。不给就是一直让。
     public init(
         playback: any SilentPlayback, clock: any TimeSource, notes: (any DiagnosticNotes)?,
-        isAllowed: @escaping @Sendable () -> Bool = { true },
-        playsThroughCalls: @escaping @Sendable () -> Bool = { false }
+        isAllowed: @escaping @Sendable () -> Bool = { true }
     ) {
         self.playback = playback
         self.clock = clock
         self.notes = notes
         self.isAllowed = isAllowed
-        self.playsThroughCalls = playsThroughCalls
     }
 
-    /// 这一刻是不是「该让着却照播」：`playsThroughCalls` 开着，而播放那一头说该让着（多半正在通话）。
+    /// 这一刻是不是「该让着却照播」：控制器说了「播放静音」，而播放那一头说该让着（多半正在通话）。
     private func playsThroughNow() -> Bool {
-        playsThroughCalls() && playback.shouldYield()
+        lock.withLock { playsThroughCalls } && playback.shouldYield()
     }
 
     /// 现在是不是在保活（开着；让着通话的那一段、开着而还没播起来的那一段也算开着）。
@@ -219,7 +216,7 @@ public final class BackgroundKeepAlive: @unchecked Sendable {
         guard let stopsSeen else { return true }
         // 没播起来的原因：正该让着通话（`call`），或者系统不让（nil）。通话中照播开着的不让，直接去播。
         let shouldYield = playback.shouldYield()
-        let through = shouldYield && playsThroughCalls()
+        let through = shouldYield && lock.withLock { playsThroughCalls }
         let yielding = shouldYield && !through
         let played = yielding ? false : playback.play(rebuild: false)
         guard played || standingBy else {
@@ -560,6 +557,12 @@ extension BackgroundKeepAlive: CastKeepAlive {
     /// 没有在投的了：关保活。
     public func castDidEnd() async {
         stop()
+    }
+
+    /// 这一遍投屏（或者快捷指令在后台找车的那一段）通话期间靠哪一样保持运行：选着「播放静音」的照播，别的
+    /// 照旧让着通话。收场时来的是 `.off`。「使用定位」那一档这里不管——开关定位的是苹果那一半。
+    public func castKeepsRunningDuringCalls(with choice: CastSettings.CallKeepAlive) {
+        lock.withLock { playsThroughCalls = choice == .silence }
     }
 
     /// 正投着进了后台。答的是「现在有没有静音在播」：开着而且在播就是保着；开着但没在播（刚被停掉、正让着

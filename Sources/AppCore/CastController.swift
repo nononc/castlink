@@ -1087,9 +1087,9 @@ public actor CastController {
         /// 这一遍开投那一刻「投屏时传输声音」开没开（`SourceRequest.carriesAudio`）。这一遍里不变：换布局重来的
         /// 那一趟照它，不重读设置。
         let carriesAudio: Bool
-        /// 这一遍开投那一刻「投屏期间使用定位」开没开（开投时告诉保活的那一声，`CastKeepAlive.castUsesLocation`）。
-        /// 这一遍里不变：换布局重来的那一趟照它，不重读设置。
-        var usesLocation = false
+        /// 这一遍开投那一刻「通话期间保持运行」选着的那一档（开投时告诉保活的那一声，
+        /// `CastKeepAlive.castKeepsRunningDuringCalls`）。这一遍里不变：换布局重来的那一趟照它，不重读设置。
+        var callKeepAlive = CastSettings.CallKeepAlive.off
         /// 这一遍造内容源时带的「醒来要不要请手机重新连一次」（`SourceRequest.reconnectsAfterResume`）。这一遍里
         /// 不变：换布局重来的那一趟照它。
         var reconnectsAfterResume = false
@@ -2944,6 +2944,7 @@ public actor CastController {
         shortcutProbeRounds += 1
         let round = shortcutProbeRounds
         shortcutProbe = (round, started, nextSessionNumber, nil)
+        tellTheKeepAliveAboutCallsForTheShortcutProbe()
         let ready = keepAliveLane.castWillStart()
         // 另起的任务（照 Tools/ci/tasks-baseline.txt 开头那三条看过；下面两处闹钟、保活回话里换回控制器线程的
         // 那两个也一样）：① 不属于哪一次投屏，没有人取消它，所以不看取消；② 句柄不留——保活那一头办完「要开始
@@ -2953,6 +2954,19 @@ public actor CastController {
             for await _ in ready {}
             await self?.shortcutProbeIsReady(round)
         }
+    }
+
+    /// 先点起来的这一段保活在通话期间让不让着：设置里「通话期间保持运行」这一刻选着「播放静音」的不让。这一段
+    /// 还没有投屏，可静音已经在保着进程——上车时正通着电话的，让着的话系统给后台的那几十秒一过进程就被挂起，
+    /// 等不到车机出现。排在「要开始了」前面说，保活开的那一下就照它办。
+    ///
+    /// 定位不在这一段开（那一档只跟实际的投屏走：车机一直没出现，也白开两分钟定位；在后台新开的定位系统也
+    /// 不认），所以别的两档在这里一律说「关闭」。这期间投屏起来了，那一遍照它开投那一刻的设置再说一次（`run`）。
+    /// 正有一次投屏的不说：那一遍说过的不由这一段改掉（点这一段的几处都先看过没有投屏，这里再拦一道）。
+    private func tellTheKeepAliveAboutCallsForTheShortcutProbe() {
+        guard active == nil else { return }
+        environment.keepAlive?.castKeepsRunningDuringCalls(
+            with: state.settings.callKeepAlive == .silence ? .silence : .off)
     }
 
     /// 「在后台开始投屏」起的那一回里，一次投屏没成收了场、保活跟着收了，而控制器接着还有事要办——排上了自动
@@ -3044,6 +3058,8 @@ public actor CastController {
         guard let probe = shortcutProbe, let keepAliveLane else { return }
         probe.timer?.cancel()
         shortcutProbe = nil
+        // 这一段说过的「通话期间不让着」一并撤掉（`tellTheKeepAliveAboutCallsForTheShortcutProbe`）。
+        if active == nil { environment.keepAlive?.castKeepsRunningDuringCalls(with: .off) }
         keepAliveLane.castDidEnd()
         environment.runtime.note("shortcut.probe", ["state": word])
     }
@@ -3085,6 +3101,8 @@ public actor CastController {
         let holdsOn = aBluetoothAskIsUnderWay && elapsed.nanos < 2 * Self.shortcutProbeLimit.nanos
         guard elapsed < Self.shortcutProbeLimit || holdsOn else {
             shortcutProbe = nil
+            // 这期间没有开始过投屏（上面看过）：这一段说过的「通话期间不让着」一并撤掉。
+            environment.keepAlive?.castKeepsRunningDuringCalls(with: .off)
             keepAliveLane.castDidEnd()
             environment.runtime.note("shortcut.probe", ["state": "done"])
             theBackgroundRunIsOver()
@@ -4117,7 +4135,7 @@ public actor CastController {
         // 下面有几句要叫到外头去（连通性监听、保活），不把它们的工夫留给这一次投屏。
         session.task.cancel()
         environment.keepAlive?.observeAudio(forCast: nil)
-        environment.keepAlive?.castUsesLocation(false)
+        environment.keepAlive?.castKeepsRunningDuringCalls(with: .off)
         castEndedForLiveStats()
         castEndedForReceiverReturn()
         environment.runtime.connectivity?.castUses(nil)
@@ -4359,9 +4377,9 @@ public actor CastController {
             option, to: peer, via: sink, number: nextSessionNumber,
             startedBy: automatic ? (becauseHeard ? "heard" : "auto") : "user",
             carriesAudio: state.settings.sendsAudio,
-            // 这一遍要不要开着定位，同样照这一刻的「投屏期间使用定位」：保活那一头不自己去读存着的设置——它办到
-            // 那一步时已经过了一小会儿，这当中拨了开关会改到已经开始的这一遍。
-            usesLocation: state.settings.locationWhileCasting,
+            // 这一遍通话期间靠哪一样保持运行，同样照这一刻的「通话期间保持运行」：保活那一头不自己去读存着的
+            // 设置——它办到那一步时已经过了一小会儿，这当中改了选项会改到已经开始的这一遍。
+            callKeepAlive: state.settings.callKeepAlive,
             // 醒来要不要请手机重新连一次：照这一刻的「恢复后重新连接」，而且这一遍的声音经投屏走。
             reconnectsAfterResume: state.settings.reconnectsAfterResume && state.settings.sendsAudio,
             carriesVoice: carriesVoice, bluetoothAddressForPhone: bluetoothAddressForPhone,
@@ -4387,8 +4405,9 @@ public actor CastController {
     /// - Parameter carriesAudio: 这一遍的声音经不经投屏走（开投那一刻「投屏时传输声音」的值；换布局重来的那一趟
     ///   带的是原来那一趟的）。不经的：内容源不向手机要声音，接收端照「声音留给手机」办，快照里是
     ///   `.off(.leftToPhone)`。
-    /// - Parameter usesLocation: 这一遍要不要开着定位（开投那一刻「投屏期间使用定位」的值；换布局重来的那一趟
-    ///   带的是原来那一趟的）。出了 `cast.start` 那一笔就告诉保活（`CastKeepAlive.castUsesLocation`）。
+    /// - Parameter callKeepAlive: 这一遍通话期间靠哪一样保持运行（开投那一刻「通话期间保持运行」选着的那一档；
+    ///   换布局重来的那一趟带的是原来那一趟的）。出了 `cast.start` 那一笔就告诉保活
+    ///   （`CastKeepAlive.castKeepsRunningDuringCalls`）。
     /// - Parameter reconnectsAfterResume: 这一遍里进程被挂起过、醒来时要不要请手机重新连一次（开投那一刻
     ///   「恢复后重新连接」的值，声音不经投屏走的那一遍为 false；换布局重来的那一趟带的是原来那一趟的）。造
     ///   内容源时带上（`SourceRequest.reconnectsAfterResume`）。
@@ -4412,7 +4431,7 @@ public actor CastController {
     ///   换布局重来又是新的首连，同样要核对。
     private func run(
         _ option: SourceOption, to peer: DiscoveredPeer, via sink: any ProjectionSink,
-        number: Int, startedBy: String, carriesAudio: Bool, usesLocation: Bool,
+        number: Int, startedBy: String, carriesAudio: Bool, callKeepAlive: CastSettings.CallKeepAlive,
         reconnectsAfterResume: Bool, carriesVoice: Bool, bluetoothAddressForPhone: String?,
         inheritsDisplacedAudio: Bool = false,
         keepAliveReady: AsyncStream<Never>? = nil, receiverSaidNight: Bool? = nil,
@@ -4458,8 +4477,10 @@ public actor CastController {
                 "audio": carriesAudio ? "carried" : "leftToPhone",
             ])
         environment.keepAlive?.observeAudio(forCast: number)
-        // 定位跟着实际的投屏走，不跟着保活的起止：快捷指令在后台等车的那一段也点着保活，那时没有投屏。
-        environment.keepAlive?.castUsesLocation(usesLocation)
+        // 定位、通话中照播静音跟着控制器这一声走，不跟着保活的起止：快捷指令在后台等车的那一段也点着保活，
+        // 那时没有投屏，定位不开（静音让不让着通话，那一段另说过一声，
+        // `tellTheKeepAliveAboutCallsForTheShortcutProbe`）。
+        environment.keepAlive?.castKeepsRunningDuringCalls(with: callKeepAlive)
         Self.noteExperiments(publishedExperiments, at: "cast", number: number, to: environment.runtime)
         // 「帧率上限」只有设置里全局的一条；投着的时候改了，下一次开始才生效。
         let settings = state.settings
@@ -4730,7 +4751,7 @@ public actor CastController {
                 peer: peer, waitsForFirstPicture: content.capabilities.firstPictureComesLater),
             source: source, probe: probe, firsts: firsts, task: task, coordinator: coordinator, audio: audio,
             frameRateCap: settings.maxFrameRate, carriesAudio: carriesAudio, audioLanes: audioLanes)
-        active?.usesLocation = usesLocation
+        active?.callKeepAlive = callKeepAlive
         active?.reconnectsAfterResume = reconnectsAfterResume
         active?.carriesVoice = carriesVoice
         active?.bluetoothAddressForPhone = bluetoothAddressForPhone
@@ -5819,7 +5840,7 @@ public actor CastController {
         }
         active = nil
         environment.keepAlive?.observeAudio(forCast: nil)
-        environment.keepAlive?.castUsesLocation(false)
+        environment.keepAlive?.castKeepsRunningDuringCalls(with: .off)
         castEndedForPreview()
         castEndedForLiveStats()
         castEndedForReceiverReturn()
@@ -6062,7 +6083,7 @@ public actor CastController {
         // 声音正被接收端别的音源占着的话，重新开始的这一次也先不出声（和自动连上时一样）。
         run(
             option, to: peer, via: sink, number: nextSessionNumber,
-            startedBy: startedBy, carriesAudio: session.carriesAudio, usesLocation: session.usesLocation,
+            startedBy: startedBy, carriesAudio: session.carriesAudio, callKeepAlive: session.callKeepAlive,
             reconnectsAfterResume: session.reconnectsAfterResume, carriesVoice: session.carriesVoice,
             bluetoothAddressForPhone: session.bluetoothAddressForPhone,
             inheritsDisplacedAudio: session.audio.snapshot == .displaced,

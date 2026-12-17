@@ -184,19 +184,43 @@ final class CastSettingsTests: XCTestCase {
         XCTAssertEqual(SettingsStore(store: store).load(), CastSettings(showsPreview: false))
     }
 
-    /// 「投屏期间使用定位」默认开；旧存档里没有这一项、类型不对都按开读；关掉的存得住。
-    func testLocationWhileCastingDefaultsOnAndAnOffSurvivesTheStore() throws {
+    /// 「通话期间保持运行」默认「播放静音」；旧存档里没有这一项、类型不对、认不出的档都按默认读；选了别的档存得住。
+    func testCallKeepAliveDefaultsToSilentAudioAndAnotherChoiceSurvivesTheStore() throws {
         func decode(_ json: String) throws -> CastSettings {
             try JSONDecoder().decode(CastSettings.self, from: Data(json.utf8))
         }
-        XCTAssertTrue(CastSettings().locationWhileCasting)
-        XCTAssertTrue(try decode(#"{"sendsAudio": false}"#).locationWhileCasting, "旧存档里没有这一项")
-        XCTAssertTrue(try decode(#"{"locationWhileCasting": "no"}"#).locationWhileCasting, "类型不对")
-        XCTAssertFalse(try decode(#"{"locationWhileCasting": false}"#).locationWhileCasting)
-        let store = InMemoryKeyValueStore()
-        SettingsStore(store: store).save(CastSettings(locationWhileCasting: false))
-        XCTAssertEqual(SettingsStore(store: store).load(), CastSettings(locationWhileCasting: false))
-        XCTAssertNotEqual(CastSettings(locationWhileCasting: false), CastSettings())
+        XCTAssertEqual(CastSettings().callKeepAlive, .silence)
+        XCTAssertEqual(
+            CastSettings.CallKeepAlive.allCases, [.silence, .location, .off], "设置里照这个先后列，默认的在最前")
+        XCTAssertEqual(try decode(#"{"sendsAudio": false}"#).callKeepAlive, .silence, "旧存档里没有这一项")
+        XCTAssertEqual(try decode(#"{"callKeepAlive": 1}"#).callKeepAlive, .silence, "类型不对")
+        XCTAssertEqual(try decode(#"{"callKeepAlive": "sometimes"}"#).callKeepAlive, .silence, "认不出的档")
+        XCTAssertEqual(try decode(#"{"callKeepAlive": "location"}"#).callKeepAlive, .location)
+        XCTAssertEqual(try decode(#"{"callKeepAlive": "off"}"#).callKeepAlive, .off)
+        for choice in CastSettings.CallKeepAlive.allCases {
+            let store = InMemoryKeyValueStore()
+            SettingsStore(store: store).save(CastSettings(callKeepAlive: choice))
+            XCTAssertEqual(SettingsStore(store: store).load(), CastSettings(callKeepAlive: choice))
+        }
+        XCTAssertNotEqual(CastSettings(callKeepAlive: .off), CastSettings())
+    }
+
+    /// 原来那个开关「投屏期间使用定位」并进了「通话期间保持运行」。存档里它拨成什么都不带过来：开着的（原来的
+    /// 默认）、关着的都照新的默认「播放静音」——原来的「关」是「不用定位」，不是「通话期间什么都不做」。再存的
+    /// 时候不带它。存档里实验功能「通话时继续播放静音」拨开过的那一条也当场丢掉。
+    func testTheOldLocationSwitchAndTheSilenceExperimentAreNotCarriedOver() throws {
+        for stored in ["true", "false"] {
+            let json =
+                #"{"locationWhileCasting": \#(stored), "experiments": {"silenceThroughCalls": "on", "cornerMasks": "on"}}"#
+            let settings = try JSONDecoder().decode(CastSettings.self, from: Data(json.utf8))
+            XCTAssertEqual(settings.callKeepAlive, .silence, stored)
+            XCTAssertNil(Experiments.find("silenceThroughCalls"), "表里没有这一项了")
+            XCTAssertTrue(settings.cornerMasks, "别的项照读")
+            let saved = String(decoding: try JSONEncoder().encode(settings), as: UTF8.self)
+            XCTAssertFalse(saved.contains("locationWhileCasting"), "再存的时候不带它")
+            XCTAssertFalse(saved.contains("silenceThroughCalls"))
+            XCTAssertTrue(saved.contains(#""callKeepAlive":"silence""#))
+        }
     }
 
     /// 「恢复后重新连接」默认开；旧存档里没有这一项、类型不对都按开读；关掉的存得住。
@@ -250,15 +274,16 @@ final class CastSettingsTests: XCTestCase {
         XCTAssertFalse(kept.voiceThroughCar, "用户关掉的新开关不被旧的那一项带回开")
     }
 
-    /// 实验功能里原来的「通话期间的处理」撤了，它的两档各成了设置里的一个开关（都默认开）。存档里还留着它的
-    /// （选过哪一档都一样）：读出来不碍事，那一条当场丢掉；两个开关照自己的默认值和存着的值，不看它选的是什么
-    /// ——选过「关闭」的不因此把两个开关关上，原来那一项的「关闭」是「两种办法都不试」，不是用户对新开关的意思。
-    func testAStaleCallHandlingChoiceIsDroppedAndDoesNotDecideTheTwoSwitches() throws {
+    /// 实验功能里原来的「通话期间的处理」撤了，它的两档各成了设置里的一项（现在是「通话期间保持运行」和「恢复
+    /// 后重新连接」）。存档里还留着它的（选过哪一档都一样）：读出来不碍事，那一条当场丢掉；那两项照自己的默认值
+    /// 和存着的值，不看它选的是什么——选过「关闭」的不因此把那两项关上，原来那一项的「关闭」是「两种办法都
+    /// 不试」，不是用户对新设置的意思。
+    func testAStaleCallHandlingChoiceIsDroppedAndDoesNotDecideTheTwoSettings() throws {
         for option in ["location", "rebuild", "off"] {
             let json =
                 #"{"sendsAudio": false, "experiments": {"callFreeze": "\#(option)", "cornerMasks": "on"}}"#
             let settings = try JSONDecoder().decode(CastSettings.self, from: Data(json.utf8))
-            XCTAssertTrue(settings.locationWhileCasting, option)
+            XCTAssertEqual(settings.callKeepAlive, .silence, option)
             XCTAssertTrue(settings.reconnectsAfterResume, option)
             XCTAssertNil(settings.experiments.option("callFreeze"), option)
             XCTAssertNil(Experiments.find("callFreeze"), "表里没有这一项了")
@@ -270,9 +295,9 @@ final class CastSettingsTests: XCTestCase {
         let kept = try JSONDecoder().decode(
             CastSettings.self,
             from: Data(
-                #"{"locationWhileCasting": false, "reconnectsAfterResume": false, "experiments": {"callFreeze": "location"}}"#
+                #"{"callKeepAlive": "off", "reconnectsAfterResume": false, "experiments": {"callFreeze": "location"}}"#
                     .utf8))
-        XCTAssertFalse(kept.locationWhileCasting, "存着的关照读")
+        XCTAssertEqual(kept.callKeepAlive, .off, "存着的照读")
         XCTAssertFalse(kept.reconnectsAfterResume)
     }
 

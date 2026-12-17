@@ -129,8 +129,6 @@ final class CompositionRootWiringTests: XCTestCase {
             "musicProbe: musicProbe,",
             "keepAlive = LiveKeepAlive(",
             "clock: clock, notes: notes,",
-            // 实验功能「通话时继续播放静音」：保活的规则每次来问的是那一组此刻生效的值。
-            "playsThroughCalls: { experiments.isOn(Experiments.silenceThroughCalls) }",
             "musicProbe?.fields(at: $0) ?? []",
             // 连成过的车机地址跨启动记着。
             "endpointMemory: EasyConnEndpointMemory(store: store),",
@@ -147,8 +145,8 @@ final class CompositionRootWiringTests: XCTestCase {
         for wired in [
             "audioWatch?.start(forCast: number)", "audioWatch?.stop()", "audioWatch?.disturbed(",
             "resume: heard.resume", "previousHFP: heard.previousHFP", "currentHFP: heard.currentHFP",
-            // 组合根给的「通话时照不照播」原样交给规则。
-            "playsThroughCalls: playsThroughCalls)",
+            // 控制器说的「通话期间靠哪一样保持运行」原样交给规则（「播放静音」那一档由规则办）。
+            "rules.castKeepsRunningDuringCalls(with: choice)",
         ] {
             XCTAssertTrue(keepAlive.contains(wired), "LiveKeepAlive.swift 里没有 \(wired)")
         }

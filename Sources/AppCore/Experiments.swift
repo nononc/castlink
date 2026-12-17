@@ -90,11 +90,6 @@ public enum Experiments {
     /// 「投屏时传输声音」关着的那一遍不报——那时声音本来就靠车机蓝牙；「通话和 Siri 使用车机」关着的、接收端
     /// 录不了麦克风的那一遍也不报——报了，电话交到车载会话里，这一头却不转它的声音。
     public static let carBluetoothAddress = "carBluetoothAddress"
-    /// 「通话时继续播放静音」：保活用的静音在通话期间照播，不让着通话（`BackgroundKeepAlive` 的
-    /// `playsThroughCalls`）。让着的那一段没有静音在播，通话一长 App 就被系统挂起；现在靠「投屏期间使用定位」
-    /// 兜着，而在后台开始、之后 App 没到过前台的投屏里定位不起作用。通话中重新激活声音会话系统让不让、对通话
-    /// 有没有影响、App 是否因此不被挂起，都没在真机上验过，所以默认关。
-    public static let silenceThroughCalls = "silenceThroughCalls"
     /// 「车机热点信道」：请手机来连车机热点的那一包（`0x4301`）里带哪个信道（`wifiChannelNumber`）。
     public static let wifiChannel = "wifiChannel"
 
@@ -106,7 +101,6 @@ public enum Experiments {
         Experiment(audioFeedbackV2, effect: .nextCast),
         Experiment(ignoreActivation, defaultOn: true, effect: .nextCast),
         Experiment(carBluetoothAddress, effect: .nextCast),
-        Experiment(silenceThroughCalls, effect: .nextCast),
         Experiment(wifiChannel, choices: ["ch36", "ch149", "ch153", "ch157", "ch161"], effect: .nextCast),
     ]
 

@@ -22,14 +22,14 @@ import UIKit
 /// 醒过来重新播之前把 App 挂起。所以每收到一次系统通知（被打断、打断结束、媒体服务重置、声音去向变了），
 /// 只要还在投、App 在后台，就再向系统要一段兜住。
 ///
-/// 第三道（设置里「投屏期间使用定位」开着才有）：通话一长，上面那一段也用完了，App 照样被冻住。开着这一项的
-/// 那一遍投屏，开投时就把定位开起来（`CastLocationKeepAlive`）、投完才关——定位开着的时候系统不挂起 App。
-/// 这一遍开不开由控制器说（`castUsesLocation`：实际开投时带着那一刻设置里的值来，收场时说「不要」），这里不
-/// 自己判断：`castWillStart` / `castDidEnd` 在快捷指令后台等车的那一段也会来，那时没有投屏，不该开定位；自己去
-/// 读存着的设置的话，读到的是办到这一步时的值，不是开投那一刻的。
-///
-/// 实验功能「通话时继续播放静音」开着时，规则在通话期间不让着、照播静音（`BackgroundKeepAlive` 的
-/// `playsThroughCalls`）：验证的是不靠第三道、通话再长 App 也不被冻住。
+/// 第三道（设置里的「通话期间保持运行」）：通话一长，上面那一段也用完了，App 照样被冻住。这一遍投屏选着哪一档
+/// 由控制器说（`castKeepsRunningDuringCalls`：实际开投时带着那一刻设置里的值来，收场时说「关闭」），这里不
+/// 自己判断：`castWillStart` / `castDidEnd` 在快捷指令后台等车的那一段也会来，那时没有投屏，不该开定位（那
+/// 一段控制器只说「播放静音」或者「关闭」）；自己去读存着的设置的话，读到的是办到这一步时的值，不是开投
+/// 那一刻的。
+/// - 「播放静音」（默认）：规则在通话期间不让着、照播静音（`BackgroundKeepAlive` 的「通话的时候照播」）。
+/// - 「使用定位」：开投时就把定位开起来（`CastLocationKeepAlive`）、投完才关——定位开着的时候系统不挂起 App。
+/// - 「关闭」：两样都不做。
 final class LiveKeepAlive: CastKeepAlive {
     private let rules: BackgroundKeepAlive
     private let watcher: SilenceDisturbanceWatcher
@@ -39,19 +39,13 @@ final class LiveKeepAlive: CastKeepAlive {
     private let backgroundTask: CastBackgroundTask
     #endif
 
-    /// - Parameters:
-    ///   - location: 定位那一头。和界面问定位权限用的是同一个（组合根建一个、两边各给一份）。
-    ///   - playsThroughCalls: 该让着通话的时候是不是照播静音（实验功能「通话时继续播放静音」这一刻的值；规则
-    ///     每到要判断的时候现问）。
+    /// - Parameter location: 定位那一头。和界面问定位权限用的是同一个（组合根建一个、两边各给一份）。
     init(
         clock: any TimeSource, notes: (any DiagnosticNotes)?, location: CastLocationKeepAlive,
-        playsThroughCalls: @escaping @Sendable () -> Bool,
         music: @escaping @Sendable (Instant) -> [DiagnosticNote.Field]
     ) {
         self.location = location
-        let rules = BackgroundKeepAlive(
-            playback: SilenceLoopPlayer(notes: notes), clock: clock, notes: notes,
-            playsThroughCalls: playsThroughCalls)
+        let rules = BackgroundKeepAlive(playback: SilenceLoopPlayer(notes: notes), clock: clock, notes: notes)
         self.rules = rules
         let audioWatch = notes.map { CastAudioWatch(clock: clock, notes: $0, music: music) }
         self.audioWatch = audioWatch
@@ -88,10 +82,13 @@ final class LiveKeepAlive: CastKeepAlive {
         }
     }
 
-    /// 控制器说这一遍投屏要不要开着定位：实际开投的那一刻（用户点的开投，App 这时在前台——在前台开起来的定位，
-    /// 退到后台系统照样认），和收场的时候。两句都只是把事情排到主线程上，不等。
-    func castUsesLocation(_ uses: Bool) {
-        if uses { location.castBegan() } else { location.castEnded() }
+    /// 控制器说这一遍投屏通话期间靠哪一样保持运行：实际开投的那一刻，和收场的时候（那时是「关闭」）；快捷
+    /// 指令在后台等车的那一段也说，只说「播放静音」或者「关闭」。
+    /// 「播放静音」交给规则；「使用定位」把定位开起来（用户点的开投，App 这时在前台——在前台开起来的定位，退到
+    /// 后台系统照样认），别的两档把定位关掉。都只是记一下、把事情排到主线程上，不等。
+    func castKeepsRunningDuringCalls(with choice: CastSettings.CallKeepAlive) {
+        rules.castKeepsRunningDuringCalls(with: choice)
+        if choice == .location { location.castBegan() } else { location.castEnded() }
     }
 
     func castWillStart() async {

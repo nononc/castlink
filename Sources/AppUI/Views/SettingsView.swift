@@ -178,11 +178,11 @@ struct SettingsView: View {
         }
     }
 
-    /// 通话把后台的 App 挂起这件事的两道：「投屏期间使用定位」管不被挂起，「恢复后重新连接」管挂起过之后。各是
+    /// 通话把后台的 App 挂起这件事的两道：「通话期间保持运行」管不被挂起，「恢复后重新连接」管挂起过之后。各是
     /// 一组（各有各的页脚）。合成一个属性：上面那一页的结果构造器里直接摆的项不超过十个。
     @ViewBuilder private var backgroundSections: some View {
-        // 没接定位那一头的（裁掉了同机源的包、演示）没有这一组：开了也没有人去开定位。
-        if model.locationAccessSource != nil { locationSection }
+        // 没接定位那一头的（裁掉了同机源的包、演示）没有这一组：那样的包里也没有保活，选哪一档都没有人去办。
+        if model.locationAccessSource != nil { callKeepAliveSection }
         // 没注册车载界面那种内容源的没有这一组（`CastPresentation.reconnectSetting` 给 nil）。
         if let row = model.presentation.reconnectSetting(model.snapshot) {
             Section {
@@ -205,23 +205,30 @@ struct SettingsView: View {
         }
     }
 
-    /// 「投屏期间使用定位」：对下一次投屏生效（`CastPresentation.locationSetting`）。开着而没有定位权限的：
-    /// 页脚上面多一句提醒的颜色的话（这一项这会儿不生效），开关下面多一个按钮——还没问过的点了弹系统的询问，
-    /// 不许用的去系统设置里这个 App 的那一页。
-    private var locationSection: some View {
-        let row = model.presentation.locationSetting(model.snapshot.settings, access: model.locationAccess)
+    /// 「通话期间保持运行」：三档里选一档，对下一次投屏生效（`CastPresentation.callKeepAliveSetting`）。选着
+    /// 「使用定位」而没有定位权限的：页脚上面多一句提醒的颜色的话（这一档这会儿不生效），那一行下面多一个
+    /// 按钮——还没问过的点了弹系统的询问，不许用的去系统设置里这个 App 的那一页。
+    private var callKeepAliveSection: some View {
+        let row = model.presentation.callKeepAliveSetting(
+            model.snapshot.settings, access: model.locationAccess)
         return Section {
-            Toggle(
-                isOn: Binding(
-                    get: { row.isOn },
-                    set: { model.setLocationWhileCasting($0) })
+            Picker(
+                selection: Binding(
+                    get: { row.selected },
+                    set: { model.setCallKeepAlive($0) })
             ) {
+                ForEach(row.options) { option in
+                    Text(option.title).tag(option.id)
+                }
+            } label: {
                 Label {
                     Text(row.title)
                 } icon: {
-                    SymbolTile(symbol: "location.fill", tint: .blue)
+                    SymbolTile(symbol: "phone.circle.fill", tint: .blue)
                 }
             }
+            // 只有三档：点一下就地弹出来选，不另进一页
+            .pickerStyle(.menu)
             if let action = row.action {
                 Button(action.title) {
                     switch action {

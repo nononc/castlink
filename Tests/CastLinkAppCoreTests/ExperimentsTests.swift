@@ -88,7 +88,7 @@ final class ExperimentsTests: XCTestCase {
 
         for other in [
             Experiments.videoBackpressure, Experiments.quietWhenSilent,
-            Experiments.cornerMasks, Experiments.audioFeedbackV2, Experiments.silenceThroughCalls,
+            Experiments.cornerMasks, Experiments.audioFeedbackV2,
         ] {
             XCTAssertFalse(untouched.isOn(other), "\(other) 默认必须保持关")
         }

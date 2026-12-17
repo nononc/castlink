@@ -67,9 +67,9 @@ enum LiveEnvironment {
     ///   - testPicture: 调试用：内容源换成一幅会动的测试画面（`TestPictureSource`，经手机上的真编码器），
     ///     不接车载界面。车载界面要手机的系统先来连才有画面；这一步通之前，拿它看下游——编码器、三种
     ///     接收端、真车机——在真机上通不通。
-    ///   - location: 定位那一头（`CastLocationKeepAlive`）：设置里「投屏期间使用定位」开着的那一遍投屏，保活
-    ///     在开投时叫它开定位；界面拿它问定位权限——两边要是同一个，所以由叫的人建好给进来。不给就自己建一个
-    ///     （界面那一头没接时）。
+    ///   - location: 定位那一头（`CastLocationKeepAlive`）：设置里「通话期间保持运行」选着「使用定位」的那一遍
+    ///     投屏，保活在开投时叫它开定位；界面拿它问定位权限——两边要是同一个，所以由叫的人建好给进来。不给就
+    ///     自己建一个（界面那一头没接时）。
     static func make(
         sources: [SourceOption] = [], notes: (any DiagnosticNotes)? = nil, carWiFi: CarWiFiVault? = nil,
         wifiOverride: CarWiFiCredentials? = nil, testPicture: Bool = false, startsSourceEarly: Bool = true,
@@ -155,11 +155,9 @@ enum LiveEnvironment {
         var keepAlive: (any CastKeepAlive)?
         // [裁:CarPlay同机 开始]
         // 车载界面跑在 App 自己的进程里：投屏期间循环播静音，不让系统在锁屏、离开 App 之后把 App 挂起。
-        // 定位那一头也交过去：设置里那一项开着的那一遍投屏，控制器在开投时告诉保活，保活叫它把定位开起来。
-        // 实验功能「通话时继续播放静音」：保活每到要不要让着通话的时候来问这一刻的值。
+        // 定位那一头也交过去：设置里选着「使用定位」的那一遍投屏，控制器在开投时告诉保活，保活叫它把定位开起来。
         keepAlive = LiveKeepAlive(
-            clock: clock, notes: notes, location: location ?? CastLocationKeepAlive(notes: notes),
-            playsThroughCalls: { experiments.isOn(Experiments.silenceThroughCalls) }
+            clock: clock, notes: notes, location: location ?? CastLocationKeepAlive(notes: notes)
         ) {
             musicProbe?.fields(at: $0) ?? []
         }
