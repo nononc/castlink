@@ -1788,6 +1788,18 @@ public struct CastCopy: Sendable, Equatable {
                 + "that starts casting when getting in the car.")
     }
 
+    // MARK: 「修改壁纸」
+
+    /// 设置页「修改壁纸」入口标题（仅宿主注入独立壁纸子包插槽时显示）。
+    public var wallpaperTitle: String { pick("修改壁纸", "Change Wallpaper") }
+    /// 设置页「修改壁纸」入口说明。
+    public var wallpaperFooter: String {
+        pick(
+            "替换本机车载界面系统壁纸缓存，支持原图备份与一键恢复，与投屏连接相互独立。",
+            "Replace the local in-car display wallpaper cache with automatic backup and one-tap restore, "
+                + "independent of casting.")
+    }
+
     /// 「开始投屏」那个操作的名字和说明。App 里向系统登记操作的地方用的是同样的字（系统要编进安装包的固定
     /// 写法），用例核两边一致。
     public var shortcutCastTitle: String { startCasting }

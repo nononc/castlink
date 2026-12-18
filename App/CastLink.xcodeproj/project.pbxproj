@@ -24,6 +24,10 @@
 		BB4DD0C4E68CCF413B72A814 /* CarPlaySameDevice in Frameworks */ = {isa = PBXBuildFile; productRef = C86936C90D811251C3A6998A /* CarPlaySameDevice */; };
 		9953ED7DDB9477B15B7394CD /* CarPlaySameDeviceApple in Frameworks */ = {isa = PBXBuildFile; productRef = 4BC3E3D660BC385283A31CCB /* CarPlaySameDeviceApple */; };
 /* [裁:CarPlay同机 结束] */
+/* [裁:CarPlay壁纸 开始] */
+		A1B2C3D4E5F60718293A4B5C /* CarPlayWallpaperCore in Frameworks */ = {isa = PBXBuildFile; productRef = B2C3D4E5F60718293A4B5C6D /* CarPlayWallpaperCore */; };
+		C3D4E5F60718293A4B5C6D7E /* CarPlayWallpaperUI in Frameworks */ = {isa = PBXBuildFile; productRef = D4E5F60718293A4B5C6D7E8F /* CarPlayWallpaperUI */; };
+/* [裁:CarPlay壁纸 结束] */
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -78,6 +82,8 @@
 				3CEE37672BAD8F668A217B31 /* SystemRuntime in Frameworks */,
 				BB4DD0C4E68CCF413B72A814 /* CarPlaySameDevice in Frameworks */, /* [裁:CarPlay同机] */
 				9953ED7DDB9477B15B7394CD /* CarPlaySameDeviceApple in Frameworks */, /* [裁:CarPlay同机] */
+				A1B2C3D4E5F60718293A4B5C /* CarPlayWallpaperCore in Frameworks */, /* [裁:CarPlay壁纸] */
+				C3D4E5F60718293A4B5C6D7E /* CarPlayWallpaperUI in Frameworks */, /* [裁:CarPlay壁纸] */
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -137,6 +143,8 @@
 				44B22DB2395262F4B3CB8BE9 /* SystemRuntime */,
 				C86936C90D811251C3A6998A /* CarPlaySameDevice */, /* [裁:CarPlay同机] */
 				4BC3E3D660BC385283A31CCB /* CarPlaySameDeviceApple */, /* [裁:CarPlay同机] */
+				B2C3D4E5F60718293A4B5C6D /* CarPlayWallpaperCore */, /* [裁:CarPlay壁纸] */
+				D4E5F60718293A4B5C6D7E8F /* CarPlayWallpaperUI */, /* [裁:CarPlay壁纸] */
 			);
 			productName = CastLink;
 			productReference = 8F84BC8A31D1A745557A6FE9 /* CastLink.app */;
@@ -169,6 +177,7 @@
 			minimizedProjectReferenceProxies = 1;
 			packageReferences = (
 				67934F762A2B6DEFB82084B8 /* XCLocalSwiftPackageReference ".." */,
+				E5F60718293A4B5C6D7E8F90 /* XCLocalSwiftPackageReference "../Packages/CarPlayWallpaper" */, /* [裁:CarPlay壁纸] */
 			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = 6E5C8B7C8351BFB5BC2AE7E8 /* Products */;
@@ -346,6 +355,12 @@
 			isa = XCLocalSwiftPackageReference;
 			relativePath = ..;
 		};
+/* [裁:CarPlay壁纸 开始] */
+		E5F60718293A4B5C6D7E8F90 /* XCLocalSwiftPackageReference "../Packages/CarPlayWallpaper" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = ../Packages/CarPlayWallpaper;
+		};
+/* [裁:CarPlay壁纸 结束] */
 /* End XCLocalSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
@@ -426,6 +441,18 @@
 			productName = CarPlaySameDeviceApple;
 		};
 /* [裁:CarPlay同机 结束] */
+/* [裁:CarPlay壁纸 开始] */
+		B2C3D4E5F60718293A4B5C6D /* CarPlayWallpaperCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = E5F60718293A4B5C6D7E8F90 /* XCLocalSwiftPackageReference "../Packages/CarPlayWallpaper" */;
+			productName = CarPlayWallpaperCore;
+		};
+		D4E5F60718293A4B5C6D7E8F /* CarPlayWallpaperUI */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = E5F60718293A4B5C6D7E8F90 /* XCLocalSwiftPackageReference "../Packages/CarPlayWallpaper" */;
+			productName = CarPlayWallpaperUI;
+		};
+/* [裁:CarPlay壁纸 结束] */
 /* End XCSwiftPackageProductDependency section */
 	};
 	rootObject = B68DF5FEE0CA34D956C04EE0 /* Project object */;

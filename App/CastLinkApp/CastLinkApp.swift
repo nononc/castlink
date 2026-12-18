@@ -34,11 +34,23 @@ struct CastLinkApp: App {
     }
 
     @ViewBuilder private func root(_ model: CastViewModel) -> some View {
+        let destination = wallpaperDestination(for: model)
         #if DEBUG
-        CastLinkRootView(model: model).task { await Startup.turnAsAsked() }
+        CastLinkRootView(model: model, wallpaperDestination: destination)
+            .task { await Startup.turnAsAsked() }
         #else
-        CastLinkRootView(model: model)
+        CastLinkRootView(model: model, wallpaperDestination: destination)
         #endif
+    }
+
+    private func wallpaperDestination(for model: CastViewModel) -> (@MainActor () -> AnyView)? {
+        // [裁:CarPlay壁纸 开始]
+        #if CASTLINK_EXPERIMENTAL_WALLPAPER
+        ExperimentalWallpaperRegistration.makeDestination(model: model, notes: startup.diagnosticNotes)
+        #else
+        // [裁:CarPlay壁纸 结束]
+        nil
+        #endif  // [裁:CarPlay壁纸]
     }
 }
 
@@ -94,6 +106,7 @@ final class Startup: ObservableObject {
     }
 
     @Published private(set) var model: CastViewModel?
+    private(set) var diagnosticNotes: DiagnosticsNotebook?
     /// 手机的温控档位和电量，变了就记进现场记录（`device.thermal` / `device.battery`）。
     private var deviceCondition: DeviceConditionWatcher?
     /// 进程被冻过没有、冻了多久（`process.frozen`）：全 App 只这一处记，App 一启动就看着。
@@ -209,6 +222,7 @@ final class Startup: ObservableObject {
         }
         #endif
         let diagnostics = Self.liveDiagnostics(copy)
+        diagnosticNotes = diagnostics?.notes
         if let notes = diagnostics?.notes {
             let watcher = DeviceConditionWatcher(notes: notes)
             watcher.start()
@@ -958,8 +972,7 @@ final class Startup: ObservableObject {
         }
     }
 
-    /// `-CastLinkSettings top|experiments|experimentChoice|diagnostics|certificate` 后面那个词；没给、给的不是
-    /// 这几个时为 nil。
+    /// `-CastLinkSettings` 后面的页面名。没有给出或不认识时为 nil。
     /// 只在演示模式里用（见 `run()` 里演示那一支）。
     private static func settingsStart(_ arguments: [String]) -> SettingsStart? {
         guard let index = arguments.firstIndex(of: "-CastLinkSettings"), index + 1 < arguments.count else {
@@ -971,6 +984,11 @@ final class Startup: ObservableObject {
         case "experimentChoice": return .experimentChoice
         case "diagnostics": return .diagnostics
         case "certificate": return .certificate
+        // [裁:CarPlay壁纸 开始]
+        #if CASTLINK_EXPERIMENTAL_WALLPAPER
+        case "wallpaper": return .wallpaper
+        #endif
+        // [裁:CarPlay壁纸 结束]
         default: return nil
         }
     }

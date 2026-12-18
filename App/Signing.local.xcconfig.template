@@ -8,3 +8,9 @@ DEVELOPMENT_TEAM = ABCDE12345
 // 必须是仓库之外的目录。带着它们打出来的安装包里有私钥，只能自己用。
 // CASTLINK_IDENTITY_DIR = $(HOME)/.mfi-cert
 // [裁:CarPlay同机 结束]
+
+// [裁:CarPlay壁纸 开始]
+// 用付费开发者账号在 Xcode 直接真机签名且希望启用 iOS 26.0–27.3b1 的 worse_query 通道时，可取消下一行注释以注入 App Group；
+// 使用 SideStore / AltStore / Impactor 侧载时工具会自动创建 App Group，走 hotd0g 通道则无需任何额外权限。
+// CODE_SIGN_ENTITLEMENTS = ../Packages/CarPlayWallpaper/Entitlements/CarPlayWallpaper.entitlements
+// [裁:CarPlay壁纸 结束]

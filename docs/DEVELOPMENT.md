@@ -224,6 +224,12 @@ Tools/bench/carplay-picture.sh --cores 0-2
 （单行 `// [裁:记号]`，多行 `[裁:记号 开始]` / `[裁:记号 结束]`）。`Tools/ci/check-removable.py <记号> <核>` 导出当前提交、
 按登记删除后在副本中运行门禁。
 
+「修改壁纸」由 `App/CastLink.xcconfig` 的 `CASTLINK_WALLPAPER` 控制（默认 `YES`；设为 `NO` 时 Debug 与 Release 构建均隐藏入口，
+且不向 `Info.plist` 添加任何文件共享声明）。注意仅关闭开关不会移除 Xcode 工程链接的子包代码与示例图片资源；
+正式发版若不提供该功能，须用 `CarPlay壁纸` 记号整块裁剪（`Tools/ci/check-removable.py CarPlay壁纸 <核>`），
+并在 Mac 上重新构建、核对实际安装包产物。它是[独立零依赖子包](../Packages/CarPlayWallpaper/README.md)，
+根目录的 `swift test` 不会执行子包测试，使用 `swift test --package-path Packages/CarPlayWallpaper` 独立运行全部子包测试。
+
 ## 7. 依赖管理
 
 依赖版本锁定在 `Package.resolved`（swift-crypto 3.15.1、swift-asn1 1.7.5）。CI 的构建与测试均带
@@ -322,7 +328,7 @@ Tools/xcode/build-ios.sh        # 针对 iOS 构建应用，不签名
 | `-CastLinkDemo` | 整个 App 跑在演示世界里（虚拟车机，不碰真网络） | 否（`#if DEBUG`） | 甲 | 界面 / 演示 | 无 |
 | `-CastLinkDemoBluetooth <情形>` | 与 `-CastLinkDemo` 同用：首页「蓝牙听到车机」那一组停在指定的情形上（`heard`/`unnamed`/`reaching`/`pairing`/`asking`/`handing`/`failed`/`pairingFailed`/`tour`；另有 `notHeard`/`notHeardOver`），供模拟器截图 | 否（`#if DEBUG`） | 甲 | 界面 / 演示 | 无 |
 | `-CastLinkOperate landscape\|portrait\|watch` | 与 `-CastLinkDemo -CastLinkAutoCast easyconn.reverse` 同用：一出画面就自动进整屏操作页并停住，供模拟器截图 | 否（`#if DEBUG`） | 甲 | 界面 / 演示 | 无 |
-| `-CastLinkSettings top\|experiments\|experimentChoice\|diagnostics\|certificate` | 与 `-CastLinkDemo` 同用：启动即停在设置页顶 / 实验功能二级页 / 三选一页 / 诊断组置顶 / 「MFi 证书」那一组和「关于」置顶，供模拟器截图 | 否（`#if DEBUG`） | 甲 | 界面 / 演示 | 无 |
+| `-CastLinkSettings top\|experiments\|experimentChoice\|diagnostics\|certificate\|wallpaper` | 与 `-CastLinkDemo` 同用：启动即停在设置页顶 / 实验功能二级页 / 三选一页 / 诊断组置顶 / 「MFi 证书」那一组和「关于」置顶 / 车载壁纸编辑器，供模拟器截图 | 否（`#if DEBUG`） | 甲 | 界面 / 演示 | 无 |
 | `-CastLinkDemoCertificate <情形>` | 与 `-CastLinkDemo` 同用：演示世界照指定的 MFi 证书情形答（`bundled` / `missing` / `imported` / `expired` / `unreadable`），不读文件、不碰钥匙串，供模拟器截图 | 否（`#if DEBUG`） | 甲 | 界面 / 演示 | 无 |
 | `-CastLinkOrientation landscape\|portrait\|roundtrip` | 界面一出来就请系统横屏或竖回（`UIWindowScene.requestGeometryUpdate`），供模拟器截图；横过去后模拟器不会自己转回，需带 `portrait` 或 `simctl erase`。`roundtrip`：起来 15 秒后横过去、再过 15 秒竖回来 | 否（`#if DEBUG`） | 甲 | 界面 / 演示 | 无 |
 | `-CastLinkAutoCast <接收端种类>` | 启动后等指定协议接收端出现即自动投（演示模式下也认，供模拟器截图） | 否（`#if DEBUG`） | 甲 | 苹果平台 | `debug.autocast sink= state=waiting\|starting\|already_casting\|stopping`（演示模式不记） |

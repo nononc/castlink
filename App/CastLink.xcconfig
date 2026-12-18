@@ -8,6 +8,15 @@ DEVELOPMENT_TEAM =
 CASTLINK_GIT_COMMIT =
 CASTLINK_BUILD_TIME =
 
+// [裁:CarPlay壁纸 开始]
+// 控制是否启用「设置 → 修改壁纸」（设为 NO 时 Debug 与 Release 均隐藏入口）。
+// 注意：仅设为 NO 只隐藏界面入口，不会从安装包中移除 Xcode 工程链接的子包代码与示例图片资源；
+// 正式发版若不提供此功能，须执行 `Tools/ci/check-removable.py CarPlay壁纸 <核>` 整块裁剪并核对实际打包产物。
+CASTLINK_WALLPAPER = YES
+CASTLINK_WALLPAPER_FLAG_YES = CASTLINK_EXPERIMENTAL_WALLPAPER
+SWIFT_ACTIVE_COMPILATION_CONDITIONS = $(inherited) $(CASTLINK_WALLPAPER_FLAG_$(CASTLINK_WALLPAPER))
+// [裁:CarPlay壁纸 结束]
+
 // [裁:CarPlay同机 开始]
 // 配件身份（certificate.p7b、leaf.cer、private.x963）打包时从这个目录放进安装包，见 Tools/xcode/embed-identity.sh。
 // 目录必须在仓库之外，文件永远不进仓库：自己打包要带自己的。给真机打包时目录里没有这三个文件、或者不是

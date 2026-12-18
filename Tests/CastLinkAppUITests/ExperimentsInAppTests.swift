@@ -53,6 +53,7 @@ final class ExperimentsInAppTests: XCTestCase {
         let expected: [(SettingsStart, [SettingsRoute])] = [
             (.top, []), (.diagnostics, []), (.certificate, []), (.experiments, [.experiments]),
             (.experimentChoice, [.experiments] + choicePage),
+            (.wallpaper, [.wallpaper]),  // [裁:CarPlay壁纸]
         ]
         for (start, path) in expected {
             let asked = CastViewModel(
@@ -61,6 +62,20 @@ final class ExperimentsInAppTests: XCTestCase {
             XCTAssertEqual(asked.settingsStart, start)
             XCTAssertEqual(asked.settingsPath, path, "\(start)")
         }
+
+        // [裁:CarPlay壁纸 开始]
+        // 当构建未注入壁纸目标页（如 CASTLINK_WALLPAPER = NO）时，根视图挂载不得保留空白的 .wallpaper 二级页路径
+        let withoutDestination = CastViewModel(
+            controller: world.controller,
+            initial: await world.controller.snapshot,
+            settingsStart: .wallpaper
+        )
+        _ = CastLinkRootView(model: withoutDestination, wallpaperDestination: nil)
+        XCTAssertEqual(
+            withoutDestination.settingsPath, [],
+            "wallpaperDestination 为 nil 时不得在设置导航栈中推入空白 .wallpaper 页面"
+        )
+        // [裁:CarPlay壁纸 结束]
     }
 
     /// 设置页上那一行写那一页里开着几个开关（默认开着的那一项也算）：拨开一项，视图模型手里那一份当场变，

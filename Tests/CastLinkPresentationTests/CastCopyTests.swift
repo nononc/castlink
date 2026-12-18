@@ -109,6 +109,17 @@ final class CastCopyTests: XCTestCase {
         XCTAssertEqual(CastCopy.english.resolutionName(.uhd2160), "3840 × 2160")
     }
 
+    func testWallpaperEntryDescribesSystemCacheReplacementWithBackupAndRestore() {
+        let chinese = CastCopy.chineseSimplified
+        let english = CastCopy.english
+        XCTAssertEqual(chinese.wallpaperTitle, "修改壁纸")
+        XCTAssertEqual(english.wallpaperTitle, "Change Wallpaper")
+        XCTAssertTrue(chinese.wallpaperFooter.contains("壁纸缓存"))
+        XCTAssertTrue(chinese.wallpaperFooter.contains("备份"))
+        XCTAssertTrue(english.wallpaperFooter.contains("wallpaper cache"))
+        XCTAssertTrue(english.wallpaperFooter.contains("restore"))
+    }
+
     func testParameterizedCopy() {
         XCTAssertEqual(CastCopy.chineseSimplified.statusReconnecting(attempt: 3), "连接中断，正在重新连接（第 3 次）")
         XCTAssertEqual(

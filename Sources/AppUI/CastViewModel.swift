@@ -65,6 +65,7 @@ public enum SettingsStart: Sendable, Equatable {
     case diagnostics
     /// 设置页，把「MFi 证书」那一组和「关于」提到最前面画（同上）：看得到这种包里证书那两处出不出现、写的什么。
     case certificate
+    case wallpaper  // [裁:CarPlay壁纸]
 }
 
 /// 设置那一栏里按值推进去的页：用户点进去和调试启动参数直接停在上面走同一条路（`CastViewModel.settingsPath`）。
@@ -75,6 +76,8 @@ public enum SettingsRoute: Hashable, Sendable {
     case experimentChoice(String)
     /// 「快捷指令」：建自动化的步骤那一页。
     case shortcuts
+    /// 「修改壁纸」：由宿主组合根按需注入的系统壁纸更换工作台。
+    case wallpaper
 }
 
 /// 「快捷指令」里的一个操作运行一次之后交回去的：那一句话，和算不算没办成。没办成的由「快捷指令」把这一句
@@ -363,6 +366,7 @@ public final class CastViewModel: ObservableObject {
         switch start {
         case .top, .diagnostics, .certificate:
             return []
+        case .wallpaper: return [.wallpaper]  // [裁:CarPlay壁纸]
         case .experiments:
             return [.experiments]
         case .experimentChoice:

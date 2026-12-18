@@ -17,6 +17,10 @@ jobs:
         run: swift build --disable-automatic-resolution
       - name: Test
         run: swift test --disable-automatic-resolution
+      # [裁:CarPlay壁纸 开始]
+      - name: Test standalone wallpaper package
+        run: swift test --package-path Packages/CarPlayWallpaper --disable-automatic-resolution
+      # [裁:CarPlay壁纸 结束]
       - name: Format lint
         run: swift format lint --strict --configuration .swift-format --recursive Sources Tests
       - name: No third-party names in UI text
@@ -78,6 +82,10 @@ jobs:
         run: swift test --disable-automatic-resolution --skip AppleAdapterTests
       - name: Test Apple adapters against the real frameworks
         run: swift test --disable-automatic-resolution --filter AppleAdapterTests
+      # [裁:CarPlay壁纸 开始]
+      - name: Test standalone wallpaper package and Image I/O
+        run: swift test --package-path Packages/CarPlayWallpaper --disable-automatic-resolution
+      # [裁:CarPlay壁纸 结束]
 
   # iOS：只编译，不跑测试（测试都跑在 macOS / Linux 上）。castlink-preview 用了 iOS 上没有的 Process，
   # 所以不编整个包，按产品逐个编。下面这些产品的依赖合起来要盖住全部库 target，例外只有
@@ -93,6 +101,13 @@ jobs:
           xcodebuild -showsdks | grep -i ios
       - name: Schemes
         run: xcodebuild -list
+      # [裁:CarPlay壁纸 开始]
+      - name: Build standalone wallpaper UI
+        working-directory: Packages/CarPlayWallpaper
+        run: >-
+          xcodebuild build -quiet -scheme CarPlayWallpaperUI -disableAutomaticPackageResolution
+          -destination 'generic/platform=iOS Simulator' -derivedDataPath .build/xcode CODE_SIGNING_ALLOWED=NO
+      # [裁:CarPlay壁纸 结束]
       - name: Build library products for iOS Simulator
         run: |
           set -eo pipefail

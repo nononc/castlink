@@ -11,3 +11,6 @@ CarPlay同机 Sources/Experimental/CarPlaySameDeviceApple
 CarPlay同机 Sources/Experimental/CoreAccessoriesBridge
 CarPlay同机 Tests/CarPlaySameDeviceTests
 CarPlay同机 Tests/CarPlaySameDeviceAppleTests
+
+# 独立零依赖壁纸子包（设置 → 修改壁纸）
+CarPlay壁纸 Packages/CarPlayWallpaper

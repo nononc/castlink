@@ -13,6 +13,7 @@ import AppIntents
 @MainActor
 struct SettingsView: View {
     @ObservedObject var model: CastViewModel
+    var hasWallpaperEntry = false
     @Environment(\.openURL) private var openURL
     @State private var confirmsClearingDiagnostics = false
 
@@ -63,6 +64,7 @@ struct SettingsView: View {
     /// 单拿出来是为了上面那一页的结果构造器里直接摆的项不超过十个。
     @ViewBuilder
     private func trailingSections(diagnosticsFirst: Bool, certificateFirst: Bool) -> some View {
+        if hasWallpaperEntry { wallpaperSection }
         if !certificateFirst { CertificateSettingsSection(model: model) }
         if !diagnosticsFirst {
             diagnosticsSection
@@ -262,6 +264,22 @@ struct SettingsView: View {
             }
         } footer: {
             Text(copy.shortcutsFooter)
+        }
+    }
+
+    /// 「修改壁纸」：由宿主组合根通过通用插槽注入独立壁纸子包页面，未装配时不展示此行。
+    private var wallpaperSection: some View {
+        let copy = model.copy
+        return Section {
+            NavigationLink(value: SettingsRoute.wallpaper) {
+                Label {
+                    Text(copy.wallpaperTitle)
+                } icon: {
+                    SymbolTile(symbol: "photo.on.rectangle.angled", tint: .indigo)
+                }
+            }
+        } footer: {
+            Text(copy.wallpaperFooter)
         }
     }
 

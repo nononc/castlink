@@ -7,12 +7,20 @@ import SwiftUI
 @MainActor
 public struct CastLinkRootView: View {
     @ObservedObject private var model: CastViewModel
+    private let wallpaperDestination: (@MainActor () -> AnyView)?
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.colorScheme) private var colorScheme
     @State private var showsManualEntry = false
 
-    public init(model: CastViewModel) {
+    public init(
+        model: CastViewModel,
+        wallpaperDestination: (@MainActor () -> AnyView)? = nil
+    ) {
         self.model = model
+        self.wallpaperDestination = wallpaperDestination
+        if wallpaperDestination == nil, model.settingsPath.contains(.wallpaper) {
+            model.settingsPath.removeAll { $0 == .wallpaper }
+        }
     }
 
     public var body: some View {
@@ -73,12 +81,16 @@ public struct CastLinkRootView: View {
             .tabItem { Label(copy.tabCast, systemImage: "airplayvideo") }
             .tag(CastTab.cast)
             NavigationStack(path: $model.settingsPath) {
-                SettingsView(model: model)
+                SettingsView(model: model, hasWallpaperEntry: wallpaperDestination != nil)
                     .navigationDestination(for: SettingsRoute.self) { route in
                         switch route {
                         case .experiments: ExperimentsPage(model: model)
                         case .experimentChoice(let id): ExperimentChoicePage(model: model, id: id)
                         case .shortcuts: ShortcutsPage(model: model)
+                        case .wallpaper:
+                            if let wallpaperDestination {
+                                wallpaperDestination()
+                            }
                         }
                     }
             }

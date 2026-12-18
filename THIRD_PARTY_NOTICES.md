@@ -241,5 +241,74 @@ These further-upstream projects have not been compared with our files directly; 
   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
   ```
 
+### From worse_query — <https://github.com/forcequitOS/worse_query> (compared at commit `d1540e2`)
+
+- `Packages/CarPlayWallpaper/Sources/WallpaperSandboxBridge/WallpaperSandboxBridge.m` and
+  `Packages/CarPlayWallpaper/Sources/CarPlayWallpaperCore/WallpaperSandboxProviders.swift` (the `libsystem_containermanager.dylib`
+  class-7 / part-3 App Group `Library/Caches` token query sequence) ← `worse_query/worse_query.m`. Upstream file header:
+
+  ```text
+  /*
+   worse_query - A sandbox escape PoC for iOS 26 and 27, again.
+   Copyright (C) 2026 Taj C (forcequit)
+
+   This program is free software: you can redistribute it and/or modify
+   it under the terms of the GNU General Public License as published by
+   the Free Software Foundation, either version 3 of the License, or
+   (at your option) any later version.
+  */
+  ```
+
+### From hotd0g — <https://github.com/lostfnm/hotd0g> (compared at commit `7419636`)
+
+- `Packages/CarPlayWallpaper/Sources/WallpaperSandboxBridge/WallpaperSandboxBridge.m`,
+  `Packages/CarPlayWallpaper/Sources/CarPlayWallpaperCore/Hotd0gBookmarkCodec.swift`, and
+  `Packages/CarPlayWallpaper/Sources/CarPlayWallpaperCore/WallpaperSandboxProviders.swift` (the `com.apple.siri.VoiceShortcuts.xpc`
+  `resolveBookmarkData:completion:` call, `NSURL` bookmark `0x2070` TOC re-serialization, and `PhotosFileProvider` / `LocalStorage`
+  `fid=` grant routes) ← `poc/hotd0g/Hotd0gShim.m`. Upstream file header:
+
+  ```text
+  /*
+   hotd0g - A sandbox escape for iOS 15.0 - 27.3 (RC).
+   Copyright (C) 2026 Simon Münch (lostfnm)
+
+   This program is free software: you can redistribute it and/or modify
+   it under the terms of the GNU General Public License as published by
+   the Free Software Foundation, either version 3 of the License, or
+   (at your option) any later version.
+  */
+  ```
+
+### From WQFiles — <https://github.com/kolbicz/WQFiles> (compared at commit `6ffccb4`)
+
+- `Packages/CarPlayWallpaper/Sources/CarPlayWallpaperCore/WorseQueryCacheSwap.swift`,
+  `Packages/CarPlayWallpaper/Sources/CarPlayWallpaperCore/Hotd0gBookmarkCodec.swift`,
+  `Packages/CarPlayWallpaper/Sources/CarPlayWallpaperCore/LaunchServicesStoreParser.swift`,
+  `Packages/CarPlayWallpaper/Sources/CarPlayWallpaperCore/WallpaperSandboxProviders.swift`, and
+  `Packages/CarPlayWallpaper/Sources/WallpaperSandboxBridge/WallpaperSandboxBridge.m` (durable marker-backed `Library/Caches` swap
+  recovery, `0xF080`/`0xF081` bookmark extension stripping, `CSStore2` record-layout tables, and `siriactionsd` signing-identity
+  diagnostics) ← `WQAccessSafety.h`, `WQAccess.m`, `WQHotdog.m`, `WQLaunchServices.m`. Upstream file header (`WQHotdog.m`):
+
+  ```text
+  // WQHotdog.m
+  // WQ Files
+  //
+  // hotd0g by Simon Münch (lostfnm), https://github.com/lostfnm/hotd0g,
+  // GPL-3.0-or-later. See WQHotdog.h for what the bug is.
+  ```
+
+  The `LICENSE` at the root of the WQFiles repository is the GNU General Public License version 3 (`GPL-3.0-or-later`).
+
+### From CarCanvas — <https://github.com/LinkPass888/CarCanvas> (compared at commit `1378038`)
+
+- `Packages/CarPlayWallpaper/Sources/WallpaperSandboxBridge/WallpaperSandboxBridge.m`,
+  `Packages/CarPlayWallpaper/Sources/CarPlayWallpaperCore/CPBitmapTemplate.swift`,
+  `Packages/CarPlayWallpaper/Sources/CarPlayWallpaperCore/CarPlayContainerLocator.swift`, and
+  `Packages/CarPlayWallpaper/Sources/CarPlayWallpaperUI/CPBitmapCodec.swift` (runtime ABI verification of `UIImage`
+  `writeToCPBitmapFile:flags:` / `imageWithContentsOfCPBitmapFile:flags:`, `.cpbitmap` 28-byte trailer validation, and verified
+  container identity binding) ← `CarCanvas/Features/Wallpaper/CCBitmapWriter.m`,
+  `CarCanvas/Features/Wallpaper/CPBitmapTemplate.swift`, `CarCanvas/Features/Backend/ContainerResolver.swift`. The `LICENSE` at the
+  root of the CarCanvas repository is the GNU General Public License version 3.
+
 The full text of the GNU Affero General Public License version 3 is in [`LICENSE`](LICENSE). The GNU General Public License
 version 3 referred to by the upstream headers above is published at <https://www.gnu.org/licenses/gpl-3.0.txt>.
