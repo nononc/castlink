@@ -129,13 +129,20 @@ extension StudioCopy {
     var previewHint: String {
         text("切换比例只影响预览，不会更改导出尺寸。", "Changing the preview won’t resize the exported image.")
     }
-    var previewOnly: String { text("轻点壁纸，仅预览", "Tap to preview only") }
-    var editOffline: String { text("独立制图与导出", "Separate photo editor") }
-    var draftHint: String {
-        text(
-            "打开本机草稿或示例照片，不会载入上方选中的壁纸。",
-            "Opens your local draft or a sample, not the wallpaper selected above.")
+    var previewTitle: String { text("车机预览", "Car preview") }
+    var previewOnly: String { text("轻点缩略图仅预览", "Tap a thumbnail to preview only") }
+    var manage: String { text("管理壁纸", "Manage wallpapers") }
+    var create: String { text("制作与导出", "Create and export") }
+    var loading: String { text("正在载入壁纸", "Loading wallpapers") }
+    func managementSummary(count: Int, pending: Int) -> String {
+        if pending > 0 {
+            return text("\(pending) 张修改待应用", pending == 1 ? "1 pending change" : "\(pending) pending changes")
+        }
+        guard count > 0 else { return text("查看壁纸状态", "Check wallpaper availability") }
+        return text("\(count) 张壁纸", count == 1 ? "1 wallpaper" : "\(count) wallpapers")
     }
+    var editOffline: String { text("独立制图与导出", "Photo editor") }
+    var draftHint: String { text("从本机草稿或示例开始", "Start from a draft or sample") }
     var noPreview: String { text("暂无预览图", "Preview unavailable") }
     var help: String { text("帮助", "Help") }
     var wallpaperHelp: String { text("壁纸帮助", "Wallpaper help") }

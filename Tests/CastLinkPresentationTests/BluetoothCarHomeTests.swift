@@ -1301,6 +1301,22 @@ final class BluetoothCarHomeTests: XCTestCase {
         XCTAssertEqual(english.copy.probedSubtitle, "Found by scanning")
     }
 
+    func testRunningScanSeparatesTheReadableTitleAndTheNumericMeter() throws {
+        func displayed(_ tried: Int, _ total: Int) -> ReceiverScanGroup {
+            ReceiverScanGroup(offer: .scanningWholeNetwork(tried: tried, total: total))
+        }
+        let meter = try XCTUnwrap(displayed(16, 253).meter)
+        XCTAssertEqual(meter.count, "16 / 253")
+        XCTAssertEqual(meter.fraction, 16.0 / 253.0, accuracy: 0.0001)
+        XCTAssertEqual(displayed(-1, 253).meter?.count, "0 / 253")
+        XCTAssertEqual(displayed(254, 253).meter?.fraction, 1)
+        XCTAssertNil(displayed(0, 0).meter, "总数未知时不画空进度或 0 / 0")
+        XCTAssertNil(ReceiverScanGroup(offer: .offer).meter)
+        XCTAssertNil(ReceiverScanGroup(offer: .nothingFound).meter)
+        XCTAssertEqual(chinese.copy.scanningForCars, "正在查找车机")
+        XCTAssertEqual(CastCopy.english.scanningForCars, "Looking for cars")
+    }
+
     /// 正找着的那一遍一直摆着：找到了一台、清单里有了行，进度和「停止扫描」也还在（要停得下来）；蓝牙那一头正在办、
     /// 手机这时离开了 Wi‑Fi 也还在。找完了、清单里有车机：不摆。
     func testAScanInProgressStaysOnScreenEvenAfterACarIsListed() async throws {

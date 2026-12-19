@@ -758,6 +758,11 @@ final class CarTableTests: XCTestCase {
         XCTAssertEqual(blank.submitTitle, "开始投屏")
         XCTAssertEqual(blank.footer, "填写车机热点的名称和密码。CastLink 将连接该热点并查找车机。")
         XCTAssertEqual([blank.nameLabel, blank.passwordLabel], ["名称", "密码"])
+        XCTAssertEqual([blank.namePlaceholder, blank.passwordPlaceholder], ["必填", "必填"])
+        let englishBlank = english.addCarSection(WiFiForm())
+        XCTAssertEqual(
+            [englishBlank.namePlaceholder, englishBlank.passwordPlaceholder], ["Required", "Required"])
+        XCTAssertEqual(english.wifiSection(WiFiForm(), saved: nil).passwordPlaceholder, "Hotspot password")
         XCTAssertNil(blank.submit)
         XCTAssertNil(blank.problem, "还没填：不说哪里不对")
         XCTAssertNil(chinese.addCarSection(WiFiForm(networkName: "Car-AP-TEST")).submit, "只填了名称")

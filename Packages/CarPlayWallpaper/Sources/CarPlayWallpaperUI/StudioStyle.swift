@@ -144,13 +144,17 @@ struct StudioNightSlider: View {
 struct WallpaperHelpButton: View {
     let copy: StudioCopy
     let action: () -> Void
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
         Button(action: action) {
-            Label(copy.help, systemImage: "questionmark.circle")
-                .labelStyle(.titleAndIcon)
-                .font(.body.weight(.medium))
-                .frame(minHeight: 44)
+            HStack(spacing: 6) {
+                Image(systemName: "questionmark.circle")
+                if typeSize < .xxLarge { Text(copy.help) }
+            }
+            .font(.body.weight(.medium))
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(Rectangle())
         }
         .accessibilityLabel(copy.wallpaperHelp)
         .accessibilityIdentifier("wallpaper.help")

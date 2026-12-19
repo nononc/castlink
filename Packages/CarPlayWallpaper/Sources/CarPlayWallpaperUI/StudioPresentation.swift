@@ -1,5 +1,35 @@
 import WallpaperEditing
 
+/// 一组能有两种外观。选组、按外观筛选和批量操作的出现条件各不相同。
+struct WallpaperSections {
+    let count: Int
+    let showsThumbnails: Bool
+    let showsFilter: Bool
+    let showsApplyBar: Bool
+    var showsBatch: Bool { count > 1 }
+
+    init(variants: [(day: Bool, night: Bool)], pending: Int) {
+        let days = variants.filter(\.day).count
+        let nights = variants.filter(\.night).count
+        count = days + nights
+        showsThumbnails = variants.count > 1
+        showsFilter = days > 0 && nights > 0
+        showsApplyBar = count > 0 && pending > 0
+    }
+
+    func effectiveFilter(_ selected: WallpaperAppearanceFilter) -> WallpaperAppearanceFilter {
+        showsFilter ? selected : .all
+    }
+
+    func includes(day: Bool, night: Bool, filter: WallpaperAppearanceFilter) -> Bool {
+        switch effectiveFilter(filter) {
+        case .all: day || night
+        case .light: day
+        case .dark: night
+        }
+    }
+}
+
 /// A variant may exist even when its pixel dimensions are unavailable.
 struct CropAppearance {
     struct Variant {

@@ -152,10 +152,49 @@ struct StudioPresentationTests {
     @Test func galleryExplainsThatTheStudioIsAnIndependentDraft() {
         let zh = StudioCopy(language: .chinese)
         let en = StudioCopy(language: .english)
+        #expect(zh.manage == "管理壁纸")
+        #expect(zh.create == "制作与导出")
+        #expect(zh.managementSummary(count: 1, pending: 0) == "1 张壁纸")
+        #expect(zh.managementSummary(count: 2, pending: 1) == "1 张修改待应用")
+        #expect(en.managementSummary(count: 1, pending: 0) == "1 wallpaper")
+        #expect(en.managementSummary(count: 8, pending: 2) == "2 pending changes")
         #expect(zh.previewOnly.contains("仅预览"))
         #expect(zh.editOffline.contains("独立"))
-        #expect(zh.draftHint.contains("草稿"))
-        #expect(en.draftHint.contains("draft"))
+        #expect(en.editOffline == "Photo editor")
+        #expect(zh.draftHint == "从本机草稿或示例开始")
+        #expect(en.draftHint == "Start from a draft or sample")
+        #expect(zh.scope.contains("不会更改系统壁纸"))
+        #expect(en.scope.contains("does not change"))
+    }
+
+    @Test func theSingleDayScreenDoesNotRepeatTheImageOrShowEmptyActions() {
+        let single = WallpaperSections(variants: [(true, false)], pending: 0)
+        #expect(single.count == 1)
+        #expect(!single.showsThumbnails)
+        #expect(!single.showsFilter)
+        #expect(!single.showsBatch)
+        #expect(!single.showsApplyBar)
+        #expect(single.effectiveFilter(.dark) == .all, "刷新后不能用旧筛选藏起唯一一张")
+        let night = WallpaperSections(variants: [(false, true)], pending: 1)
+        #expect(night.effectiveFilter(.light) == .all)
+        #expect(night.showsApplyBar)
+        let empty = WallpaperSections(variants: [], pending: 1)
+        #expect(!empty.showsApplyBar && !empty.showsThumbnails && !empty.showsFilter)
+    }
+
+    @Test func groupsAndDayNightChoicesAreIndependent() {
+        let pair = WallpaperSections(variants: [(true, true)], pending: 0)
+        #expect(!pair.showsThumbnails && pair.showsFilter && pair.showsBatch)
+        #expect(pair.effectiveFilter(.dark) == .dark)
+        let days = WallpaperSections(variants: [(true, false), (true, false)], pending: 1)
+        #expect(days.showsThumbnails && !days.showsFilter && days.showsBatch && days.showsApplyBar)
+        let mixed = WallpaperSections(variants: [(false, true), (true, true), (true, false)], pending: 0)
+        #expect(mixed.count == 4)
+        #expect(mixed.showsThumbnails && mixed.showsFilter)
+        #expect(!mixed.includes(day: true, night: false, filter: .dark))
+        #expect(!mixed.includes(day: false, night: true, filter: .light))
+        #expect(mixed.includes(day: false, night: true, filter: .all))
+        #expect(mixed.includes(day: true, night: true, filter: .light))
     }
 
     @Test func selectingBothLooksNeverDimsTheDayPreview() {

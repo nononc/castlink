@@ -72,7 +72,7 @@
   .side-card .preview small { max-width: 100%; }
   .side-card .preview-hint { overflow-wrap: anywhere; }
   .cp-fit .cp { position: absolute; inset: 0; }
-  button.reveal { border: 0; background: none; padding: 0 0 0 8px; margin: 0; color: var(--secondary, #8e8e93); cursor: pointer; display: flex; align-items: center; }
+  button.reveal { border: 0; background: none; flex: none; width: 44px; height: 44px; color: var(--secondary, #8e8e93); cursor: pointer; display: grid; place-items: center; }
   button.reveal svg { width: 20px; height: 20px; }
   .stats { display: grid; grid-template-columns: auto minmax(0, 1fr); column-gap: 12px; row-gap: 4px; margin: 0; padding: 10px 16px; font-size: calc(13px * var(--dt)); font-variant-numeric: tabular-nums; }
   .stats dt { color: var(--secondary, #8e8e93); }
@@ -225,10 +225,11 @@
   .sb { height: 54px; flex: none; display: flex; align-items: center; justify-content: space-between; padding: 6px 30px 0 52px; font-weight: 600; font-size: 17px; letter-spacing: -.3px; }
   .sb .r { display: flex; gap: 6px; align-items: center; }
   .sb .sb-cell { font-size: 15px; font-weight: 600; letter-spacing: -.2px; }
-  /* 实验功能里几选一的那一行：标题和右边当前那一档一行（标题放不下时折行的是它，那一档整个留在右边），下面一句说明 */
-  .experiment-choice-row .choice-head { display: flex; align-items: baseline; gap: 8px; }
+  /* 选项过长时移到标题下方，保留完整的值。 */
+  .experiment-choice-row .choice-head { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 8px; }
   .experiment-choice-row .choice-head .t { flex: 1 1 auto; min-width: 0; }
-  .experiment-choice-row .choice-value { flex: none; white-space: nowrap; color: var(--label2); }
+  .experiment-choice-row .choice-value { max-width: 100%; overflow-wrap: anywhere; color: var(--label2); }
+  .ios.ax .choice-head { flex-direction: column; align-items: flex-start; }
   /* 用不了的那一项（= Toggle 的 .disabled）：标题、说明灰着；开关灰着、拨不动（见下面「点不了的开关」） */
   .experiment-off .t, .experiment-off .s { opacity: .45; }
   /* 点不了的开关 */
@@ -365,6 +366,7 @@
   /* 首页一台车机的状态那一行：名字和下面一句各占一行，放不下截断，状态怎么变行高都不变；按钮在下面单独一行 */
   /* 选择列表里选中那一项的对勾：右边那一格里的图标本身没有尺寸，不给就是 0×0、看不见 */
   .trail .tint svg { width: calc(17px * var(--dt)); height: calc(17px * var(--dt)); display: block; }
+  .trail .tint:has(svg) { flex: none; }
   .home-row .rt { min-width: 0; }
   .home-row .rt .t, .home-row .rt .s { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   /* 首页那张车机表（预设 carlist-*）：左边图示右下角的绿点是搜到了，没搜到的图示是灰的；紧跟在名字后面画怎么搜到的
@@ -390,7 +392,62 @@
   .rt .s.hist-failed, .rt .t.hist-failed { color: var(--red); }
   .rt .s.warn-text, .rt .t.warn-text, .gf .warn-text { color: var(--orange); }
   .gf .warn-text { display: block; margin-bottom: 4px; }
-  .num.code { font-size: calc(12px * var(--dt)); color: var(--label2); }
+  /* 详情里的等候图标只与状态对齐，长说明不参与这一行的居中。 */
+  .detail-head:has(.spin) { display: grid; grid-template-columns: 29px minmax(0,1fr); gap: 4px 12px; }
+  .detail-head:has(.spin) .rt { display: contents; }
+  .detail-head:has(.spin) .s { grid-column: 2; }
+  .detail-head:has(.spin) .state-mark .spin { width: 20px; height: 20px; }
+  .content:not([data-route="cast:root"]) .row .rt :is(.t,.s) { overflow: visible; overflow-wrap: anywhere; white-space: normal; }
+  .content:not([data-route="cast:root"]) .row .trail { min-width: 0; overflow-wrap: anywhere; }
+  .content:not([data-route="cast:root"]) .row .trail > span { min-width: 0; }
+  .num.code { font: calc(12px * var(--dt))/1.45 var(--mono); letter-spacing: 0; color: var(--label2); }
+  .history-stages { container-type: inline-size; }
+  .history-stages .row:has(.code) { display: grid; grid-template-columns: 24px minmax(0,1fr); gap: 4px 12px; align-items: start; }
+  .history-stages .row:has(.code) .trail { grid-column: 2; max-width: 100%; text-align: left; }
+  @container (max-width: 330px) {
+    .history-stages .row:first-child { display: grid; grid-template-columns: 24px minmax(0,1fr); gap: 4px 12px; }
+    .history-stages .row:first-child .trail { grid-column: 2; max-width: 100%; text-align: left; }
+  }
+  /* 对齐原生 AdaptiveValueLine。保留右侧箭头；标题与值分行，长错误码可用整列宽度。 */
+  .ios.ax .content:not([data-route="cast:root"]) .row:has(> .trail) {
+    display: grid; grid-template-columns: auto minmax(0,1fr) auto; gap: 5px 0; padding-block: 14px;
+  }
+  .ios.ax .content:not([data-route="cast:root"]) .row:has(> .trail) > :is(.glyph,.tile) { grid-area: 1 / 1; margin-right: 12px; }
+  .ios.ax .content:not([data-route="cast:root"]) .row:has(> .trail) > .rt { grid-area: 1 / 2; }
+  .ios.ax .content:not([data-route="cast:root"]) .row:has(> .trail) > .chev { grid-area: 1 / 3 / 3 / 4; margin-left: 10px; }
+  .ios.ax .content:not([data-route="cast:root"]) .row > .trail { grid-area: 2 / 2; max-width: 100%; justify-content: flex-start; text-align: left; font-size: calc(15px * var(--dt)); }
+  .ios.ax .content:not([data-route="cast:root"]) .row :is(.tile,.glyph) { align-self: start; margin-top: 3px; }
+  .ios.ax .content .row:has(.switch) > .tile { display: none; }
+  .ios.ax :is(.row .rt, .home-action, .gf, .gh, .chart-head) { overflow-wrap: anywhere; }
+  .ios.ax .cert-head, .ios.ax .chart-head { flex-direction: column; align-items: flex-start; gap: 4px; }
+  .ios.ax .repo-link .repo-address { display: inline; white-space: normal; overflow-wrap: anywhere; }
+  .ios.ax .repo-link .repo-head { overflow: visible; }
+  /* 仅在隔离的壁纸示例中显示；图案由渐变生成，锁和取消两个按钮不嵌套。 */
+  .wallpaper-sample { background: var(--cast-cell); border-radius: 18px; padding: 12px; color: var(--cast-text); }
+  .sample-caption { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px; font-size: calc(15px * var(--dt)); font-weight: 600; }
+  .sample-caption small { font: calc(11px * var(--dt)) var(--mono); color: var(--cast-info); }
+  .sample-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: 10px; }
+  .ios.ax .sample-pair { grid-template-columns: 1fr; }
+  .sample-picture { position: relative; height: 102px; overflow: hidden; border-radius: 12px; background: linear-gradient(125deg, #b9dbff, #6473da); }
+  .sample-picture.night { background: linear-gradient(125deg,#233964,#151637); }
+  .sample-picture.staged { box-shadow: inset 0 0 0 2px var(--cast-action); }
+  .sample-picture .sample-edit { position: absolute; inset: 2px; border-radius: 10px; background:
+    radial-gradient(ellipse 85% 130% at 105% 130%, #1d33b9 40%, transparent 41%),
+    radial-gradient(ellipse 93% 85% at 64% 130%, #7885fd 80%, transparent 81%),
+    radial-gradient(ellipse 83% 144% at 0% 132%, #568aff 58%, transparent 59%); }
+  .night .sample-edit { opacity: .42; }
+  .sample-picture.alternate .sample-edit { filter: hue-rotate(54deg); }
+  .sample-picture::after { content: ""; pointer-events: none; position: absolute; inset: 6px auto 6px 6px; width: 15px; border-radius: 5px; background:
+    radial-gradient(circle at 50% 10px,#19264d 3px,transparent 3.5px), radial-gradient(circle at 50% 22px,#19264d 3px,transparent 3.5px),
+    radial-gradient(circle at 50% calc(100% - 10px),#19264d 3px,transparent 3.5px), #ffffffab; }
+  .sample-picture b { position: absolute; top: 12px; left: 26px; background: var(--cast-action); font-size: 11px; padding: 2px 6px; border-radius: 5px; color: white; pointer-events: none; }
+  .sample-picture .sample-hit { position: absolute; right: 0; display: grid; place-items: center; width: 44px; height: 44px; color: white; }
+  .sample-hit[data-act="sample-discard"] { top: 0; }
+  .sample-hit[data-act="sample-lock"] { bottom: 0; }
+  .sample-hit svg { width: 20px; height: 20px; padding: 3px; border-radius: 50%; background: #0008; }
+  .sample-hit[data-act="sample-lock"] svg { width: 24px; height: 24px; padding: 5px; border-radius: 6px; }
+  .sample-sub { display: flex; align-items: center; justify-content: space-between; gap: 6px; color: var(--cast-info); font-size: calc(12px * var(--dt)); }
+  .sample-sub button { color: var(--cast-ink); min-width: 44px; min-height: 44px; text-align: right; font-weight: 600; }
   .pill-btn { flex: none; display: inline-flex !important; align-items: center; justify-content: center; min-height: 44px; border-radius: 999px !important;
     background: var(--fill3) !important; color: var(--tint) !important; font-weight: 600 !important; font-size: calc(15px * var(--dt)) !important; padding: 0 16px !important; }
   .url { font-family: var(--mono); font-size: calc(15px * var(--dt)); color: var(--label); letter-spacing: 0; word-break: break-all; }
@@ -636,7 +693,8 @@
   .sheet .list { background: var(--elev); }
   .sheet .grab { width: 36px; height: 5px; border-radius: 3px; background: var(--fill); margin: 5px auto 0; flex: none; }
   .sheet .segwrap { margin: 0 0 0; }
-  .field-row .t { flex: none; width: 4.2em; }
+  .field-row .t { flex: none; min-width: 4.2em; }
+  .sheet .field-row:has([data-wifi], [data-add-car]) { min-height: 52px; gap: 8px; padding-block: 4px; }
   .field { flex: 1; min-width: 0; border: 0; outline: 0; background: transparent; color: var(--label); font-size: calc(17px * var(--dt)); letter-spacing: -.41px; text-align: right; padding: 0; user-select: text; }
   /* 最大的几档辅助字号（--dt ≥ 1.6，约 AX1 起，= App 的 isAccessibilitySize）：首页那一行的名字和那一句最多折三行（实时三行的值哪一档字号都是放不下就折、不设上限，见 .stats dd）；
      Wi‑Fi 表单标题在上、输入框在下（同一行里输入框只剩几个字宽） */
@@ -649,7 +707,8 @@
   .ios.ax .home-row > svg, .ios.ax .home-row > .chev { grid-column: 3; grid-row: 1; }
   .ios.ax .home-row .s .part { white-space: nowrap; }
   .ios.ax .field-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; column-gap: 8px; row-gap: 4px; }
-  .ios.ax .field-row .t { grid-column: 1 / -1; width: auto; }
+  .ios.ax .field-row .t { grid-column: 1 / -1; min-width: 0; overflow-wrap: anywhere; }
+  .ios.ax .sheet .field-row { padding-block: 12px; }
   .ios.ax .field { text-align: left; }
   .field::placeholder { color: var(--label3); }
   .asheet { position: relative; margin: 0 8px 34px; display: flex; flex-direction: column; gap: 8px; animation: up .3s cubic-bezier(.2,.8,.2,1); }
@@ -692,6 +751,12 @@
   .home-hero .home-row .t { font-size: calc(22px * var(--dt)); line-height: 1.27; font-weight: 700; }
   .home-hero .home-row .rt { gap: 5px; }
   .home-hero .home-row .rt .t.name-line { gap: 10px; }
+  .name-line .title-activity, .name-line .title-activity .spin { width: 16px; height: 16px; color: var(--cast-ink); }
+  .name-line .title-activity { overflow: clip; }
+  .device-heading:has(.title-activity) .nm { white-space: normal; overflow-wrap: anywhere; }
+  .device-heading:has(.title-activity) .cancel-connection { margin-bottom: 0; }
+  .ios.ax .device-heading:has(.cancel-connection) { flex-direction: column; align-items: stretch; }
+  .ios.ax .device-heading .cancel-connection { align-self: flex-end; margin-bottom: 0; }
   .home-hero .detail-word, .home-hero .chev { margin-bottom: 8px; }
   .home-hero .home-row .s { font-size: calc(14.5px * var(--dt)); line-height: 1.45; white-space: normal; overflow: visible; overflow-wrap: anywhere; text-wrap: balance; }
   .home-hero .home-row .s .part { word-break: keep-all; }
@@ -729,11 +794,23 @@
     background: var(--cast-soft); font-size: calc(16px * var(--dt)); font-weight: 600; padding: 8px 14px; }
   .vehicle:has(.home-action) .chev { margin-right: 30px; }
   .ios.en .vehicle:has(.home-action) .chev { margin-right: 0; }
+  .other-cars, .deck-help { container-type: inline-size; }
+  .other-cars .home-row .nm { white-space: normal; overflow-wrap: anywhere; }
+  @container (max-width: 345px) {
+    .vehicle:has(.home-action) .chev { margin-right: 0; }
+    .vehicle .home-row { gap: 8px; }
+  }
   .ios.ax .vehicle { display: block; padding-block: 8px; }
   .ios.ax .vehicle .home-action { width: 100%; }
+  .ios.ax .vehicle .home-row, .ios.ax .vehicle .home-row .rt { display: flex; }
+  .ios.ax .vehicle .car-tile { display: none; }
+  .ios.ax .vehicle .home-row .s .part { white-space: normal; }
+  .ios.ax .vehicle + .vehicle::before { left: 17px; }
+  .ios.ax .example .vehicle .home-row { flex-direction: column; align-items: flex-start; gap: 5px; }
+  .ios.ax .example .trail { max-width: 100%; }
   .ios.ax .device-heading .home-row { display: flex; }
   .ios.ax .device-heading .home-row .rt { display: flex; }
-  .ios.ax .device-heading .name-line .nm { overflow-wrap: anywhere; }
+  .ios.ax .device-heading .name-line .nm { overflow-wrap: anywhere; min-width: 0; }
   .ios.ax .device-heading .s .part { display: inline-block; max-width: 100%; white-space: normal; }
   .ios.ax .device-heading .status-dot { display: none; }
   .other-cars + .deck-help { margin-top: 22px; }
@@ -743,6 +820,52 @@
   .deck-help .glyph { color: var(--cast-info); }
   .deck-help .t { font-weight: 500; font-size: calc(16px * var(--dt)); white-space: normal; }
   .deck-help .trail { font-size: calc(15px * var(--dt)); }
+  @container (max-width: 20em) {
+    .deck-help .row { display: grid; grid-template-columns: 24px minmax(0,1fr) 8px; gap: 4px 12px; padding-block: 12px; }
+    .deck-help .glyph, .deck-help .chev { grid-row: 1 / 3; }
+    .deck-help .chev { grid-column: 3; }
+    .deck-help .trail { grid-column: 2; text-align: left; max-width: 100%; }
+    .deck-help .rt, .deck-help .trail { overflow-wrap: anywhere; }
+  }
+  .connection-entries .row { --sep-inset: 61px; min-height: 58px; padding: 10px 17px; gap: 12px; }
+  .connection-entries .row + .row::before { right: 17px; }
+  .connection-entries .glyph { width: 32px; height: 32px; border-radius: 10px; color: var(--cast-ink); background: var(--cast-soft); }
+  .connection-entries .glyph svg { width: 20px; height: 20px; }
+  .connection-entries .scan-progress { flex-wrap: wrap; padding-block: 12px; }
+  .scan-status { flex: 1 1 max-content; display: flex; align-items: center; min-width: 0; gap: 12px; }
+  .scan-reading { display: flex; flex: 1; min-width: 0; flex-direction: column; gap: 5px; font-size: calc(16px * var(--dt)); font-weight: 500; }
+  .scan-line { display: flex; gap: 8px; align-items: center; font-size: calc(13.5px * var(--dt)); font-weight: 400; color: var(--cast-info); }
+  .scan-line progress { appearance: none; flex: 1; width: 48px; min-width: 48px; height: 4px; border: 0; border-radius: 4px; overflow: hidden; background: var(--cast-line); }
+  .scan-line progress::-webkit-progress-bar { background: var(--cast-line); }
+  .scan-line progress::-webkit-progress-value { background: var(--cast-ink); border-radius: 4px; }
+  .scan-line progress::-moz-progress-bar { background: var(--cast-ink); border-radius: 4px; }
+  .scan-line .num { min-width: calc(var(--digits) * 1ch + 1em); text-align: right; letter-spacing: normal; }
+  .scan-progress .scan-stop { min-height: 44px; padding: 8px 13px; margin-left: auto; max-width: 100%; border-radius: 15px;
+    background: var(--cast-muted); font-size: calc(16px * var(--dt)); font-weight: 600; text-align: center; overflow-wrap: anywhere; }
+  .scan-progress .scan-stop:active { opacity: .7; }
+  .ios.ax .connection-entries .row { --sep-inset: 17px; }
+  .ios.ax .connection-entries .glyph { display: none; }
+  .ios.ax .scan-line { flex-direction: column; align-items: stretch; }
+  .ios.ax .scan-line .num { text-align: left; min-width: 0; }
+  .ios.ax .scan-line progress { width: 100%; flex: none; }
+  .ios.ax .scan-stop { width: 100%; min-height: 54px; }
+  .browser-addresses .list { container-type: inline-size; padding: 16px; }
+  .browser-addresses .address-title { font-size: calc(17.5px * var(--dt)); font-weight: 700; }
+  .browser-addresses .row:has(.url) { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 12px; min-height: 44px; padding: 0; margin-top: 12px; }
+  .browser-addresses .row + .row { border-top: .5px solid var(--cast-line); padding-top: 12px; }
+  .browser-addresses .row + .row::before { display: none; }
+  .browser-addresses .rt { display: contents; }
+  .browser-addresses .url { font-size: calc(16px * var(--dt)); user-select: text; }
+  .browser-addresses .pill-btn { grid-column: 2; grid-row: 1 / 3; }
+  .browser-addresses .gf, .home-hero:has(+ .browser-addresses) .gf { padding: 8px 12px 0; font-size: calc(14px * var(--dt)); }
+  @container (max-width: 19em) {
+    .browser-addresses .url { grid-column: 1 / -1; }
+    .browser-addresses .pill-btn { grid-row: 2; }
+  }
+  @container (max-width: 9em) {
+    .browser-addresses .row .s { grid-column: 1 / -1; }
+    .browser-addresses .pill-btn { grid-area: 3 / 1 / 4 / -1; justify-self: start; }
+  }
   .main .cancel-connection { width: auto; min-width: 73px; min-height: 44px; margin: 0 1px 6px 0; background: var(--cast-muted);
     color: var(--cast-text) !important; font-weight: 600; font-size: calc(16px * var(--dt)); border-radius: 15px; padding-inline: 10px; }
   .progress-card .list { padding-bottom: 0; }
@@ -775,6 +898,15 @@
   .step-meta { display: flex; align-items: center; gap: 8px; border-top: 1px solid var(--cast-line); margin-inline: 3px; min-height: 79px; padding-bottom: 11px; font-size: calc(15px * var(--dt)); }
   .step-meta small { font-size: calc(14.5px * var(--dt)); color: var(--cast-info); margin-left: auto; text-align: right; }
   .step-meta svg { color: var(--cast-info); width: 20px; height: 20px; }
+  .step-meta { font-variant-numeric: tabular-nums; }
+  .ios.ax .step-meta { flex-direction: column; align-items: flex-start; gap: 4px; padding-block: 14px; text-wrap: balance; }
+  .ios.ax .step-meta svg { display: none; }
+  .ios.ax .step-meta small { margin-left: 0; text-align: left; }
+  .ios.ax .step-meta :is(span,small) { max-width: 100%; overflow-wrap: anywhere; }
+  .ios.ax .deck-steps { padding-top: 22px; }
+  .step-footer { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin-inline: 3px; padding-block: 14px; border-top: 1px solid var(--cast-line); }
+  .ios.ax .step-footer .step-meta { flex: 1 1 max-content; min-width: 0; max-width: 100%; margin: 0; padding: 0; border: none; }
+  .step-footer .cancel-connection { flex: none; margin: 0; padding: 8px 13px; }
   .ax .deck-steps, .en .deck-steps { flex-direction: column; }
   .ax .deck-steps li, .en .deck-steps li { display: flex; align-items: center; gap: 10px; text-align: left; }
   :is(.ax,.en) .deck-steps li b { margin: 0; flex: none; }
@@ -1031,6 +1163,7 @@
         <h4>设置与记录</h4>
         <div class="chips">
           <button class="chip" data-preset="settings">设置</button>
+          <button class="chip" data-preset="wallpaper-actions">壁纸 · 缩略图操作</button>
           <button class="chip" data-preset="recent-casts">投屏记录（从车机详情进）</button>
           <button class="chip" data-preset="cast-detail">一次投屏的记录</button>
           <button class="chip" data-preset="manual-error">手动连接 · 输入校验</button>
@@ -1855,6 +1988,8 @@ const COPY_V2 = {
     alongside: (line, other) => `${line} · ${other}`, because: (line, why) => `${line}（${why}）`,
     toastBluetoothAllowed: '模拟：已在系统设置中允许使用蓝牙并返回 CastLink',
     carBrowserSub: '无需在车机上安装应用，用车机浏览器打开网址即可观看',
+    wallpaper: { title: '修改壁纸', sample: '示例壁纸', day: '日间 · 浅色', night: '夜间 · 深色', staged: '待应用',
+      lock: '锁定', discard: '取消暂存', replace: '换图', edit: '重编', note: '仅演示缩略图操作，不修改设备上的壁纸。' },
     permTitle: '需要本地网络权限', permBody: 'CastLink 需要访问本地网络以发现车机。开启后返回本页，将自动重新搜索。', openSettings: '前往设置',
     unavailableTitle: (n) => `${n}搜索失败`, unavailableBody: '请重新搜索，或手动连接车机。', searchAgain: '重新搜索',
     short: { connecting: '正在连接', starting: '正在启动', streaming: '投屏中', sending: '正在发送', reconnecting: '正在重新连接', reconnectingWiFi: '正在重新连接 Wi‑Fi，可能需半分钟', waitingForLink: '等待网络', waitingViewer: '等待浏览器打开', watching: (n) => `${n} 个浏览器正在观看` },
@@ -2052,7 +2187,7 @@ const COPY_V2 = {
     carAway: { short: '车机在其他界面', title: '车机已切换到其他界面', detail: '在车机上再次打开投屏应用后，画面将自动恢复。' },
     probedCar: (addr) => `车机（${addr}）`, probedSubtitle: '扫描发现', probedCarNote: '扫描发现的车机无法识别身份，按车机保存的设置对其不生效。',
     // 首页「扫描整个网段」（= CastCopy.scanWholeNetwork / scanningWholeNetwork / stopScanning / scanFoundNothing）：点一下就扫整个网段
-    scan: { button: '扫描整个网段', sweeping: (tried, total) => `正在扫描整个网段（${tried} / ${total}）`, stop: '停止扫描', nothing: '未扫描到车机。' },
+    scan: { button: '扫描整个网段', title: '正在查找车机', sweeping: (tried, total) => `正在扫描整个网段（${tried} / ${total}）`, stop: '停止扫描', nothing: '未扫描到车机。' },
     notCastable: '该地址上的设备可能不支持投屏。', notCastableHow: '请确认手机连接的是车机热点，或使用「手动连接」。',
     // = CastCopy.sendsAudioFooter：设置里只留这一个声音开关。关 = 投屏不碰声音——手机的声音照它自己的
     // 去向走，开投时请车机切到蓝牙音乐；要不要接管声音是开投那一下定的，所以下次投屏生效。原来实验功能里的「声音经车机蓝牙播放」撤下了
@@ -2203,6 +2338,7 @@ const COPY_V2 = {
         cars: '车机列表', others: '其他车机', ways: '其他连接方式', found: '已发现', details: '详情',
         attempt: '尝试连接', saved: '连接已存热点并投屏', replay: '重播投屏示意动画', help: '连接帮助',
         get: '获取热点', join: '连接热点', find: '查找车机', connect: '连接车机', wait: '等待画面',
+        browserWaiting: '已连接 · 等待画面', browserHint: '用车机浏览器打开网址即可，无需安装应用。',
         trouble: '找不到车机', status: '连接状态', sourceRate: '源帧率', sendRate: '发送帧率', rateUnit: '帧/秒',
         sent: '已发送', dropped: '丢帧', frameUnit: '帧', queued: '发送积压', timeUnit: '毫秒',
         audio: '车机声音', connected: '投屏中', viaWiFi: '通过 Wi‑Fi 直连', viaBLE: '通过蓝牙连接',
@@ -2311,6 +2447,8 @@ const COPY_V2 = {
     alongside: (line, other) => `${line} · ${other}`, because: (line, why) => `${line} (${why})`,
     toastBluetoothAllowed: 'Simulated: Bluetooth allowed in Settings',
     carBrowser: 'Car Browser', carBrowserSub: 'No app required on the car. Open the address in the car’s browser to watch.',
+    wallpaper: { title: 'Change Wallpaper', sample: 'Sample Wallpaper', day: 'Day · Light', night: 'Night · Dark', staged: 'Staged',
+      lock: 'Lock', discard: 'Discard staged', replace: 'Replace', edit: 'Edit', note: 'Thumbnail example only. No device wallpaper is changed.' },
     permTitle: 'Local Network Access Required', permBody: 'CastLink uses the local network to discover cars. Turn on access and return to this page to search again automatically.',
     unavailableTitle: (n) => `${n} Search Failed`, unavailableBody: 'Search again, or connect to the car manually.',
     short: { connecting: 'Connecting', starting: 'Starting', streaming: 'Casting', sending: 'Sending', reconnecting: 'Reconnecting', reconnectingWiFi: 'Reconnecting Wi‑Fi (may take 30+ s)', waitingForLink: 'Waiting for network', waitingViewer: 'Waiting for a browser', watching: (n) => `${n} watching` },
@@ -2457,7 +2595,7 @@ const COPY_V2 = {
     audioStates: { playing: 'Sending', idle: 'No audio right now', displaced: 'Car is playing another source', 'off:sourceHasNone': 'Not sent (the content has no audio)', 'off:receiverTakesNone': 'Not sent (not supported by this car)', 'off:leftToPhone': 'Not sent (the phone plays its own audio)', 'off:phoneSendsNone': 'Not sent (the phone provided no audio for casting)' },
     carAway: { short: 'Car on another screen', title: 'Car Is on Another Screen', detail: 'The picture returns when the projection app is opened on the car again.' },
     probedCar: (addr) => `Car (${addr})`, probedSubtitle: 'Found by scanning', probedCarNote: 'A car found by scanning can’t be identified, so settings saved per car don’t apply to it.',
-    scan: { button: 'Scan Entire Network', sweeping: (tried, total) => `Scanning the network (${tried} of ${total})`, stop: 'Stop Scanning', nothing: 'No car found by scanning.' },
+    scan: { button: 'Scan Entire Network', title: 'Looking for cars', sweeping: (tried, total) => `Scanning the network (${tried} of ${total})`, stop: 'Stop Scanning', nothing: 'No car found by scanning.' },
     notCastable: 'The device at this address may not support casting.', notCastableHow: 'Make sure the phone is connected to the car’s hotspot, or use Connect Manually.',
     audioFooter: 'When off, casting sends no audio. The phone keeps playing its own sound, including Siri and calls, over the car’s Bluetooth when connected. When casting starts, the car is asked to switch to Bluetooth audio so the steering wheel’s track buttons can be used. Changes take effect on the next cast.',
     audioPending: 'This cast continues with the setting it started with.',
@@ -2563,6 +2701,7 @@ const COPY_V2 = {
         cars: 'Cars', others: 'Other Cars', ways: 'Other Ways to Connect', found: 'Found', details: 'Details',
         attempt: 'Try Connecting', saved: 'Join Saved Hotspot and Cast', replay: 'Replay casting animation', help: 'Connection Help',
         get: 'Get hotspot', join: 'Join hotspot', find: 'Find car', connect: 'Connect', wait: 'Wait for video',
+        browserWaiting: 'Connected · Waiting for video', browserHint: 'Open the address in the car’s browser. No app needed.',
         trouble: 'Can’t find a car', status: 'Connection Status', sourceRate: 'Source', sendRate: 'Sending', rateUnit: 'fps',
         sent: 'Sent', dropped: 'Dropped', frameUnit: 'frames', queued: 'Queued', timeUnit: 'ms',
         audio: 'Car Audio', connected: 'Casting', viaWiFi: 'Wi‑Fi direct', viaBLE: 'Via Bluetooth',
@@ -2618,7 +2757,7 @@ const COPY_V2 = {
       },
       protocolExplanation: 'EasyConn: the projection app on the car (default). CarLife: another projection app for cars, not yet verified with a real car, without audio. Browser: open an address in the car’s or a computer’s browser to watch.',
       wifi: {
-        title: 'Car Hotspot', name: 'Name', required: 'Required', password: 'Password', saved: 'Saved', optional: 'This hotspot’s password', save: 'Save', saveAndCast: 'Save and Cast', clear: 'Clear Car Hotspot Details', clearMessage: 'The saved hotspot name and password will be removed from this phone.',
+        title: 'Car Hotspot', name: 'Name', required: 'Required', password: 'Password', saved: 'Saved', optional: 'Hotspot password', save: 'Save', saveAndCast: 'Save and Cast', clear: 'Clear Car Hotspot Details', clearMessage: 'The saved hotspot name and password will be removed from this phone.',
         notSet: 'Not Set',
         browser: { set: 'Set Up Casting Wi‑Fi', change: 'Change Casting Wi‑Fi', needed: 'Casting Wi‑Fi not set up', clear: 'Clear Casting Wi‑Fi Details', clearMessage: 'The saved Wi‑Fi name and password will be removed from this phone.', optional: 'This Wi‑Fi’s password', footer: 'Enter the name and password of the Wi‑Fi the phone uses while casting. The name must match the phone’s Settings › Wi‑Fi exactly. When casting is started manually, the phone switches to this Wi‑Fi if it isn’t already on it.', nameTooLong: 'The name is too long. Wi‑Fi names are at most 32 bytes.', noPassword: 'No password entered, so this is saved as an open network. With a wrong password the phone drops its Wi‑Fi and casting can’t start.', joining: 'Joining the casting Wi‑Fi', joiningDetail: 'The phone is joining this Wi‑Fi (up to 30 seconds). Casting starts automatically once it’s connected.', failed: 'The phone couldn’t join the saved casting Wi‑Fi.', failedHow: 'Verify the Wi‑Fi name and password saved here, make sure the network is in range, then try again.', mismatch: 'The casting Wi‑Fi doesn’t match the current network.', mismatchHow: 'Automatic connection doesn’t switch Wi‑Fi. Start casting manually, or change the casting Wi‑Fi saved here.', held: 'Casting Wi‑Fi didn’t match, so it didn’t connect automatically', didNotConnectHow: 'Things to try: enter the name and password of the casting Wi‑Fi. If it still doesn’t connect, turn the phone’s Wi‑Fi off and on, and make sure Siri is on.', onHotspotHow: 'This way of connecting hasn’t worked yet. Connect the phone to Wi‑Fi instead, and enter that casting Wi‑Fi’s name and password.', noNetworkHow: 'Connect the phone to Wi‑Fi, or verify the saved casting Wi‑Fi, then try again.', joiningNamed: (name) => `Joining “${name}”`, failedNamed: (name) => `Couldn’t join “${name}”.` },
         castingWiFi: 'Casting Wi‑Fi',
@@ -2863,7 +3002,7 @@ function phaseView(app, L, lang) {
       // 蓝牙那一组开的那一次：这一步是手机正在连车机刚给的热点，是进度，不是「没有网络」
       // = SessionSnapshot.joinWait：还在等手机连上那个热点时带数；连上了、在车机的网上找它的那几秒不带
       const joinWait = first && ss.peer.origin === 'bluetooth' && app.active?.joinSince != null ? Math.min(BLE_JOIN_LIMIT_MS / 1000, Math.floor((app.vt - app.active.joinSince) / 1000)) : null;
-      if (joinWait != null && L.b?.ble) return { tone: 'busy', short: L.short.connecting, title: L.b.ble.joiningCount(joinWait, BLE_JOIN_LIMIT_MS / 1000), detail: L.b.ble.joiningDetailUpTo(BLE_JOIN_LIMIT_MS / 1000), joining: true, steps: steps(L, ['done', 'active', 'pending', 'pending']) };
+      if (joinWait != null && L.b?.ble) return { tone: 'busy', short: L.short.connecting, title: L.b.ble.joiningCount(joinWait, BLE_JOIN_LIMIT_MS / 1000), detail: L.b.ble.joiningDetailUpTo(BLE_JOIN_LIMIT_MS / 1000), joining: true, joinWait, steps: steps(L, ['done', 'active', 'pending', 'pending']) };
       if (first && ss.peer.origin === 'bluetooth' && app.active?.joinSince === null && L.b?.ble) {
         return { tone: 'busy', short: L.short.connecting, title: L.card.searching, detail: L.b.ble.joinedHotspotSearchDetail, locating: true, steps: steps(L, ['done', 'active', 'pending', 'pending']) };
       }
@@ -4525,6 +4664,15 @@ class Proto {
       case 'clear-diag': if (!s.session) ui.dialog = { kind: 'diagClear' }; break;
       case 'dialog-diag-clear': if (!s.session) ui.diagCleared = true; ui.dialog = null; break;
       case 'copy-url': this.toast(L.copied); break;
+      case 'sample-lock': case 'sample-edit': case 'sample-discard': {
+        const tile = ui.wallpaperSample?.[data.id];
+        if (tile && action === 'sample-lock') tile.locked = !tile.locked;
+        else if (tile) {
+          tile.staged = action === 'sample-edit';
+          tile.alternate = tile.staged && !tile.alternate;
+        }
+        break;
+      }
       case 'push': ui.settingsStack.push(data.id); ui.anim = 'push'; break;
       // 帧率上限、分辨率上限都是就地弹出来选的：点那一行弹出几档，选一档当场记下、菜单收起；点菜单外面只收起
       case 'open-menu': ui.menu = data.id; break;
@@ -4905,6 +5053,10 @@ class Proto {
       case 'cars-new-while-casting': stream(10); this.ui.castStack = []; this.setCarOnline('family', true); this.advance(800); break;
       case 'settings-audio-off': stream(3); this.stopCasting(); this.updateSettings({ ...this.snap.settings, sendsAudio: false }); this.ui.tab = 'settings'; break;
       case 'settings': stream(3); this.stopCasting(); this.ui.tab = 'settings'; break;
+      case 'wallpaper-actions':
+        this.boot(); this.ui.tab = 'settings'; this.ui.settingsStack = ['wallpaper'];
+        this.ui.wallpaperSample = [{locked: false, staged: true}, {locked: true, staged: false}];
+        break;
       // 设置里「通话期间保持运行」选着「使用定位」而没有定位权限：settings-location-on 还没问过（按钮是「允许使用定位」），
       // settings-location-denied 不许用（按钮是「前往设置」）
       case 'settings-location-on': case 'settings-location-denied':
@@ -5106,11 +5258,13 @@ function sendingSection(app, L) {
   const low = ss.phase.kind === 'streaming' && t.framesPerSecond > 0 && t.framesPerSecond < 5;
   return group(L.sending, inner, low ? esc(L.staticHint) : null, 'sending-group');
 }
-function browserSection(app, L) {
+function browserSection(app, L, home = false) {
   const addrs = app.snap.localAddresses;
   const inner = addrs.length
     ? addrs.map((a, i) => `<div class="row"><span class="rt"><span class="t url">http://${esc(a.address)}:${BROWSER_PORT}/</span><span class="s">${esc(L.viaInterface(a.interfaceName))}</span></span><button class="pill-btn" data-act="copy-url" data-id="${i}">${esc(L.copy)}</button></div>`).join('')
     : row({ glyph: ICON.wifiSlash(), title: esc(L.noAddress), one: false });
+  if (home) return group(null, `<div class="address-title" role="heading" aria-level="2">${esc(L.openInBrowser)}</div>` + inner,
+    addrs.length ? esc(L.browserFooter) : null, 'browser-addresses');
   return group(L.openInBrowser, inner, addrs.length ? esc(L.browserFooter) : null);
 }
 function pickerPage(L, title, options, current, act, label, footer) {
@@ -5226,6 +5380,21 @@ function voiceSettingB(app, L) {
   const st = app.snap.settings, enabled = !!st.sendsAudio;
   return { on: st.voiceThroughCar !== false, enabled, footer: enabled ? L.voice.footer : L.voice.needsAudio(L) };
 }
+function wallpaperSamplePage(app, L) {
+  const W = L.wallpaper;
+  const tiles = app.ui.wallpaperSample.map(({locked, staged, alternate}, i) => {
+    const name = i ? W.night : W.day, action = staged ? W.edit : W.replace;
+    const lock = svg(`<rect x="5" y="10" width="14" height="12" rx="3"/><path d="M8 10V7a4 4 0 0 1 8 0${locked ? 'v3' : ''}"/>`);
+    return `<div><div class="sample-picture ${i ? 'night' : ''} ${staged ? 'staged' : ''} ${alternate ? 'alternate' : ''}">
+      <button class="sample-edit" data-act="sample-edit" data-id="${i}" aria-label="${esc(action + ' ' + name)}"></button>
+      ${staged ? `<b>${esc(W.staged)}</b><button class="sample-hit" data-act="sample-discard" data-id="${i}" aria-label="${esc(W.discard + ' ' + name)}">${ICON.xmark()}</button>` : ''}
+      <button class="sample-hit" data-act="sample-lock" data-id="${i}" aria-pressed="${locked}" aria-label="${esc(W.lock + ' ' + name)}">${lock}</button>
+    </div><div class="sample-sub">${esc(name)}<button data-act="sample-edit" data-id="${i}">${esc(action)}</button></div></div>`;
+  }).join('');
+  return {back: L.settingsTitle, title: W.title, body: `<section class="group"><div class="wallpaper-sample">
+    <div class="sample-caption">${esc(W.sample)}<small>1920 × 720</small></div>
+    <div class="sample-pair">${tiles}</div></div><div class="gf">${esc(W.note)}</div></section>`};
+}
 function settingsPageV2(app, L, lang) {
   const st = app.snap.settings;
   let h = '';
@@ -5266,6 +5435,7 @@ function settingsPageV2(app, L, lang) {
   // = SettingsView.shortcutsSection：一行「快捷指令」，点进去是建自动化的步骤；下面一句说明。没有开关
   h += group(null, row({ act: 'push', data: { id: 'shortcuts' }, tile: 'var(--indigo)', icon: ICON.layers(), title: esc(L.shortcuts.title), chevron: true }),
     esc(L.shortcuts.entryFooter), 'shortcuts-entry');
+  if (app.ui.wallpaperSample) h += group(null, row({act:'push', data:{id:'wallpaper'}, tile:'var(--indigo)', icon:ICON.layers(), title:esc(L.wallpaper.title), chevron:true}));
   // 设置页没有「连接」那一组了（自动连接上次的车机、上次连接的车机、忽略此车机）：自动连接跟着车机走，在每台用过的车机的
   // 详情里开关；不要这台车机了就在它的详情最下面「删除此车机」
   // = CertificateSettingsSection：只在安装包没带证书时出现，放在「诊断」上面
@@ -5454,7 +5624,7 @@ function addingRowB(app, L) {
   if (a.failed) return { ...base, state: 'failed', text: reasonText('carNotFound', L)[0].replace(/[。.]+$/, ''), action: 'add-failed', canAct: false };
   const going = { ...base, ...(list ? { found: true, links: ['wifi'], inUse: 'wifi' } : {}), state: 'busy', action: 'add-cancel', canAct: true };
   if (a.joined) return { ...going, text: L.card.searching };
-  return { ...going, text: N2.joiningCount(waited, limit), joiningNote: N2.joiningDetailUpTo(limit) };
+  return { ...going, text: N2.joiningCount(waited, limit), joinWait: waited, joiningNote: N2.joiningDetailUpTo(limit) };
 }
 /// 车机表：蓝牙里听到的那一台，认出是哪一台用过的车机（= CastPresentation.carIsRecognisedOverBluetooth：那一项的 found 里
 /// 带着蓝牙）——亮的是它自己那一行。给的是那一台在存储里的键；没听到、认不出、蓝牙用不了、它不是记着的车机为 null
@@ -5547,7 +5717,7 @@ function rowStateB(app, L, lang, peer, r) {
     // 声音被车机切走了：说明说这件事的现状（= CastPresentation.castDetail；没有要回声音的按钮）。只在画面照常投着时说：
     // 正在重连、车机切到了别的界面时，说明留给那两件事
     const detail = state === 'live' && ss.audio === 'displaced' ? L.audioDisplacedHow : isFormat || text.includes(v.detail) ? null : v.detail;
-    return { ...base, state, text, short, action: 'stop', detail, locating: v.locating };
+    return { ...base, state, text, short, action: 'stop', detail, locating: v.locating, joinWait: v.joinWait };
   }
   // = CastPresentation.autoRetryRow：上一次没成、App 正自己接着办的那一段（snap.autoRetry）。不说「失败 + 重试」，说此刻在
   // 干什么：转圈、一句、按钮「停止投屏」（点了这一段到此为止）。详情顶上同一句，说明只说刚才为什么没成
@@ -5736,6 +5906,7 @@ function rememberedRowB(app, L, memory = app.snap.lastReceiver) {
   if (step === 'locating') return { ...still, ...using, state: 'busy', text: L.card.searching,
     detail: N2.joinedHotspotSearchDetail, action: 'join-cancel', canAct: true };
   if (step) return { ...still, ...using, state: 'busy', text: step === 'handing' ? N2.joiningCount(waited, limit) : N2.steps[step], action: 'join-cancel', canAct: true,
+    joinWait: step === 'handing' ? waited : null,
     joiningNote: step === 'handing' ? N2.joiningDetailUpTo(limit) : null };
   // 蓝牙要不到（没听到车机 / 配对没完成 / 车机没答）：说哪一步没成，主的是填，次的是再试一次。没听到车机的那一种下面说怎么让
   // 它在蓝牙里露面（= CastCopy.bluetoothCarNotHeardAdvice）
@@ -5803,9 +5974,11 @@ function homeRowB(x, L, footer = null) {
   return group(null, status + button, footer);
 }
 /// 一台的状态行和按钮行；卡里的状态行用不写帧率的那一句（`short`）
-function homeRowPartsB(x, L, card = false) {
+function homeRowPartsB(x, L, card = false, titleActivity = false) {
   const tone = x.state === 'failed' ? 'hist-failed' : x.state === 'recovering' ? 'warn-text' : '';
-  const text = card && x.short ? x.short : x.text;
+  const statusText = card && x.short ? x.short : x.text;
+  const text = titleActivity && x.peer?.sinkID === 'browser.receiver' && statusText === L.st.waitingInCar
+    ? L.b.deck.browserWaiting : statusText;
   const pause = (SPOKEN[prefs.lang] ?? SPOKEN.zh).pause;
   // 说「手机已连接车机热点」的那一句前面带一个 Wi‑Fi 图标（x.net；要先填车机热点时那一句换成了别的，不带）
   const net = (x.net === 'wifi' && text === L.b.net.onCarHotspot) || text === L.b.net.onButNoCar ? `<span class="net-glyph" aria-hidden="true">${ICON.wifi()}</span>`
@@ -5819,11 +5992,12 @@ function homeRowPartsB(x, L, card = false) {
   // 两路都搜到着的只说 Wi‑Fi：点了直接投的是那一路（= CastPresentation.spokenHowFound）
   const method = x.list && x.state === 'idle'
     ? (x.links?.includes('wifi') ? L.b.cars.foundOnWiFi : x.links?.includes('bluetooth') ? L.b.ble.heard : null) : null;
-  const spokenText = !method || text.includes(method) ? text : text.startsWith(L.b.deck.found)
+  const spokenText = !method || text.includes(method) ? statusText : text.startsWith(L.b.deck.found)
     ? method + text.slice(L.b.deck.found.length) : L.alongside(method, text);
-  const name = `<span class="t one name-line"><span class="nm">${esc(x.title)}</span>${carLinksB(x)}</span>`;
+  const activity = titleActivity ? `<span class="state-mark title-activity" aria-hidden="true">${SPIN}</span>` : '';
+  const name = `<span class="t one name-line"><span class="nm">${esc(x.title)}</span>${activity}${carLinksB(x)}</span>`;
   const label = esc([x.title.replaceAll(' · ', pause), spoken(spokenText)].filter(Boolean).join(pause));
-  const dot = x.retrying ? `<span class="state-mark">${SPIN}</span>` :
+  const dot = titleActivity ? '' : x.retrying ? `<span class="state-mark">${SPIN}</span>` :
     x.featured ? `<i aria-hidden="true" class="status-dot ${x.state}${x.found || x.state === 'live' ? ' seen' : ''}"></i>` : '';
   const marker = x.featured ? '' : x.other ? `<span class="car-tile ${x.found ? 'seen' : ''}">${deckIcon('car')}${x.found ? '<i class="online-dot"></i>' : ''}</span>` : stateMarkB(x);
   const body = `${marker}<span class="rt">${name}<span class="s ${tone}${net ? ' with-net' : ''}">${dot}${net}${parts}</span></span>`;
@@ -6013,8 +6187,7 @@ function connectionIcon(step, current) {
   return deckIcon({get:'bt', join:'wifi', find:'radio', connect:'wifi', wait:'cast'}[step]);
 }
 
-function connectionStepsB(app, L, x) {
-  if (x.state !== 'busy' || !x.fixed || x.retrying || x.action === 'stop-waiting') return '';
+function connectionStepsB(app, L, x, cancel) {
   const D = L.b.deck, ss = app.snap.session;
   // 与 HomeDeck.visibleStages 一致：热点连通后显示「连接热点、查找车机、等待画面」，波纹跟着查找这一步走。
   const viaBluetooth = !x.locating && (x.action === 'ble-cancel' || x.inUse === 'bluetooth' || ss?.peer.origin === 'bluetooth');
@@ -6025,26 +6198,31 @@ function connectionStepsB(app, L, x) {
   const current = ss?.phase.kind === 'starting' ? 2 : joining ? Number(viaBluetooth)
     : x.action === 'ble-cancel' || x.inUse === 'bluetooth' ? 0 : 1;
   const began = (joining ? app.ui.joinHandingAt ?? app.ui.adding?.at : null) ?? app.ui.startTappedAt ?? app.active?.requestedAt;
-  const wait = began == null ? x.text : D.elapsed(Math.max(0, Math.floor((app.vt - began) / 1000)));
+  const wait = x.joinWait != null ? D.elapsed(x.joinWait) : began == null ? x.text : D.elapsed(Math.max(0, Math.floor((app.vt - began) / 1000)));
   const route = joining ? D.limit(BLE_JOIN_LIMIT_MS / 1000) : current === 2 ? D.wait : viaBluetooth ? D.viaBLE : viaHotspot ? D.find : D.viaWiFi;
+  const timing = `<div class="step-meta">${deckIcon('clock')}<span>${esc(wait)}</span><small>${esc(route)}</small></div>`;
   return `<ol class="deck-steps">${steps.map((step, i) =>
     `<li${i === current ? ' aria-current="step"' : i < current ? ' class="done"' : ''}><b>${connectionIcon(step, i === current)}${i < current ? `<i>${ICON.check()}</i>` : ''}</b>${esc(D[step])}</li>`).join('')}</ol>` +
-    `<div class="step-meta">${deckIcon('clock')}<span>${esc(wait)}</span><small>${esc(route)}</small></div>`;
+    (cancel ? `<div class="step-footer">${timing}${cancel}</div>` : timing);
 }
 
 /// 预览、实时读数和底部按钮归同一台车。横放时预览单独放到右栏。
 function homeBlockB(app, L, x, footer = null, wide = null) {
   const ss = app.snap.session, owns = !!ss && !!x.peer && samePeer(ss.peer, x.peer);
   if (prefs.card === 'a') {
-    const { status, button } = homeRowPartsB(x, L, owns);
+    const staged = x.state === 'busy' && x.fixed && !x.retrying && x.action !== 'stop-waiting' && x.peer?.sinkID !== 'browser.receiver';
+    const activity = x.featured && x.state === 'busy' && !staged && !app.isRecoveringPreview();
+    const headerRow = staged && x.joinWait != null ? { ...x, text: L.b.ble.steps.handing, short: L.b.ble.steps.handing } : x;
+    const { status, button } = homeRowPartsB(headerRow, L, owns, activity);
     if (x.other) return `<div class="vehicle">${status}${button}</div>`;
     const media = owns && (x.state === 'live' || x.state === 'away' || app.isRecoveringPreview());
     const side = wide && media && app.snap.settings.showsPreview;
     if (side) wide.side = previewB(app, L, x, 'side') +
       `<button class="deck-diagnostics" data-act="open-diagnostics">${deckIcon('pulse')}${esc(L.hist.diagnostics)}</button>`;
     const preview = media && !side ? previewB(app, L, x, true) : '';
-    const header = `<div class="device-heading">${status}${x.cancel ? button : ''}</div>`;
-    const steps = connectionStepsB(app, L, x);
+    const cancelByTimer = staged && x.cancel && Number(prefs.dt) >= 1.6;
+    const steps = staged ? connectionStepsB(app, L, x, cancelByTimer ? button : '') : '';
+    const header = `<div class="device-heading">${status}${x.cancel && !cancelByTimer ? button : ''}</div>`;
     const cls = [x.featured ? 'home-hero' : 'other-way', owns ? 'cast-card card-a' : '', steps ? 'progress-card' : ''].join(' ');
     const card = group(x.section, header + signalB(x, L) + steps + preview + (x.cancel ? '' : button), x.joiningNote && steps ? null : footer, cls);
     return media && x.state !== 'away' ? card + homeReadoutB(app, L) : card;
@@ -6415,6 +6593,15 @@ function homeArrangedB(body, wide, looking = false, entries = {}) {
     ? { ...nav, wide: true, body: `<div class="home-list">${body}</div><div class="home-side"><div class="side-card">${wide.side}</div></div>` }
     : { ...nav, body: `<div class="home-narrow">${body}</div>` };
 }
+function scanProgressB(scan, S) {
+  const total = Number(scan.total), count = Math.max(0, Math.min(scan.tried, total));
+  const label = total > 0 ? S.sweeping(count, total) : S.title;
+  const meter = total > 0 ? `<span class="scan-line" aria-hidden="true"><progress value="${count}" max="${total}"></progress>` +
+    `<span class="num" style="--digits:${String(total).length * 2}">${count} / ${total}</span></span>` : '';
+  return `<div class="row scan-group scan-progress"><div class="scan-status"><span class="glyph">${deckIcon('mag')}</span>` +
+    `<div class="scan-reading" role="group" aria-label="${esc(label)}"><span aria-hidden="true">${esc(S.title)}</span>${meter}</div></div>` +
+    `<button class="scan-stop" data-act="scan-stop">${esc(S.stop)}</button></div>`;
+}
 function homePageB(app, L, lang) {
   const s = app.snap, { rows, fallbacks, listed, web, proto } = homeRowsB(app, L, lang);
   const wide = prefs.orient === 'landscape' ? { side: '' } : null;
@@ -6437,11 +6624,12 @@ function homePageB(app, L, lang) {
   if (web) {
     if (rows[0]) {
       const x = rows[0];
+      const starting = prefs.card === 'a' && x.state === 'busy' && !s.session?.throughput.totalFrames;
       const browser = prefs.card === 'a'
-        ? { ...x, featured: true, fixed: stopActions.has(x.action), cancel: x.state === 'busy' } : x;
-      h += homeBlockB(app, L, browser, esc(L.carBrowserSub), wide);
+        ? { ...x, featured: true, fixed: stopActions.has(x.action), cancel: starting } : x;
+      h += homeBlockB(app, L, browser, esc(starting ? L.b.deck.browserHint : L.carBrowserSub), wide);
     }
-    if (s.session && sinkMeta(s.session.peer.sinkID).kind === 'web') h += browserSection(app, L);
+    if (s.session && sinkMeta(s.session.peer.sinkID).kind === 'web') h += browserSection(app, L, true);
     return homeArrangedB(h, wide, false, { history: true });
   }
   // 投着（连接中、出画、断了在等车机回来）或者正等车机重新出现时，车机离开列表是常态（实车连上 2–3 秒就撤广播）：
@@ -6522,29 +6710,30 @@ function homePageB(app, L, lang) {
   // 「添加车机」那一行（= BluetoothCarHome.addCar）：手填一台没用过的车机的热点，点开是表单。新的连接流程开着、选的是蓝牙
   // 帮得上的那一种协议时摆在车机那几组下面，清单空着也摆（头一回用、蓝牙里要不到热点的人正用得上）；有车机在投、在办时
   // 点不了（一次只办一台），别的时候不看手机此刻连着哪个网。没有本地网络权限时不摆
+  let entries = '', scanFooter = null;
   if (flowV2B(app) && proto === 'easyconn.reverse' && !denied && !busy && !others.length) {
-    h += group(!deck.length ? L.b.deck.ways : null, row({ act: 'add-car', glyph: deckIcon('plus'), title: esc(L.addCar), chevron: true }), null, 'add-car-group');
+    entries += row({ act: 'add-car', glyph: deckIcon('plus'), title: esc(L.addCar), chevron: true, one: false });
   }
   // 「扫描整个网段」那一组（= CastPresentation.carsAtHome 的 scan）。正扫着的那一遍一直摆着（找到一台、清单里有了行，也还摆着
   // 进度和「停止扫描」——要停得下来）；没在扫的时候，要一台车机都没发现、没在投、蓝牙那一头没在办、手机连着 Wi‑Fi 才给——
   // 只开着个人热点的不算。只有一个按钮，点一下直接扫整个网段；不点不找。没点过只是一个按钮
-  // （首页不放解释的话）；扫着是带进度的一行 +「停止扫描」（字居中，和别的停止一样）；扫完没找到是页脚「未扫描到车机。」，
+  // （首页不放解释的话）；进行中进度条、读数和停止按钮同排；扫完没找到是页脚「未扫描到车机。」，
   // 按钮照旧。首页一台车机都不列的时候（没有证书——上面已经收场了；没有本地网络权限）整组不摆，正扫着的那一遍也不
   // 单独留着：和清单、「添加车机」、手动连接一起有、一起没有
   const sweeping = app.ui.scan?.total != null && !s.session;
   const phoneOnWiFi = s.localAddresses.some((a) => a.interfaceName === 'en0');
   if (proto === 'easyconn.reverse' && !denied && (sweeping || (searching && !app.ui.joining && app.ui.ble?.state !== 'working' && phoneOnWiFi))) {
     const scan = app.ui.scan, S = L.scan;
-    const rows = sweeping
-      ? row({ glyph: SPIN, title: esc(S.sweeping(scan.tried, scan.total)) }) + `<button class="row btn-row scan-stop" data-act="scan-stop">${esc(S.stop)}</button>`
-      : row({ act: 'scan', glyph: ICON.keyboard(), title: `<span class="tint">${esc(S.button)}</span>` });
-    h += group(null, rows, !sweeping && scan === 'nothing' ? esc(S.nothing) : null, 'scan-group');
+    entries += sweeping ? scanProgressB(scan, S)
+      : row({ act: 'scan', glyph: deckIcon('mag'), title: esc(S.button), chevron: true, one: false, cls: 'scan-group' });
+    if (!sweeping && scan === 'nothing') scanFooter = esc(S.nothing);
   }
   if (searching && !busy && proto === 'easyconn.reverse') {
-    h += group(null, row({ act: 'manual', glyph: ICON.keyboard(), title: `<span class="tint">${esc(L.manualEntry)}</span>` }));
+    entries += row({ act: 'manual', glyph: ICON.keyboard(), title: esc(L.manualEntry), chevron: true, one: false });
   }
+  if (entries) h += group(!deck.length ? L.b.deck.ways : null, entries, scanFooter, 'connection-entries');
   if (deck.length && !denied && !busy) {
-    const help = group(null, row({ act: 'connection-help', glyph: deckIcon('help'), title: esc(L.b.deck.trouble), trail: esc(L.b.deck.help), chevron: true }), null, 'deck-help');
+    const help = group(null, row({ act: 'connection-help', glyph: deckIcon('help'), title: esc(L.b.deck.trouble), trail: esc(L.b.deck.help), chevron: true, one: false }), null, 'deck-help');
     if (split) wide.others += help;
     else h += help;
   }
@@ -6577,7 +6766,7 @@ function histSectionsB(c, L, index, back, ongoing = false) {
   const stages = stagesOf(c.steps, H, ongoing), scope = stages.length > 0 && stages.every((st) => st.state === 'done') && c.failed;
   let h = group(H.stages, stages.map((st) => row({ glyph: `<span class="hist-mark ${mark[st.state][1]}">${mark[st.state][0]}</span>`, title: esc(st.title),
     sub: st.explanation ? `<span class="hist-failed">${esc(st.explanation)}</span>` : '', one: !st.explanation,
-    trail: `<span class="num ${st.explanation ? 'code' : ''}">${esc(valueOf(st))}</span>` })).join(''), scope ? esc(H.stagesScopeFooter) : null);
+    trail: `<span class="num ${st.explanation ? 'code' : ''}">${esc(valueOf(st))}</span>` })).join(''), scope ? esc(H.stagesScopeFooter) : null, 'history-stages');
   h += group(H.casting, c.rows.map(([t, v]) => row({ title: esc(t), trail: esc(v) })).join(''));
   // 每一条记录在点进去的那一页（= CastLogView），不在这一页就地长出一大段
   h += group(null, row({ act: 'open-log', data: { id: index, back }, title: esc(H.viewLog), chevron: true }) +
@@ -6934,6 +7123,7 @@ function renderMain(app, lang) {
   } else if (ui.tab === 'cast') page = route === 'interface-size' ? dpiPageB(app, L) : route === 'log' ? logPageB(app, L, lang) : route === 'diagnostics' ? diagnosticsPageB(app, L, lang)
     : route === 'recent-casts' ? recentCastsPage(app, L, lang) : route === 'cast-detail' ? castDetailPage(app, L, lang) : (route === 'session' ? detailsPageB : homePageB)(app, L, lang);
   else if (route === 'protocol') page = pickerPage(L, L.b.protocol, PROTOCOLS, protocolOf(app), 'protocol', (o) => L.b.protocolNames[o], L.b.protocolExplanation);
+  else if (route === 'wallpaper' && ui.wallpaperSample) page = wallpaperSamplePage(app, L);
   // 帧率上限、分辨率上限不进一页，就地弹出来选（menuB）；那两句说明在设置页那一组下面
   else if (route === 'experiments') {
     // = ExperimentsPage：做完了、真机还没验过的功能，照 Experiments.all 的次序，一项都没开也是这几行。开关那一种：标题、下面一句说明
@@ -7041,7 +7231,7 @@ function renderOverlay(app, lang) {
     const W = L.b.wifi, x = addCarSectionB(app);
     const fields =
       `<label class="row field-row"><span class="t">${esc(W.name)}</span><input class="field" data-add-car="name" value="${esc(x.form.name)}" placeholder="${esc(W.required)}" autocomplete="off" autocapitalize="off" spellcheck="false" /></label>` +
-      `<label class="row field-row"><span class="t">${esc(W.password)}</span><input class="field" type="${ui.wifiReveal ? 'text' : 'password'}" data-add-car="password" value="${esc(x.form.password)}" placeholder="${esc(W.optional)}" autocomplete="off" />` +
+      `<label class="row field-row"><span class="t">${esc(W.password)}</span><input class="field" type="${ui.wifiReveal ? 'text' : 'password'}" data-add-car="password" value="${esc(x.form.password)}" placeholder="${esc(W.required)}" autocomplete="off" />` +
       `<button class="reveal" data-act="wifi-reveal" aria-label="${esc(ui.wifiReveal ? W.hidePassword : W.showPassword)}" aria-pressed="${ui.wifiReveal}">${svg(EYE + (ui.wifiReveal ? '<path d="M4 4l16 16"/>' : ''))}</button></label>`;
     const body = group(null, fields, `<span class="err" data-add-car-problem style="${x.problem ? '' : 'display:none'}">${x.problem ? esc(W.problems[x.problem]) : ''}</span>${esc(L.addCarFooter)}`);
     h += `<div class="layer"><div class="dimmer" data-act="sheet-cancel"></div><div class="sheet" role="dialog" aria-label="${esc(L.addCar)}"><div class="grab"></div>` +
@@ -7286,9 +7476,12 @@ iosEl.addEventListener('click', (e) => {
   }
   // 显示 / 隐藏正在填的密码：只换输入框的类型，不重画——焦点留在密码栏，接着填（重画会把正在填的输入框换掉）
   if (b.dataset.act === 'wifi-reveal') {
+    // 添加车机与 Wi-Fi 表单使用不同的字段标识；只操作按钮所在行。
+    const field = b.closest('.field-row')?.querySelector('input');
+    if (!field) return;
     live.ui.wifiReveal = !live.ui.wifiReveal;
     const W = copyOf(prefs.lang).b.wifi;
-    iosEl.querySelector('[data-wifi="password"]').type = live.ui.wifiReveal ? 'text' : 'password';
+    field.type = live.ui.wifiReveal ? 'text' : 'password';
     b.setAttribute('aria-label', live.ui.wifiReveal ? W.hidePassword : W.showPassword);
     b.setAttribute('aria-pressed', String(live.ui.wifiReveal));
     b.innerHTML = svg(EYE + (live.ui.wifiReveal ? '<path d="M4 4l16 16"/>' : ''));

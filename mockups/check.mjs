@@ -1656,7 +1656,8 @@ try {
     const all = [...g.querySelectorAll('.btn-row')];
     return { text: r.querySelector('.s')?.innerText.trim() ?? null, glyph: !!r.querySelector('.net-glyph svg'), plain: r.tagName !== 'BUTTON', car: r.dataset.car ?? null, chevron: !!r.querySelector('.chev'), button: b?.innerText.trim() ?? null, disabled: b?.disabled ?? null,
       buttons: all.map((x) => x.innerText.trim()), quiets: all.map((x) => x.classList.contains('quiet')),
-      limit: g.querySelector('.step-meta small')?.innerText.trim(), footer: g.querySelector('.gf')?.innerText.trim() ?? '', searching: document.querySelector('#ios .content').innerText.includes('正在搜索车机'), sheet: !!document.querySelector('#ios [data-act="wifi-save"]'),
+      elapsed: g.querySelector('.step-meta span')?.innerText.trim(), limit: g.querySelector('.step-meta small')?.innerText.trim(),
+      footer: g.querySelector('.gf')?.innerText.trim() ?? '', searching: document.querySelector('#ios .content').innerText.includes('正在搜索车机'), sheet: !!document.querySelector('#ios [data-act="wifi-save"]'),
       top: Math.round(r.getBoundingClientRect().top) }; })()`);
   await loadPreset('net-on-new');
   let flow = await netGroup();
@@ -1685,16 +1686,17 @@ try {
   await soft(click(`#ios .content [data-act="join-cast"]`, '上次用的那一台的「开始投屏」'));
   await sleep(300);
   flow = await netGroup();
-  // 请系统去连的那一段带着「已等几秒 / 最多几秒」（= CastCopy.bluetoothJoining(waited:of:)，每秒跳一下）；那一组下面说最多等多久、连上了自己开投
-  const joiningLine = /^正在连接车机热点（\d+ \/ 30 秒）$/;
+  // 有分步进度时，标题与计时分开。计时照常更新，标题不跟着数字跳。
+  const joiningLine = /^正在连接车机热点$/;
   const joiningLimit = '最长 30 秒';
   check(joiningLine.test(flow?.text ?? '') && flow.button === '取消' && flow.top === awayTop && flow.limit === joiningLimit && flow.footer === '',
     '连接时保留原目标，右上可以取消，进度下方显示等待上限', JSON.stringify(flow));
-  const joinBefore = flow?.text;
+  const joinBefore = flow?.elapsed;
   await page.eval(`(() => { live.advance(1100); live.emit(); return 1; })()`);
   await sleep(200);
-  const joinAfter = (await netGroup())?.text;
-  check(joiningLine.test(joinAfter ?? '') && joinAfter !== joinBefore, '过了一秒那个数跟着跳（不动的话像卡住了）', JSON.stringify([joinBefore, joinAfter]));
+  const joinAfter = await netGroup();
+  check(joiningLine.test(joinAfter?.text ?? '') && /^已等待 \d+ 秒$/.test(joinBefore) && /^已等待 \d+ 秒$/.test(joinAfter.elapsed)
+    && joinAfter.elapsed !== joinBefore && joinAfter.limit === joiningLimit, '过了一秒只有计时更新', JSON.stringify([joinBefore, joinAfter]));
   // 等着的时候那一组下面只说这一句：个人热点开着的那一句等它过去再说
   await page.eval(`(() => { live.world.addresses = 'both'; live.refreshLocalAddresses(); live.emit(); return 1; })()`);
   await sleep(200);
@@ -1741,7 +1743,7 @@ try {
   await soft(click(`#ios [data-act="wifi-save"]`, '热点表单的「保存」'));
   await sleep(300);
   flow = await netGroup();
-  check(flow?.sheet === false && joiningLine.test(flow.text ?? ''), '存好接着请系统去连（不再经蓝牙问）：那一行写「正在连接车机热点（已等几秒 / 30 秒）」', JSON.stringify(flow));
+  check(flow?.sheet === false && joiningLine.test(flow.text ?? '') && flow.limit === joiningLimit, '存好接着请系统去连：标题写「正在连接车机热点」，下方显示上限', JSON.stringify(flow));
   await soft(page.waitFor(`live.snap.session?.phase.kind === 'streaming' && !!document.querySelector('#ios .connection-status')`, { what: '新流程：填好热点、连上、开投', timeout: 15000 }));
   // 蓝牙配对没完成：说的是配对，不笼统说「未能获取」；两个按钮照旧，点「重试」从头再来一遍
   await loadPreset('net-away-new');
@@ -2096,7 +2098,7 @@ try {
   // 再换成真的那一台照常连。这一段是那一次投屏自己的那一组在说话
   await load('preset=ble-cast-joining&speed=0');
   ble = await bleCard();
-  check(!!ble && ble.title === '我的车' && /^正在连接车机热点（\d+ \/ 30 秒）$/.test(ble.sub ?? '') && ble.button === '取消' && ble.act === 'stop' && !ble.red && ble.link && !ble.cut,
+  check(!!ble && ble.title === '我的车' && joiningLine.test(ble.sub ?? '') && ble.button === '取消' && ble.act === 'stop' && !ble.red && ble.link && !ble.cut,
     '拿到热点、交给投屏：是那一次投屏自己的那一组——名字是蓝牙里听到的，「正在连接车机热点」，能停、能点进详情', JSON.stringify(ble));
   check(await page.eval(`!!document.querySelector('#ios .content section.group .deck-steps [aria-current="step"]') && !document.querySelector('#ios .content section.group .home-row .s.warn-text')`),
     '「正在连接车机热点」是进度：当前步骤高亮，不用断线的颜色');
@@ -4156,21 +4158,20 @@ try {
   await load('preset=net-search-wifi');
   const scanShows = (what, pattern, acts) => soft(page.waitFor(`(() => {
     const g = document.querySelector('#ios .scan-group');
-    return !!g && ${pattern}.test(g.innerText.replace(/\\s+/g, ' ').trim())
-      && [...g.querySelectorAll('[data-act]')].map((e) => e.dataset.act).join(',') === ${JSON.stringify(acts)};
+    if (!g) return false;
+    const entries = g.closest('.group'), footer = entries.querySelector('.gf')?.innerText ?? '';
+    return ${pattern}.test((g.innerText + ' ' + footer).replace(/\\s+/g, ' ').trim())
+      && [...entries.querySelectorAll('[data-act="scan"], [data-act="scan-stop"]')].map((e) => e.dataset.act).join(',') === ${JSON.stringify(acts)};
   })()`, { what: `首页「扫描整个网段」那一组：${what}`, timeout: 10000 }));
   await scanShows('没点过只是一个按钮「扫描整个网段」，不放解释的话', '/^扫描整个网段$/', 'scan');
   await page.eval(`(() => { live.act('scan', {}, copyOf('zh')); live.emit(); return 1; })()`);
-  await scanShows('点一下就扫着：带进度的一行 +「停止扫描」', '/^正在扫描整个网段（\\d+ \\/ 253） 停止扫描$/', 'scan-stop');
-  // 「停止扫描」的字在那一行里居中（和「停止投屏」一样），「扫描整个网段」照旧靠左、前面带图标
-  // 量的是那几个字本身（文字节点）：量整个按钮里的内容的话，一个撑满整行的容器把靠左的字也算成「居中」
-  const stopCentred = await page.eval(`JSON.stringify((() => { const b = document.querySelector('#ios .scan-group [data-act="scan-stop"]'); if (!b) return null;
-    const texts = document.createTreeWalker(b, NodeFilter.SHOW_TEXT); let words = null;
-    while (texts.nextNode()) if (texts.currentNode.nodeValue.trim()) { words = texts.currentNode; break; }
-    if (!words) return null;
-    const range = document.createRange(); range.selectNodeContents(words); const t = range.getBoundingClientRect(), r = b.getBoundingClientRect();
-    return { centred: Math.abs((t.left + t.right) / 2 - (r.left + r.right) / 2) < 2, wide: r.width > 200, narrow: t.width < r.width / 2 }; })())`);
-  check(stopCentred === JSON.stringify({ centred: true, wide: true, narrow: true }), '「停止扫描」的字在那一行里居中', String(stopCentred));
+  await scanShows('进度和停止按钮在同一行', '/^正在查找车机 \\d+ \\/ 253 停止扫描$/', 'scan-stop');
+  check(await page.eval(`(() => {
+    const g = document.querySelector('#ios .scan-group'), bar = g?.querySelector('progress');
+    return !!bar && bar.max === 253 && !g.querySelector('.spin')
+      && g.querySelector('.num').innerText === bar.value + ' / ' + bar.max
+      && g.querySelector('[aria-label]')?.getAttribute('aria-label') === copyOf('zh').scan.sweeping(bar.value, bar.max);
+  })()`), '进度条、读数和旁白都来自同一份快照');
   await page.eval(`(() => { live.act('scan-stop', {}, copyOf('zh')); live.emit(); return 1; })()`);
   await scanShows('停了：按钮回到「扫描整个网段」', '/^扫描整个网段$/', 'scan');
   await page.eval(`(() => { const zh = copyOf('zh'); live.act('scan', {}, zh); live.advance(17000); live.emit(); return 1; })()`);
@@ -4757,7 +4758,7 @@ try {
   await painted();
   const casting = (await carTable())[0];
   check(eq([asking.sub, asking.links, asking.buttons, asking.opens], ['正在获取车机热点', ['bluetooth*'], ['取消'], true])
-    && /^正在连接车机热点（\d+ \/ 30 秒）$/.test(joining.sub) && eq([joining.links, joining.buttons], [['wifi*'], ['取消']])
+    && joiningLine.test(joining.sub) && eq([joining.links, joining.buttons], [['wifi*'], ['取消']])
     && casting.sub.startsWith('投屏中') && eq([casting.links, casting.buttons], [['wifi*'], ['停止投屏']]),
     '车机表：点了之后那一行原地换字——经蓝牙要热点时蓝牙图标点亮，连它的热点、投着时 Wi‑Fi 图标点亮；办着的时候那一行照样点得进', JSON.stringify([asking, joining, casting]));
   // 一次只办一台：一台正带着热点去连 / 正经蓝牙要热点 / 正投着，别的车机留在表里、按钮是灰的，那一句不下「未发现」的结论
@@ -4863,7 +4864,7 @@ try {
   await typeInto('password', 'car-pass-0001');
   await typeInto('name', 'Car-AP-0001 ');
   const spaced = await addCarSheet();
-  check(eq(blankForm, { title: '添加车机', start: ['开始投屏', true], fields: [['text', '', '必填'], ['password', '', '此热点的密码']], problem: null, footer: '填写车机热点的名称和密码。CastLink 将连接该热点并查找车机。' })
+  check(eq(blankForm, { title: '添加车机', start: ['开始投屏', true], fields: [['text', '', '必填'], ['password', '', '必填']], problem: null, footer: '填写车机热点的名称和密码。CastLink 将连接该热点并查找车机。' })
     && eq(nameOnly, ['开始投屏', true]) && tooShort.start[1] === true && !!tooShort.problem && spaced.start[1] === false && !!spaced.problem,
     '「添加车机」的表单：名称、密码两栏，两样都填了「开始投屏」才点得了；密码太短点不了、说哪里不对；名称末尾带空白只提醒', JSON.stringify([blankForm, nameOnly, tooShort, spaced]));
   await click(`#ios .sheet [data-act="sheet-cancel"]`, '表单的「取消」');
@@ -4877,7 +4878,8 @@ try {
   const addingHome = await page.eval(`(() => ({ sheet: !!document.querySelector('#ios .sheet'), rows: [...document.querySelectorAll('#ios-main .content .home-row')].map((r) => { const g = r.closest('.group');
     return [r.querySelector('.nm, .t')?.innerText.trim(), r.querySelector('.s')?.innerText.trim(), [...g.querySelectorAll('button.btn-row')].map((b) => b.innerText.trim()).join(), r.tagName]; }),
     searching: document.querySelector('#ios-main .content').innerText.includes('正在搜索车机') }))()`);
-  check(addingHome.sheet === false && eq(addingHome.rows, [['车机', '正在连接车机热点（1 / 30 秒）', '取消', 'DIV']]) && addingHome.searching === false && (await addCarRow()) === null
+  check(addingHome.sheet === false && eq(addingHome.rows, [['车机', '正在连接车机热点', '取消', 'DIV']]) && addingHome.searching === false && (await addCarRow()) === null
+    && (await netGroup())?.elapsed === '已等待 1 秒' && (await netGroup())?.limit === joiningLimit
     && !(await page.eval(`document.querySelector('#ios-main .content').innerText`)).includes('Car-AP-0001'),
     '「添加车机」点了「开始投屏」：表单收起，首页那一行先叫「车机」、正在连那个热点、给「取消」；填的热点名称不上首页；收起「添加车机」，不另画「正在搜索车机」', JSON.stringify(addingHome));
   // 手机连上了那个热点、正在那张网上找车机：和原生主卡、详情说同一步
@@ -4899,7 +4901,7 @@ try {
   const notAdded = await page.eval(`(() => { const r = document.querySelector('#ios-main .content .home-row'), g = r?.closest('.group');
     return { row: r ? [r.querySelector('.nm, .t')?.innerText.trim(), r.querySelector('.s')?.innerText.trim(), [...g.querySelectorAll('button.btn-row')].map((b) => b.innerText.trim() + (b.disabled ? '（灰）' : '')).join(), g.querySelector('.gf')?.innerText.trim() ?? ''] : null,
       kept: [Object.keys(live.store.wifis ?? {}).length, (live.store.cars ?? []).length],
-      below: [...document.querySelectorAll('#ios-main .content section.group')].filter((x) => !x.querySelector('.home-row')).map((x) => x.querySelector('.t')?.innerText.trim() ?? '') }; })()`);
+      below: [...document.querySelectorAll('#ios-main .content section.group:not(:has(.home-row)) .row .t')].map((t) => t.innerText.trim()) }; })()`);
   await click(`#ios-main .content [data-act="add-car"]`, '没找到之后再点「添加车机」');
   const refilled = (await addCarSheet()).fields.map((f) => f[1]);
   check(eq(notAdded, { row: ['车机', '未找到车机', '开始投屏（灰）', ''], kept: [0, 0], below: ['添加车机', '扫描整个网段', '手动连接', '找不到车机'] }) && eq(refilled, ['Car-AP-9999', 'car-pass-9999']),

@@ -15,6 +15,92 @@ final class DemoSceneTests: XCTestCase {
         await world.controller.snapshot
     }
 
+    #if DEBUG
+    func testSimulatorFixturesUseTheActualHomePresentationWithoutAdvancingDiscovery() async throws {
+        XCTAssertNil(DemoScreen("unknown"))
+        XCTAssertNil(DemoScreen("cars-xxx"))
+        let variant = try XCTUnwrap(DemoScreen("joining-ax-en-dark"))
+        XCTAssertTrue(variant.large && variant.english && variant.dark)
+        for name in ["scan", "cars", "joining-ax", "browser", "detail"] {
+            let sample = try XCTUnwrap(DemoScreen(name))
+            let (world, state) = try await sample.freeze()
+            let home = chinese.castHome(
+                state, receiverProtocol: state.selectedReceiverProtocol,
+                manualProtocols: DemoWorld.manualProtocols)
+            let cars = chinese.carsAtHome(nil, home: home, snapshot: state, addsCars: true)
+            let deck = chinese.homeDeck(home, cars: cars, snapshot: state)
+            let hero = try XCTUnwrap(deck.featured, name)
+            switch sample.page {
+            case .scan:
+                XCTAssertEqual(cars.scan?.meter?.count, "16 / 253")
+                XCTAssertEqual(cars.scan?.tap, .stop)
+                XCTAssertEqual(hero.title, "EC_MIRROR_0002")
+                XCTAssertNotNil(deck.addCar)
+                XCTAssertTrue(home.offersManualConnection)
+            case .cars:
+                XCTAssertEqual(deck.others.first?.title, "旅行车")
+                XCTAssertTrue(deck.others.first?.canAct == true)
+            case .joining:
+                XCTAssertEqual(hero.subtitle, chinese.copy.bluetoothJoining)
+                XCTAssertEqual(hero.joinWait, JoinWait(elapsedSeconds: 12, limitSeconds: 30))
+                XCTAssertTrue(hero.cancelsConnection)
+            case .browser, .detail:
+                XCTAssertTrue(home.showsBrowserAddresses && hero.showsTitleActivity)
+                XCTAssertTrue(hero.spokenLabel.contains(chinese.copy.statusWaitingForInCar))
+                XCTAssertEqual(
+                    chinese.castDetail(state, history: nil).status, chinese.copy.statusWaitingForInCar)
+            default: XCTFail(name)
+            }
+            let source = await world.controller.snapshot
+            XCTAssertNil(source.receiverScan, "进度只写入给 UI 的快照，不实际扫描")
+            XCTAssertNil(source.session, "截图时不跑连接任务")
+        }
+    }
+
+    func testSimulatorCarNamesMatchTheLanguageOfTheScreenAndTheSession() async throws {
+        for (suffix, truck, wagon, family) in [
+            ("", "皮卡", "旅行车", "家里的车"), ("-en", "Pickup", "Wagon", "Family car"),
+        ] {
+            let joining = try XCTUnwrap(DemoScreen("joining-ax" + suffix))
+            let (_, state) = try await joining.freeze()
+            XCTAssertEqual(state.session?.peer.name, truck)
+            XCTAssertEqual(state.cars.first?.name, truck)
+            let list = try XCTUnwrap(DemoScreen("cars" + suffix))
+            let (_, snapshot) = try await list.freeze()
+            XCTAssertEqual(snapshot.cars.map(\.name), ["EC_MIRROR_0002", wagon, family])
+            XCTAssertEqual(snapshot.cars.compactMap { $0.receiver?.peer.name }, [wagon])
+        }
+    }
+
+    /// iOS 16 的 sheet 会丢失预览传入的字号，造成 add-en 与 add-ax-en 除了时钟一模一样。
+    func testPresentedConnectionFormsKeepTheSizeOfThePresentingScreen() throws {
+        XCTAssertTrue(try XCTUnwrap(DemoScreen("add-ax-en")).large)
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let source = try String(
+            contentsOf: root.appendingPathComponent("Sources/AppUI/Views/CastLinkRootView.swift"),
+            encoding: .utf8)
+        let code = source.filter { !$0.isWhitespace }
+        for sheet in ["AddCarSheet", "WiFiEditorSheet", "ManualConnectionSheet"] {
+            XCTAssertTrue(code.contains("\(sheet)(model:model).dynamicTypeSize(typeSize)"), sheet)
+        }
+    }
+
+    func testWallpaperSimulatorUsesTheLastCarsExactSize() async throws {
+        for page in [
+            "single", "single-dark", "single-ax-en", "pair", "wallpaper", "manage", "pending", "studio",
+        ] {
+            let sample = try XCTUnwrap(DemoScreen(page), page)
+            let (_, state) = try await sample.freeze()
+            let last = try XCTUnwrap(state.lastReceiver)
+            let key = ReceiverInterfaceSize.key(sinkID: last.sinkID, identity: last.identity)
+            XCTAssertEqual(state.interfaceSizes[key]?.pixelWidth, 1904)
+            XCTAssertEqual(state.interfaceSizes[key]?.pixelHeight, 672)
+            XCTAssertNil(state.session)
+        }
+    }
+    #endif
+
     /// 刚打开：按默认的协议（注册的第一种）找车机，一台都还没有；车机浏览器要在设置里选了才出现。
     func testFirstLaunchSearchesTheDefaultProtocol() async throws {
         let world = try await DemoWorld.freeze(at: .firstLaunch)

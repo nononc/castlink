@@ -156,15 +156,17 @@ struct OnboardingContent: View {
     private var example: some View {
         HStack(spacing: 12) {
             if !typeSize.isAccessibilitySize { CarAvatar(found: true, showsDot: false) }
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 7) {
-                    Text(copy.onboardingSampleName).castFont(17, weight: .semibold)
-                    CarLinkIcon(link: .bluetooth, lit: false).accessibilityHidden(true)
+            AdaptiveValueLine {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 7) {
+                        Text(copy.onboardingSampleName).castFont(17, weight: .semibold)
+                        CarLinkIcon(link: .bluetooth, lit: false).accessibilityHidden(true)
+                    }
+                    Text(copy.bluetoothHeard).castFont(14).foregroundStyle(colors.info)
                 }
-                Text(copy.bluetoothHeard).castFont(14).foregroundStyle(colors.info)
+            } value: {
+                Text(copy.onboardingSample).castFont(14, weight: .medium).foregroundStyle(colors.info)
             }
-            Spacer(minLength: 0)
-            Text(copy.onboardingSample).castFont(14, weight: .medium).foregroundStyle(colors.info)
         }
         .fixedSize(horizontal: false, vertical: true)
         .padding(.horizontal, 17)

@@ -63,6 +63,17 @@ final class CastHistoryTests: XCTestCase {
             ]
     }
 
+    func testHistoryWrapsLongCodesOnlyInTheVisualCopy() throws {
+        let history = try XCTUnwrap(chinese.castHistory(stuckAtControl, now: start + 60).first?.detail)
+        let stage = try XCTUnwrap(history.stages.first { $0.state == .failed })
+        XCTAssertEqual(stage.wrappingCode, "control_\u{200B}connect_\u{200B}timeout")
+        XCTAssertEqual(stage.value, "control_connect_timeout")
+        XCTAssertFalse(history.rawText.contains("\u{200B}"))
+        XCTAssertFalse(stage.spoken(chinese.copy).contains("timeout"))
+        XCTAssertEqual(history.wrappingSummary, "投屏内容未能开始\n" + LiveStatsLines.unbroken("47 秒"))
+        XCTAssertTrue(history.wrappingSummary.contains("7\u{2060}\u{00A0}\u{2060}秒"))
+    }
+
     func testAStuckRunSaysWhereItStoppedWithTheCode() throws {
         let entries = chinese.castHistory(stuckAtControl, now: start + 60, timeZone: utc)
         let entry = try XCTUnwrap(entries.first)
@@ -782,6 +793,10 @@ final class CastHistoryTests: XCTestCase {
         let english = CastPresentation(copy: .english)
         let entry = try XCTUnwrap(english.castHistory(stuckAtControl, now: start + 60, timeZone: utc).first)
         XCTAssertEqual(entry.title, "Car Browser")
+        XCTAssertEqual(entry.detail.summary, "The content couldn’t start · 47 s")
+        XCTAssertEqual(
+            entry.detail.wrappingSummary, "The content couldn’t start\n" + LiveStatsLines.unbroken("47 s"),
+            "长句按单词折行，另起一行写时长，行首不能挂着分隔点")
         XCTAssertEqual(entry.detail.stoppedAt, "Stopped at: Control connection · The phone didn’t connect")
         XCTAssertEqual(entry.detail.steps[4].value, "+0.5 s")
     }

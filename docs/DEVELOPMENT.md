@@ -307,6 +307,31 @@ Tools/xcode/build-ios.sh        # 针对 iOS 构建应用，不签名
 仅开发界面时，可在 Xcode 的 iOS 模拟器中运行（打开 `App/CastLink.xcodeproj`，选择 scheme `CastLink`），无需证书；
 模拟器不支持投射车载界面。
 
+### 9.1 原生 UI 定格与截图
+
+在 Xcode 的 Run → Arguments 中加 `-CastLinkDemo -CastLinkScene joining-ax` 即可停在热点连接大字版。
+可用场景：`scan`、`browser`、`joining`、`cars`、`detail`、`history`、`settings`、`experiments`、`add`。
+启用壁纸子包还可用 `single`（仅日间）、`pair`（一组日夜）、`wallpaper`（六组日夜）、`manage`（管理页）、
+`pending`（一张待应用）和 `studio`（独立制图）。最近车机为 1904 × 672，预览与管理共用内存中的示例图，
+「待应用」仅模拟显示，不生成待写入文件。
+默认中文、浅色、标准字号；可组合 `-en`、`-dark`、`-ax`，例如 `single-ax`、`browser-en-dark`。
+这些场景使用演示快照与真实 SwiftUI 视图，不会连接真实车机。验证交互流程时去掉 `-CastLinkScene`，保留 `-CastLinkDemo`。
+
+批量比对时，在 Mac 上对一个关机的模拟器运行（共享 Mac 仍需经 `Tools/ci/mac-run.sh` 排队）：
+
+```sh
+xcodebuild -project App/CastLink.xcodeproj -scheme CastLink -configuration Debug \
+  -destination 'generic/platform=iOS Simulator' -derivedDataPath .build/Simulator \
+  CODE_SIGNING_ALLOWED=NO CASTLINK_EMBED_IDENTITY=NO CASTLINK_BUNDLE_PREFIX=org.castlink.ui.preview build
+UI_SCENES="scan browser joining joining-ax cars detail history-ax settings-ax add" \
+  Tools/ci/mac-sim-trial.sh .build/Simulator/Build/Products/Debug-iphonesimulator/CastLink.app 'iPhone 17e'
+```
+
+每批使用新目录，控制台输出各 PNG 的路径。App 报告就绪后再由 `simctl io` 截图，截完才换页。
+壁纸场景会等示例图载入，管理页和制图页还要等对应页面出现，不把过渡中的预览页当成结果。
+场景不符、进程退出或资源保护触发时停止。验收时仍要查看图片，排除系统弹框等遮挡。
+系统返回键等控件在一次启动中只能用一种语言。要核对英文，请单开全英文批次，例如 `UI_SCENES="single-en studio-en-dark"`。
+
 ## 10. 调试启动参数
 
 调试启动参数仅在调试构建中生效（`#if DEBUG`），需经数据线从已配对的电脑启动应用时传入（`Tools/xcode/device-cast.sh`）。
@@ -326,6 +351,7 @@ Tools/xcode/build-ios.sh        # 针对 iOS 构建应用，不签名
 | 参数 | 作用 | 发布构建是否生效 | 分类 | 模块 | 诊断记录 / 备注 |
 |---|---|---|---|---|---|
 | `-CastLinkDemo` | 整个 App 跑在演示世界里（虚拟车机，不碰真网络） | 否（`#if DEBUG`） | 甲 | 界面 / 演示 | 无 |
+| `-CastLinkScene <场景>` | 仅限 iOS 模拟器并与 `-CastLinkDemo` 同用，定格演示快照供原生 UI 截图（见 9.1） | 否（`#if DEBUG`） | 甲 | 界面 / 演示 | 无 |
 | `-CastLinkDemoBluetooth <情形>` | 与 `-CastLinkDemo` 同用：首页「蓝牙听到车机」那一组停在指定的情形上（`heard`/`unnamed`/`reaching`/`pairing`/`asking`/`handing`/`failed`/`pairingFailed`/`tour`；另有 `notHeard`/`notHeardOver`），供模拟器截图 | 否（`#if DEBUG`） | 甲 | 界面 / 演示 | 无 |
 | `-CastLinkOperate landscape\|portrait\|watch` | 与 `-CastLinkDemo -CastLinkAutoCast easyconn.reverse` 同用：一出画面就自动进整屏操作页并停住，供模拟器截图 | 否（`#if DEBUG`） | 甲 | 界面 / 演示 | 无 |
 | `-CastLinkSettings top\|experiments\|experimentChoice\|diagnostics\|certificate\|wallpaper` | 与 `-CastLinkDemo` 同用：启动即停在设置页顶 / 实验功能二级页 / 三选一页 / 诊断组置顶 / 「MFi 证书」那一组和「关于」置顶 / 车载壁纸编辑器，供模拟器截图 | 否（`#if DEBUG`） | 甲 | 界面 / 演示 | 无 |

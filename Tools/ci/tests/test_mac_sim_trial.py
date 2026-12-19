@@ -142,7 +142,18 @@ elif [ "$1 $2" = "simctl install" ]; then
     [ -z "${{FAKE_USER_BACK_AT_INSTALL:-}}" ] || : > "$FAKE_USER_BACK"
     sleep "${{FAKE_INSTALL_SECONDS:-0}}"
     exit "${{FAKE_INSTALL_CODE:-0}}"
+elif [ "$1 $2" = "simctl get_app_container" ]; then
+    mkdir -p "$HOME/demo/tmp"
+    echo "$HOME/demo"
 elif [ "$1 $2" = "simctl launch" ]; then
+    if [ -n "${{SIMCTL_CHILD_CASTLINK_UI_BATCH:-}}" ]; then
+        dir="$HOME/demo/tmp/$SIMCTL_CHILD_CASTLINK_UI_BATCH"
+        i=0
+        for page in $UI_SCENES; do
+            echo "${{FAKE_WRONG_SCENE:-$page}}" > "$dir/$i.ready"
+            i=$((i+1))
+        done
+    fi
     [ -z "${{FAKE_USER_BACK:-}}" ] || [ -n "${{FAKE_USER_BACK_AT_SHOT:-}}" ] || : > "$FAKE_USER_BACK"
     sleep "${{FAKE_LAUNCH_SECONDS:-0}}"
     [ "${{FAKE_LAUNCH_CODE:-0}}" = 0 ] || exit "$FAKE_LAUNCH_CODE"
@@ -243,11 +254,40 @@ class MacSimTrialTests(unittest.TestCase):
             done = subprocess.run(
                 ["bash", SCRIPT, "/nowhere/CastLink.app", device, "-CastLinkDemo"],
                 env=environment, stdout=output, stderr=subprocess.STDOUT, timeout=120)
-        with open(os.path.join(self.out, "trial.log"), encoding="utf-8") as log:
+        with open(os.path.join(settings.get("UI_OUTPUT", self.out), "trial.log"), encoding="utf-8") as log:
             said = log.read()
         with open(self.calls, encoding="utf-8") as calls:
             called = calls.read().splitlines()
         return done.returncode, said, called
+
+    def test_native_scene_batch_uses_one_boot_and_never_reuses_an_old_screenshot(self):
+        os.makedirs(self.out)
+        old = os.path.join(self.out, "home.png")
+        with open(old, "wb") as marker:
+            marker.write(b"previous")
+        output = os.path.join(self.root, "fresh")
+        code, said, calls = self.trial(UI_SCENES="scan joining-ax", UI_OUTPUT=output)
+        self.assertEqual(code, 0, said)
+        self.assertEqual(sum("simctl bootstatus " in line for line in calls), 1)
+        self.assertTrue(any("-CastLinkDemo -CastLinkScene scan joining-ax" in line for line in calls))
+        self.assertTrue(any("-AppleLanguages (zh-Hans) -AppleLocale zh_CN" in line for line in calls))
+        for name in ["scan", "joining-ax"]:
+            self.assertIn(f"simctl io {UDID} screenshot {output}/{name}.png", calls)
+        self.assertTrue(os.path.exists(old))
+        self.assertIn(f"simctl shutdown {UDID}", calls)
+
+    def test_english_scene_batch_uses_english_system_navigation_too(self):
+        code, said, calls = self.trial(
+            UI_SCENES="single-ax-en studio-en-dark", UI_OUTPUT=os.path.join(self.root, "fresh"))
+        self.assertEqual(code, 0, said)
+        self.assertTrue(any("-AppleLanguages (en) -AppleLocale en_US" in line for line in calls))
+
+    def test_native_batch_will_not_publish_a_different_scene_under_the_requested_name(self):
+        code, said, calls = self.trial(
+            UI_SCENES="browser", UI_OUTPUT=os.path.join(self.root, "fresh"), FAKE_WRONG_SCENE="settings")
+        self.assertEqual(code, 4, said)
+        self.assertFalse(any(" screenshot " in line for line in calls))
+        self.assertIn(f"simctl shutdown {UDID}", calls)
 
     def test_shots_follow_the_wall_clock_and_the_log_says_when_each_was_really_taken(self):
         code, said, called = self.trial(

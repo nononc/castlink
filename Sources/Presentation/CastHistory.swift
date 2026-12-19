@@ -101,6 +101,11 @@ public struct CastHistoryDetail: Sendable, Equatable {
         /// 过不去时的一句人话，如「手机没有来」。
         public let explanation: String?
 
+        /// 仅供排版：窄列优先在下划线后换行。诊断原文、复制内容与旁白都不用这一份。
+        public var wrappingCode: String? {
+            value?.replacingOccurrences(of: "_", with: "_\u{200B}")
+        }
+
         /// 旁白念的一整句：左边的打勾、叉不念，换成「完成」「失败」；过不去时念那句人话，不念代号。
         public func spoken(_ copy: CastCopy) -> String {
             let parts: [String?]
@@ -118,8 +123,16 @@ public struct CastHistoryDetail: Sendable, Equatable {
     /// 这一遍开始的时刻（`cast.start` 那一条的时刻）。「导出本次记录」拿它认是哪一遍：记录文件写满往前挪了一格之后
     /// 次序号会变，时刻不变。
     public let started: Date
+    fileprivate let result: String
+    fileprivate let duration: String?
     /// 结果：「已停止 · 3 分 12 秒」「投屏内容未能开始」。
-    public let summary: String
+    public var summary: String {
+        [result, duration].compactMap { $0 }.joined(separator: LiveStatsLines.partSeparator)
+    }
+    /// 放不下时让结果自然折行，时长整组另起一行，不在行首或行尾留下分隔点。
+    public var wrappingSummary: String {
+        [result, duration.map(LiveStatsLines.unbroken)].compactMap { $0 }.joined(separator: "\n")
+    }
     /// 车载界面这一路停在哪一步；走到出画面、或者不是车载界面的投屏为 nil。
     public let stoppedAt: String?
     /// 车载界面的步骤（照先后）；别的内容源为空。
@@ -214,7 +227,6 @@ extension CastPresentation {
                 cast.endedByRestart ? copy.historyNotEnded(state: cast.exitState) : copy.historyInProgress
         }
         let duration = cast.duration.map { copy.historyDuration(Int($0.rounded())) }
-        let summary = [result, duration].compactMap { $0 }.joined(separator: " · ")
 
         let stepRows = steps.enumerated().map { index, step in
             CastHistoryDetail.Step(
@@ -236,7 +248,7 @@ extension CastPresentation {
         let diagnostics = diagnosticsSummary(
             stages: stageRows, ongoing: ongoing, failed: failed, fallback: result)
         let detail = CastHistoryDetail(
-            title: title, started: cast.started, summary: summary,
+            title: title, started: cast.started, result: result, duration: duration,
             stoppedAt: reachedPicture ? nil : stoppedAt,
             steps: stepRows,
             stages: stageRows, stagesFooter: stagesFooter, diagnosticsSummary: diagnostics.text,

@@ -31,9 +31,9 @@ struct CertificateSettingsSection: View {
             // 特大字号下日期的最后一个字会被挤到下一行（原型里量到的）。旁白把这一行当一项念。
             Label {
                 VStack(alignment: .leading, spacing: 2) {
-                    HStack(alignment: .firstTextBaseline) {
+                    AdaptiveValueLine {
                         Text(section.title)
-                        Spacer(minLength: 8)
+                    } value: {
                         Text(section.value).foregroundStyle(section.warns ? Color.orange : Color.secondary)
                     }
                     if let detail = section.detail {

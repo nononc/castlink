@@ -23,10 +23,12 @@ struct ScreenDPIView: View {
                         dismiss()
                     } label: {
                         HStack(spacing: 12) {
-                            Text(choice.title).foregroundStyle(.primary)
-                            Spacer(minLength: 0)
-                            if let detail = choice.detail {
-                                Text(detail).foregroundStyle(.secondary).monospacedDigit()
+                            AdaptiveValueLine {
+                                Text(choice.title).foregroundStyle(.primary)
+                            } value: {
+                                if let detail = choice.detail {
+                                    Text(detail).foregroundStyle(.secondary).monospacedDigit()
+                                }
                             }
                             if choice.isSelected {
                                 Image(systemName: "checkmark").fontWeight(.semibold).foregroundStyle(.tint)

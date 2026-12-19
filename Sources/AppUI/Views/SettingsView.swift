@@ -93,6 +93,7 @@ struct SettingsView: View {
             }
             // 只有几档：点一下就地弹出来选，不另进一页
             .pickerStyle(.menu)
+            .modifier(ReadableMenu(title: copy.maxFrameRate))
             Picker(selection: resolution) {
                 ForEach(CastSettings.Resolution.allCases, id: \.self) { value in
                     Text(copy.resolutionName(value)).tag(value)
@@ -106,6 +107,7 @@ struct SettingsView: View {
             }
             // 和上面那一行一个样：就地弹出来选
             .pickerStyle(.menu)
+            .modifier(ReadableMenu(title: copy.resolutionLimit))
         } header: {
             Text(copy.video)
         } footer: {
@@ -122,7 +124,7 @@ struct SettingsView: View {
         return Section {
             Toggle(isOn: showsPreview) {
                 Label {
-                    Text(copy.previewToggle)
+                    Text(copy.previewToggle).fixedSize(horizontal: false, vertical: true)
                 } icon: {
                     SymbolTile(symbol: "display", tint: .indigo)
                 }
@@ -149,7 +151,7 @@ struct SettingsView: View {
         Section {
             Toggle(isOn: sendsAudio(row)) {
                 Label {
-                    Text(row.title)
+                    Text(row.title).fixedSize(horizontal: false, vertical: true)
                 } icon: {
                     SymbolTile(symbol: "speaker.wave.2.fill", tint: .pink)
                 }
@@ -167,7 +169,7 @@ struct SettingsView: View {
                         set: { model.setVoiceThroughCar($0) })
                 ) {
                     Label {
-                        Text(voice.title)
+                        Text(voice.title).fixedSize(horizontal: false, vertical: true)
                     } icon: {
                         SymbolTile(symbol: "phone.fill", tint: .pink)
                     }
@@ -194,7 +196,7 @@ struct SettingsView: View {
                         set: { model.setReconnectsAfterResume($0) })
                 ) {
                     Label {
-                        Text(row.title)
+                        Text(row.title).fixedSize(horizontal: false, vertical: true)
                     } icon: {
                         SymbolTile(symbol: "arrow.triangle.2.circlepath", tint: .blue)
                     }
@@ -231,6 +233,7 @@ struct SettingsView: View {
             }
             // 只有三档：点一下就地弹出来选，不另进一页
             .pickerStyle(.menu)
+            .modifier(ReadableMenu(title: row.title))
             if let action = row.action {
                 Button(action.title) {
                     switch action {
@@ -309,6 +312,7 @@ struct SettingsView: View {
             }
             .pickerStyle(.menu)
             .disabled(!choice.enabled)
+            .modifier(ReadableMenu(title: copy.castProtocol))
         } footer: {
             VStack(alignment: .leading, spacing: 6) {
                 if let lockedNote = choice.lockedNote { Text(lockedNote) }
@@ -373,13 +377,17 @@ struct SettingsView: View {
         let copy = model.copy
         return Section(copy.about) {
             // 长按能拷：报问题时把提交号发给我们。
-            LabeledContent(copy.version) { Text(Self.appVersion).textSelection(.enabled) }
+            AdaptiveValueLine {
+                Text(copy.version)
+            } value: {
+                Text(Self.appVersion).foregroundStyle(.secondary).textSelection(.enabled)
+            }
             if let certificate = model.presentation.certificateAbout(
                 model.snapshot, canImport: model.certificateImporter != nil, now: Date())
             {
-                LabeledContent(certificate.title, value: certificate.value)
+                SpokenLabeledContent(title: certificate.title, value: certificate.value, copy: copy)
             }
-            LabeledContent(copy.license, value: "AGPL-3.0")
+            SpokenLabeledContent(title: copy.license, value: "AGPL-3.0", copy: copy)
             RepositoryLinkRow(link: model.presentation.repositoryLink) { openURL($0) }
         }
     }
@@ -402,6 +410,24 @@ struct SettingsView: View {
     }
 }
 
+/// 大字时让标题独占一行。保留系统菜单及其选中值，旁白仍只读一次标题。
+private struct ReadableMenu: ViewModifier {
+    let title: String
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    func body(content: Content) -> some View {
+        if typeSize.isAccessibilitySize {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title).accessibilityHidden(true)
+                content.labelsHidden().accessibilityLabel(title).frame(minHeight: 44)
+            }
+            .fixedSize(horizontal: false, vertical: true)
+        } else {
+            content.fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
 /// 设置页「关于」里的源代码仓库一行：点了由系统浏览器打开完整地址，不随投屏置灰。
 @MainActor
 struct RepositoryLinkRow: View {
@@ -414,20 +440,17 @@ struct RepositoryLinkRow: View {
 
     var body: some View {
         Button(action: tap) {
-            LabeledContent {
+            AdaptiveValueLine {
+                Text(link.title).foregroundStyle(Color.primary)
+            } value: {
                 HStack(spacing: 6) {
                     Text(link.display)
                         .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
                     Image(systemName: "arrow.up.right")
                         .font(.footnote.weight(.semibold))
                         .foregroundStyle(.tertiary)
                         .accessibilityHidden(true)
                 }
-            } label: {
-                Text(link.title)
-                    .foregroundStyle(Color.primary)
             }
         }
         .accessibilityRemoveTraits(.isButton)
@@ -539,14 +562,11 @@ private struct ExperimentRowView: View {
         case .choice(let options, let selected):
             NavigationLink(value: SettingsRoute.experimentChoice(row.id)) {
                 VStack(alignment: .leading, spacing: 2) {
-                    // 标题放不下时折行的是它，当前那一档整个留在右边
-                    HStack(alignment: .firstTextBaseline) {
+                    AdaptiveValueLine {
                         Text(row.title)
-                        Spacer(minLength: 8)
+                    } value: {
                         Text(options.first { $0.id == selected }?.label ?? selected)
                             .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .layoutPriority(1)
                     }
                     Text(row.note)
                         .font(.footnote)

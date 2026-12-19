@@ -43,9 +43,14 @@ public struct HomeDeck: Equatable, Sendable {
         /// 这次已经出过画面。中断时保留原来的空间，但不再显示实时画面和读数。
         public let showsRecovery: Bool
         public let stages: [Stage]
+        /// 分步进度下方单独显示的计时。没有步骤时，计时仍保留在状态文字中。
+        public let joinWait: JoinWait?
         public let footer: String?
 
         public var hasStop: Bool { group.hasStop }
+
+        /// 主卡没有分步进度或恢复画面时，才在标题旁标出正在等待。
+        public var showsTitleActivity: Bool { state == .busy && stages.isEmpty && !showsRecovery }
 
         /// 蓝牙交接有四个实际步骤。主卡保留当前步骤：取热点时先收起查找，开始查找后收起已完成的取热点。
         public var visibleStages: [Stage] {
@@ -251,6 +256,18 @@ extension CastPresentation {
                     car?.isLastUsed == true || status == copy.lastUsed
                     ? copy.alongside(method, copy.lastUsed) : method
             }
+            let stages =
+                featured && group.hasStop && !sentVideo && group.state == .busy
+                ? connectionStages(
+                    activity: car?.activity, phase: snapshot.session?.phase,
+                    discovered: car?.found.contains(.network) == true) : []
+            let joinWait = stages.isEmpty ? nil : snapshot.session?.joinWait
+            if let joinWait,
+                status == copy.bluetoothJoining(waited: joinWait.elapsedSeconds, of: joinWait.limitSeconds)
+            {
+                // 只缩短主卡。详情沿用原始行，等待上限和秒数由下方计时栏显示和朗读。
+                status = copy.bluetoothJoining
+            }
             // 同名车的地址可能互换。显示短记号，真正的操作仍按接收端或清单键分派。
             var actionTarget = group.name
             if duplicate {
@@ -267,13 +284,13 @@ extension CastPresentation {
                 }
             }
             let spokenLabel = copy.spoken(group.name) + copy.spokenPause + copy.spoken(spoken)
+            // 只缩短浏览器主卡上最初的等待提示。详情、旁白和随后可能出现的 Wi-Fi 操作建议保留原句。
+            let browserStarting = featured && home.mode == .browser && group.state == .busy && !sentVideo
+            if browserStarting, status == copy.statusWaitingForInCar {
+                status = copy.homeBrowserWaiting
+            }
             let signal: HomeDeck.Signal? =
                 mayShowSignal && starts ? (group.found && enabled ? .playable : .still) : nil
-            let stages =
-                featured && group.hasStop && !sentVideo && group.state == .busy
-                ? connectionStages(
-                    activity: car?.activity, phase: snapshot.session?.phase,
-                    discovered: car?.found.contains(.network) == true) : []
             let connectsFromDetails: Bool
             if case .card(let source) = group.body, case .car = details {
                 connectsFromDetails =
@@ -289,7 +306,8 @@ extension CastPresentation {
                 cancelsConnection: group.hasStop && group.state == .busy && !sentVideo,
                 connectsFromDetails: connectsFromDetails,
                 hostsSession: hosts, showsMedia: showsMedia,
-                showsRecovery: hosts && sentVideo && !showsMedia, stages: stages, footer: footer)
+                showsRecovery: hosts && sentVideo && !showsMedia, stages: stages, joinWait: joinWait,
+                footer: browserStarting ? copy.homeBrowserHint : footer)
         }
         let featured = selected.flatMap { index -> HomeDeck.Card? in
             let group = groups[index]

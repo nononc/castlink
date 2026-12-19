@@ -75,7 +75,7 @@ struct WiFiEditorSheet: View {
                                 revealsPassword.toggle()
                                 if wasTyping { Task { @MainActor in focus = .password } }
                             } label: {
-                                Image(systemName: revealsPassword ? "eye.slash" : "eye")
+                                FieldVisibilityGlyph(revealed: revealsPassword)
                             }
                             .buttonStyle(.borderless)
                             .foregroundStyle(.secondary)
@@ -216,7 +216,7 @@ struct AddCarSheet: View {
                                 revealsPassword.toggle()
                                 if wasTyping { Task { @MainActor in focus = .password } }
                             } label: {
-                                Image(systemName: revealsPassword ? "eye.slash" : "eye")
+                                FieldVisibilityGlyph(revealed: revealsPassword)
                             }
                             .buttonStyle(.borderless)
                             .foregroundStyle(.secondary)

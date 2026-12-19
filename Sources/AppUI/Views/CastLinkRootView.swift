@@ -10,6 +10,8 @@ public struct CastLinkRootView: View {
     private let wallpaperDestination: (@MainActor () -> AnyView)?
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.colorScheme) private var colorScheme
+    // iOS 16 上弹出的表单不总能继承外层覆盖的字号。
+    @Environment(\.dynamicTypeSize) private var typeSize
     @State private var showsManualEntry = false
 
     public init(
@@ -23,7 +25,34 @@ public struct CastLinkRootView: View {
         }
     }
 
+    #if DEBUG && targetEnvironment(simulator)
+    private var frozen = false
+    private var history: CastHistoryDetail?
+
+    /// 沿用真正的标签、导航和表单，不订阅控制器，避免刚装好的演示快照被下一次回调替换。
+    public func frozenForPreview(history: CastHistoryDetail? = nil) -> Self {
+        var view = self
+        view.frozen = true
+        view.history = history
+        return view
+    }
+    #endif
+
     public var body: some View {
+        #if DEBUG && targetEnvironment(simulator)
+        if let history {
+            NavigationStack { CastHistoryDetailView(detail: history, copy: model.copy) }
+        } else if frozen {
+            tabs
+        } else {
+            live
+        }
+        #else
+        live
+        #endif
+    }
+
+    private var live: some View {
         ZStack {
             if let onboarding = model.onboarding {
                 OnboardingView(model: model, onboarding: onboarding)
@@ -76,7 +105,7 @@ public struct CastLinkRootView: View {
                     }
             }
             .sheet(isPresented: $showsManualEntry) {
-                ManualConnectionSheet(model: model)
+                ManualConnectionSheet(model: model).dynamicTypeSize(typeSize)
             }
             .tabItem { Label(copy.tabCast, systemImage: "airplayvideo") }
             .tag(CastTab.cast)
@@ -98,10 +127,10 @@ public struct CastLinkRootView: View {
             .tag(CastTab.settings)
         }
         .sheet(isPresented: $model.showsWiFiEditor) {
-            WiFiEditorSheet(model: model)
+            WiFiEditorSheet(model: model).dynamicTypeSize(typeSize)
         }
         .sheet(isPresented: $model.showsAddCar) {
-            AddCarSheet(model: model)
+            AddCarSheet(model: model).dynamicTypeSize(typeSize)
         }
         .modifier(CertificateFilePicker(model: model))
     }

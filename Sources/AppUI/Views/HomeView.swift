@@ -245,9 +245,7 @@ struct HomeView: View {
                     }
                 }
                 if home.showsBrowserAddresses {
-                    BrowserAddressSection(model: model)
-                        .padding(CastLayout.gutter)
-                        .castSurface(colors)
+                    BrowserAddressSection(model: model, onHome: true)
                 }
                 if !split && home.mode == .cars { otherSections(home, cars: cars, deck: deck) }
             }
@@ -371,8 +369,7 @@ struct HomeView: View {
             searchSection(home, cars: cars)
         }
         // 有步骤的主卡已经列出当前进度与等待上限。
-        let showsWait = model.snapshot.session?.joinWait != nil && deck.featured?.stages.isEmpty == false
-        if let notice = cars.notice, !showsWait {
+        if let notice = cars.notice, deck.featured?.joinWait == nil {
             Label(notice, systemImage: "info.circle")
                 .castFont(15)
                 .foregroundStyle(colors.info)
@@ -434,22 +431,21 @@ struct HomeView: View {
                         entry(add.title, symbol: "plus") { model.showsAddCar = true }
                     }
                     if let scan = cars.scan {
-                        if add != nil { Divider().padding(.leading, 42) }
-                        if let progress = scan.progress {
-                            HStack(spacing: 12) {
-                                ProgressView()
-                                Text(progress).foregroundStyle(.secondary)
-                            }
-                        }
+                        if add != nil { Divider().padding(.leading, typeSize.isAccessibilitySize ? 0 : 44) }
                         if let title = scan.button, let tap = scan.tap {
                             switch tap {
                             case .scan: entry(title, symbol: "magnifyingglass") { model.scanForCars() }
-                            case .stop: RowButton(title: title) { model.stopScanningForCars() }
+                            case .stop:
+                                HomeScanProgressRow(scan: scan, copy: copy, stopTitle: title) {
+                                    model.stopScanningForCars()
+                                }
                             }
                         }
                     }
                     if home.offersManualConnection {
-                        if add != nil || cars.scan != nil { Divider().padding(.leading, 42) }
+                        if add != nil || cars.scan != nil {
+                            Divider().padding(.leading, typeSize.isAccessibilitySize ? 0 : 44)
+                        }
                         entry(copy.manualEntry, symbol: "keyboard") { showsManualEntry = true }
                     }
                 }
@@ -467,19 +463,25 @@ struct HomeView: View {
                 showsHelp = true
             } label: {
                 HStack(spacing: 10) {
-                    Image(systemName: "questionmark.circle").font(.title3)
-                    Text(copy.cannotFindCar).castFont(16, weight: .medium).foregroundStyle(colors.ink)
-                    Spacer(minLength: 0)
-                    Text(copy.connectionHelp).castFont(15).multilineTextAlignment(.trailing)
+                    Image(systemName: "questionmark.circle").font(.title3).accessibilityHidden(true)
+                        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                    AdaptiveValueLine {
+                        Text(copy.cannotFindCar).castFont(16, weight: .medium).foregroundStyle(colors.ink)
+                    } value: {
+                        Text(copy.connectionHelp).castFont(15)
+                    }
                     Image(systemName: "chevron.right").font(.footnote.weight(.semibold))
+                        .accessibilityHidden(true)
                 }
                 .foregroundStyle(colors.info)
                 .padding(.horizontal, 19)
+                .padding(.vertical, 10)
                 .frame(minHeight: 57)
                 .castSurface(colors, radius: 18)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(copy.cannotFindCar + copy.spokenPause + copy.connectionHelp)
             .padding(.top, deck.others.isEmpty ? 0 : 6)
         }
     }
@@ -487,11 +489,7 @@ struct HomeView: View {
     private func entry(_ title: String, symbol: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 12) {
-                Image(systemName: symbol)
-                    .foregroundStyle(colors.highlight)
-                    .frame(width: 32, height: 32)
-                    .background(colors.action.opacity(0.09), in: RoundedRectangle(cornerRadius: 10))
-                    .accessibilityHidden(true)
+                if !typeSize.isAccessibilitySize { HomeEntryIcon(symbol: symbol) }
                 Text(title).foregroundStyle(.primary)
                 Spacer(minLength: 4)
                 Image(systemName: "chevron.right").font(.footnote.weight(.semibold))
@@ -524,6 +522,78 @@ struct HomeView: View {
         .padding(.vertical, 10)
         .multilineTextAlignment(.center)
         .frame(maxWidth: .infinity)
+    }
+}
+
+private struct HomeEntryIcon: View {
+    let symbol: String
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let colors = CastPalette(scheme: scheme)
+        Image(systemName: symbol)
+            .foregroundStyle(colors.highlight)
+            .frame(width: 32, height: 32)
+            .background(colors.action.opacity(0.09), in: RoundedRectangle(cornerRadius: 10))
+            .accessibilityHidden(true)
+    }
+}
+
+/// 进度和「停止扫描」同属一个入口，但只有按钮可点。放不下两者时让按钮换行。
+struct HomeScanProgressRow: View {
+    let scan: ReceiverScanGroup
+    let copy: CastCopy
+    let stopTitle: String
+    let stop: () -> Void
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let button = Button(stopTitle, action: stop)
+        ViewThatFits(in: .horizontal) {
+            if !typeSize.isAccessibilitySize {
+                HStack(spacing: 12) {
+                    reading
+                    button.buttonStyle(CastButtonStyle(kind: .cancel)).fixedSize()
+                }
+            }
+            VStack(spacing: 10) {
+                reading
+                button.buttonStyle(CastButtonStyle(kind: .secondary))
+            }
+        }
+        .padding(.vertical, 12)
+    }
+
+    private var reading: some View {
+        let colors = CastPalette(scheme: scheme)
+        return HStack(spacing: 12) {
+            if !typeSize.isAccessibilitySize { HomeEntryIcon(symbol: "magnifyingglass") }
+            VStack(alignment: .leading, spacing: 5) {
+                Text(copy.scanningForCars).castFont(16, weight: .medium).foregroundStyle(colors.ink)
+                if let meter = scan.meter {
+                    let layout =
+                        typeSize.isAccessibilitySize
+                        ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+                        : AnyLayout(HStackLayout(spacing: 8))
+                    layout {
+                        ProgressView(value: meter.fraction)
+                            .progressViewStyle(.linear).tint(colors.highlight)
+                            .frame(minWidth: 48, idealWidth: 48, maxWidth: .infinity)
+                        // 预留总位数，从 99 到 100 时进度条不会反而变短。
+                        ZStack(alignment: .trailing) {
+                            Text(verbatim: "\(meter.total) / \(meter.total)").hidden()
+                            Text(meter.count)
+                        }
+                        .castFont(13.5).monospacedDigit().foregroundStyle(colors.info)
+                    }
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(scan.progress ?? copy.scanningForCars)
     }
 }
 
@@ -947,6 +1017,8 @@ struct CastStateMark: View {
 @MainActor
 struct BrowserAddressSection: View {
     @ObservedObject var model: CastViewModel
+    var onHome = false
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         let copy = model.copy
@@ -954,31 +1026,72 @@ struct BrowserAddressSection: View {
             model.browserReceiverPort.map {
                 model.presentation.browserAddresses(model.snapshot.localAddresses, port: $0)
             } ?? []
-        Section {
-            if addresses.isEmpty {
-                Label(copy.noAddress, systemImage: "wifi.slash")
-            } else {
-                ForEach(addresses) { address in
-                    HStack(spacing: 12) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(address.url).font(.body.monospaced()).textSelection(.enabled)
-                            Text(copy.viaInterface(address.interfaceName))
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer(minLength: 8)
-                        CopyButton(text: address.url, copied: copy.copied) { Text(copy.copy) }
-                            .buttonStyle(.pill)
+        Group {
+            if onHome {
+                // 首页是 LazyVStack，不是 Form：不要让 Section 的标题、内容、页脚各自变成一张卡。
+                let colors = CastPalette(scheme: scheme)
+                VStack(alignment: .leading, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text(copy.openInBrowser).castFont(17.5, weight: .bold).accessibilityAddTraits(
+                            .isHeader)
+                        rows(addresses)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .foregroundStyle(colors.ink)
+                    .padding(CastLayout.gutter)
+                    .castSurface(colors)
+                    if !addresses.isEmpty {
+                        Text(copy.browserFooter).castFont(14).foregroundStyle(colors.info)
+                            .fixedSize(horizontal: false, vertical: true).padding(.horizontal, 12)
                     }
                 }
+            } else {
+                Section {
+                    rows(addresses)
+                } header: {
+                    Text(copy.openInBrowser)
+                } footer: {
+                    if !addresses.isEmpty { Text(copy.browserFooter) }
+                }
             }
-        } header: {
-            Text(copy.openInBrowser)
-        } footer: {
-            if !addresses.isEmpty { Text(copy.browserFooter) }
         }
         .onAppear { model.showsBrowserAddresses = true }
         .onDisappear { model.showsBrowserAddresses = false }
+    }
+
+    @ViewBuilder private func rows(_ addresses: [BrowserAddress]) -> some View {
+        let copy = model.copy
+        if addresses.isEmpty {
+            Label(copy.noAddress, systemImage: "wifi.slash")
+        } else {
+            ForEach(addresses) { address in
+                if onHome && address.id != addresses.first?.id { Divider() }
+                let url = Text(verbatim: address.url)
+                    .font(.callout.monospaced()).textSelection(.enabled)
+                let network = Text(copy.viaInterface(address.interfaceName))
+                    .font(.subheadline).foregroundStyle(.secondary)
+                let button = CopyButton(text: address.url, copied: copy.copied) { Text(copy.copy) }
+                    .buttonStyle(.pill)
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            url.fixedSize()
+                            network
+                        }
+                        Spacer(minLength: 0)
+                        button.fixedSize()
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        url.fixedSize(horizontal: false, vertical: true)
+                        HStack(spacing: 8) {
+                            network
+                            Spacer(minLength: 0)
+                            button
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 #endif

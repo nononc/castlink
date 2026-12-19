@@ -370,9 +370,10 @@ extension CastPresentation {
         let warning: WiFiProblem? =
             edgeWhitespace ? .edgeWhitespace : smartPunctuation ? .smartPunctuation : nil
         let filled = !form.networkName.isEmpty && !form.password.isEmpty
+        let required = copy.wifiNameRequired
         return AddCarSection(
-            title: copy.addCar, nameLabel: copy.wifiName, namePlaceholder: copy.wifiNameRequired,
-            passwordLabel: copy.wifiPassword, passwordPlaceholder: copy.wifiPasswordPlaceholder,
+            title: copy.addCar, nameLabel: copy.wifiName, namePlaceholder: required,
+            passwordLabel: copy.wifiPassword, passwordPlaceholder: required,
             problem: (invalid ?? warning).map(copy.wifiProblem), footer: copy.addCarFooter,
             submitTitle: copy.startCasting, submit: invalid == nil && filled ? form : nil)
     }

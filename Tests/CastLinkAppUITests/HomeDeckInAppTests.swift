@@ -83,6 +83,87 @@ final class HomeDeckInAppTests: XCTestCase {
         await world.controller.stopCasting()
     }
 
+    #if DEBUG
+    func testTheConnectionStepsStackBeforeTheirCaptionsTouch() async throws {
+        let sample = try XCTUnwrap(DemoScreen("joining-en"))
+        let (world, state) = try await sample.freeze()
+        let model = CastViewModel(controller: world.controller, initial: state, copy: .english)
+        let card = try XCTUnwrap(deck(model).featured)
+        let stages = card.visibleStages
+        XCTAssertEqual(stages.map(\.step), [.joinHotspot, .findCar, .waitForPicture])
+        let strip = ConnectionStages(stages: stages, wait: card.joinWait, copy: .english) {}
+        for size in [DynamicTypeSize.large, .accessibility1] {
+            // 用当前字体实测三个标题刚好挨在一起时的宽度，不假定 macOS 和 iOS 的字号相同。
+            let labels = HStack(spacing: 0) {
+                ForEach(stages.indices, id: \.self) { index in Text(stages[index].title).fixedSize() }
+            }
+            .castFont(14.5, weight: .medium)
+            .environment(\.dynamicTypeSize, size)
+            let tight = try XCTUnwrap(ImageRenderer(content: labels).cgImage).width + 6
+            func height(_ width: Int) throws -> Int {
+                let view = strip.frame(width: CGFloat(width)).environment(\.dynamicTypeSize, size)
+                let image = try XCTUnwrap(ImageRenderer(content: view).cgImage)
+                XCTAssertEqual(image.width, width)
+                return image.height
+            }
+            XCTAssertGreaterThan(try height(tight), try height(tight + 160) + 48, "标题之间要留出空隙")
+        }
+    }
+    #endif
+
+    func testScanAndBrowserWaitAllowRoomForLargerTextWithoutMovingTheButtonsOffscreen() async throws {
+        let world = try await DemoWorld.freeze(at: .castingToBrowser)
+        var state = await world.controller.snapshot
+        await world.controller.stopCasting()
+        state.session?.phase = .starting(.hd1080p30)
+        state.session?.throughput = .zero
+        for copy in [CastCopy.chineseSimplified, .english] {
+            let model = CastViewModel(controller: world.controller, initial: state, copy: copy)
+            let card = try XCTUnwrap(deck(model).featured)
+            let browser = HomeCarCard(model: model, card: card, featured: true)
+                .padding(.horizontal, CastLayout.gutter)
+            let scan = ReceiverScanGroup(
+                offer: .scanningWholeNetwork(tried: 16, total: 253),
+                progress: copy.scanningWholeNetwork(tried: 16, of: 253), button: copy.stopScanning, tap: .stop
+            )
+            let row = HomeScanProgressRow(scan: scan, copy: copy, stopTitle: copy.stopScanning) {}
+                .padding(.horizontal, 17)
+            func height(_ view: some View, _ width: Int, _ size: DynamicTypeSize) throws -> Int {
+                let renderer = ImageRenderer(
+                    content: view.frame(width: CGFloat(width)).environment(\.dynamicTypeSize, size))
+                let image = try XCTUnwrap(renderer.cgImage)
+                XCTAssertEqual(image.width, width)
+                return image.height
+            }
+            let normal = try height(row, 358, .large)
+            XCTAssertGreaterThanOrEqual(normal, 58)
+            XCTAssertLessThan(normal, 90, "常用字号进度、停止同排")
+            XCTAssertGreaterThan(try height(row, 288, .accessibility3), normal)
+            XCTAssertGreaterThan(try height(browser, 288, .accessibility3), try height(browser, 288, .large))
+        }
+    }
+
+    func testLongValuesMoveBelowTheirLabelsAndBothEyeIconsKeepATapTarget() throws {
+        for revealed in [false, true] {
+            let eye = try XCTUnwrap(ImageRenderer(content: FieldVisibilityGlyph(revealed: revealed)).cgImage)
+            XCTAssertGreaterThanOrEqual(eye.width, 44)
+            XCTAssertGreaterThanOrEqual(eye.height, 44)
+        }
+        let line = AdaptiveValueLine {
+            Text("Phone Connection")
+        } value: {
+            Text("control_connect_timeout").font(.caption.monospaced())
+        }
+        func height(_ width: CGFloat, _ size: DynamicTypeSize) throws -> Int {
+            let view = line.frame(width: width).environment(\.dynamicTypeSize, size)
+            let image = try XCTUnwrap(ImageRenderer(content: view).cgImage)
+            XCTAssertEqual(image.width, Int(width))
+            return image.height
+        }
+        XCTAssertGreaterThan(try height(210, .large), try height(500, .large))
+        XCTAssertGreaterThan(try height(500, .accessibility2), try height(500, .large))
+    }
+
     func testSkippingTheGuideStillWaitsForPermissionThenStartsDiscoveryExactlyOnCompletion() async throws {
         let suite = "CastLink.HomeDeckTests.\(UUID())"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

@@ -372,6 +372,43 @@ extension View {
     }
 }
 
+/// 标题和值都能完整排下时才并排；长内容或辅助字号改为左对齐的两行。
+struct AdaptiveValueLine<Heading: View, Value: View>: View {
+    @ViewBuilder let heading: () -> Heading
+    @ViewBuilder let value: () -> Value
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            if !typeSize.isAccessibilitySize {
+                HStack(spacing: 10) {
+                    heading().fixedSize()
+                    Spacer(minLength: 0)
+                    value().fixedSize()
+                }
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                heading()
+                value()
+            }
+            .multilineTextAlignment(.leading)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}
+
+/// 图标保持正文大小，方形触区放在按钮标签内，避免点到相邻输入框。
+struct FieldVisibilityGlyph: View {
+    let revealed: Bool
+
+    var body: some View {
+        Image(systemName: revealed ? "eye.slash" : "eye")
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(Rectangle())
+    }
+}
+
 /// 列表里单独一行的操作（开始投屏、停止投屏、重试……）：字在这一行里居中。
 struct RowButton: View {
     let title: String
@@ -552,10 +589,14 @@ struct SpokenLabeledContent: View {
     let copy: CastCopy
 
     var body: some View {
-        LabeledContent(title, value: value)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(title)
-            .accessibilityValue(copy.spoken(value))
+        AdaptiveValueLine {
+            Text(title)
+        } value: {
+            Text(value).foregroundStyle(.secondary)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(title)
+        .accessibilityValue(copy.spoken(value))
     }
 }
 

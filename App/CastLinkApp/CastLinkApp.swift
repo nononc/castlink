@@ -25,11 +25,23 @@ struct CastLinkApp: App {
 
     var body: some Scene {
         WindowGroup {
-            if let model = startup.model {
-                root(model)
+            #if DEBUG && targetEnvironment(simulator) && canImport(UIKit)
+            if let scenes = SimulatorScenes.requested {
+                SimulatorScenes(names: scenes, wallpaper: wallpaperDestination)
             } else {
-                ProgressView().task { await startup.run() }
+                application
             }
+            #else
+            application
+            #endif
+        }
+    }
+
+    @ViewBuilder private var application: some View {
+        if let model = startup.model {
+            root(model)
+        } else {
+            ProgressView().task { await startup.run() }
         }
     }
 

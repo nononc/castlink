@@ -15,12 +15,18 @@ struct HomeCarCard: View {
 
     var body: some View {
         if featured {
+            let stacked = card.cancelsConnection && typeSize.isAccessibilitySize
+            let cancelByTimer = stacked && !card.stages.isEmpty
+            let heading =
+                stacked
+                ? AnyLayout(VStackLayout(alignment: .trailing, spacing: 10))
+                : AnyLayout(HStackLayout(spacing: 10))
             VStack(spacing: 0) {
-                HStack(spacing: 10) {
-                    identity
-                    if card.cancelsConnection {
+                heading {
+                    identity()
+                    if card.cancelsConnection && !cancelByTimer {
                         HomeActionButton(model: model, card: card, compact: true)
-                            .padding(.bottom, 6)
+                            .padding(.bottom, stacked || card.showsTitleActivity ? 0 : 6)
                     }
                 }
                 .padding(.leading, 3)
@@ -34,9 +40,9 @@ struct HomeCarCard: View {
                         .id(card.id)
                 }
                 if !card.stages.isEmpty {
-                    ConnectionStages(
-                        stages: card.visibleStages, wait: model.snapshot.session?.joinWait, copy: model.copy
-                    )
+                    ConnectionStages(stages: card.visibleStages, wait: card.joinWait, copy: model.copy) {
+                        if cancelByTimer { HomeActionButton(model: model, card: card, compact: true) }
+                    }
                     .id(card.id)
                 }
                 if let preview {
@@ -64,13 +70,14 @@ struct HomeCarCard: View {
             let layout = stacked ? AnyLayout(VStackLayout(spacing: 10)) : AnyLayout(HStackLayout(spacing: 12))
             layout {
                 if !stacked && card.actionTitle != nil && !card.connectsFromDetails {
-                    // 详情箭头和投屏按钮分开。小屏和长车名优先把空间让给文字。
+                    // 先收起箭头旁的留白，再省去装饰车图；保留车名、发现方式和独立按钮。
                     ViewThatFits(in: .horizontal) {
-                        identity.padding(.trailing, 32)
-                        identity
+                        identity().padding(.trailing, 32)
+                        identity()
+                        identity(showsAvatar: false)
                     }
                 } else {
-                    identity
+                    identity()
                 }
                 if card.actionTitle != nil && !card.connectsFromDetails {
                     controls(compact: !stacked)
@@ -87,8 +94,8 @@ struct HomeCarCard: View {
         return 17
     }
 
-    private var identity: some View {
-        HomeCarIdentity(card: card, copy: model.copy, featured: featured) {
+    private func identity(showsAvatar: Bool = true) -> some View {
+        HomeCarIdentity(card: card, copy: model.copy, featured: featured, showsAvatar: showsAvatar) {
             if let details = card.details { model.openHomeDetails(details) }
         }
     }
@@ -105,10 +112,12 @@ struct HomeCarCard: View {
 }
 
 /// 每一段都来自快照。英文或大号字放不下时，保留原词，改为纵排。
-struct ConnectionStages: View {
+struct ConnectionStages<Cancel: View>: View {
     let stages: [HomeDeck.Stage]
     let wait: JoinWait?
     let copy: CastCopy
+    @ViewBuilder let cancel: () -> Cancel
+    @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
@@ -122,9 +131,12 @@ struct ConnectionStages: View {
                     ForEach(stages.indices, id: \.self) { index in
                         VStack(spacing: 17) {
                             mark(index)
-                            Text(stages[index].title).fixedSize()
+                            Text(stages[index].title)
+                                .multilineTextAlignment(.center)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .padding(.horizontal, 6)
                         }
-                        .frame(maxWidth: .infinity)
+                        .frame(minWidth: 0, maxWidth: .infinity)
                         .foregroundStyle(tint(index))
                         .background {
                             if index < stages.count - 1 {
@@ -133,7 +145,8 @@ struct ConnectionStages: View {
                         }
                     }
                 }
-                .padding(.horizontal, -20)
+                // 只收回首尾的留白。等宽列之间的 12 点也要计入横排所需宽度。
+                .padding(.horizontal, -6)
                 VStack(alignment: .leading, spacing: 14) {
                     ForEach(stages.indices, id: \.self) { index in
                         HStack(spacing: 14) {
@@ -146,34 +159,56 @@ struct ConnectionStages: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .castFont(14.5, weight: .medium)
-            .padding(.top, 35)
+            .padding(.top, typeSize.isAccessibilitySize ? 22 : 35)
             .padding(.bottom, 22)
             .accessibilityHidden(true)
             .frame(minHeight: 141)
-            HStack(spacing: 8) {
-                Image(systemName: "clock.arrow.circlepath").foregroundStyle(colors.info).accessibilityHidden(
-                    true)
+            Group {
                 if let wait {
-                    Text(copy.connectionElapsed(wait.elapsedSeconds))
-                    Spacer(minLength: 0)
-                    Text(copy.connectionLimit(wait.limitSeconds)).foregroundStyle(colors.info)
+                    timing(elapsed: wait.elapsedSeconds, detail: copy.connectionLimit(wait.limitSeconds))
                 } else {
                     TimelineView(.periodic(from: began, by: 1)) { tick in
-                        Text(copy.connectionElapsed(max(0, Int(tick.date.timeIntervalSince(began)))))
+                        timing(elapsed: max(0, Int(tick.date.timeIntervalSince(began))), detail: route)
                     }
-                    Spacer(minLength: 0)
-                    Text(route)
-                        .foregroundStyle(colors.info).multilineTextAlignment(.trailing)
                 }
             }
-            .castFont(15, weight: .medium)
-            .monospacedDigit()
             .fixedSize(horizontal: false, vertical: true)
+            .padding(.top, typeSize.isAccessibilitySize ? 14 : 0)
             .padding(.bottom, 11)
             .frame(minHeight: 79)
             .overlay(alignment: .top) { colors.hairline.frame(height: 1) }
         }
         .padding(.horizontal, 3)
+    }
+
+    @ViewBuilder private func timing(elapsed: Int, detail: String) -> some View {
+        let summary = AdaptiveValueLine {
+            HStack(spacing: 8) {
+                if !typeSize.isAccessibilitySize {
+                    Image(systemName: "clock.arrow.circlepath")
+                        .foregroundStyle(colors.info).accessibilityHidden(true)
+                }
+                Text(copy.connectionElapsed(elapsed))
+            }
+        } value: {
+            Text(detail).foregroundStyle(colors.info)
+        }
+        .castFont(15, weight: .medium).monospacedDigit()
+        .accessibilityElement(children: .combine)
+        if typeSize.isAccessibilitySize {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) {
+                    summary
+                    cancel().fixedSize()
+                }
+                VStack(alignment: .leading, spacing: 10) {
+                    summary
+                    cancel()
+                }
+            }
+        } else {
+            summary
+        }
     }
 
     private var route: String {
@@ -325,6 +360,7 @@ struct HomeCarIdentity: View {
     let card: HomeDeck.Card
     let copy: CastCopy
     let featured: Bool
+    var showsAvatar = true
     let open: () -> Void
     @Environment(\.colorScheme) private var scheme
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -342,16 +378,21 @@ struct HomeCarIdentity: View {
 
     private var label: some View {
         let colors = CastPalette(scheme: scheme)
+        let activity = featured && card.showsTitleActivity
         return HStack(spacing: 6) {
-            if !featured && !typeSize.isAccessibilitySize {
+            if !featured && showsAvatar && !typeSize.isAccessibilitySize {
                 CarAvatar(found: card.group.found).padding(.trailing, 10)
             }
             VStack(alignment: .leading, spacing: featured ? 5 : 4) {
                 HStack(spacing: featured ? 10 : 9) {
                     Text(card.title)
                         .castFont(featured ? 22 : 17, weight: featured ? .bold : .semibold)
-                        .lineLimit(typeSize.isAccessibilitySize ? nil : 2)
+                        .lineLimit(typeSize.isAccessibilitySize || !showsAvatar ? nil : 2)
                         .foregroundStyle(colors.ink)
+                    if activity {
+                        ProgressView().controlSize(.small).tint(colors.highlight)
+                            .fixedSize().accessibilityHidden(true)
+                    }
                     if !card.group.links.isEmpty && !card.showsRecovery {
                         CarLinkIcons(links: card.group.links, inUse: card.group.inUse)
                             .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
@@ -359,16 +400,17 @@ struct HomeCarIdentity: View {
                     }
                 }
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    if featured && card.state == .busy && card.stages.isEmpty && !card.showsRecovery {
-                        ProgressView().controlSize(.small)
-                    } else if featured && !typeSize.isAccessibilitySize {
+                    if featured && !activity && !typeSize.isAccessibilitySize {
                         Circle().fill(statusColor).frame(width: 10, height: 10)
                             .alignmentGuide(.firstTextBaseline) { $0.height + 1 }
                     }
-                    Text(LiveStatsLines.wrappingAtParts(card.subtitle))
-                        .castFont(featured ? 14.5 : 14)
-                        .foregroundStyle(card.state == .failed ? colors.stop : colors.info)
-                        .fixedSize(horizontal: false, vertical: true)
+                    Text(
+                        activity && typeSize.isAccessibilitySize
+                            ? card.subtitle : LiveStatsLines.wrappingAtParts(card.subtitle)
+                    )
+                    .castFont(featured ? 14.5 : 14)
+                    .foregroundStyle(card.state == .failed ? colors.stop : colors.info)
+                    .fixedSize(horizontal: false, vertical: true)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)

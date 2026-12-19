@@ -12,7 +12,6 @@ import SwiftUI
 struct CastDetailView: View {
     @ObservedObject var model: CastViewModel
     @Environment(\.scenePhase) private var scenePhase
-    @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.dismiss) private var dismiss
     /// 从首页哪一行点进来的（那一行的标识）。
     var receiverID: String?
@@ -80,10 +79,12 @@ struct CastDetailView: View {
         List {
             if let bluetooth { BluetoothPermissionSection(row: bluetooth) }
             Section {
-                HStack(spacing: 12) {
+                // 图标只对齐状态本身；下面的解释即使折成多行也不改变它的位置。
+                HStack(alignment: .center, spacing: 12) {
                     CastStateMark(state: detail.state)
                     if let status = detail.status {
                         Text(status).foregroundStyle(CastStateMark.tint(detail.state))
+                            .fixedSize(horizontal: false, vertical: true)
                             .accessibilityLabel(copy.spoken(status))
                     }
                 }
@@ -192,14 +193,12 @@ struct CastDetailView: View {
                         LiveCastDiagnosticsView(
                             model: model, target: historyTarget, initialEntry: entry)
                     } label: {
-                        LabeledContent {
-                            if let summary {
-                                Text(summary)
-                                    .foregroundStyle(failed ? Color.red : Color.secondary)
-                                    .lineLimit(typeSize.isAccessibilitySize ? 2 : 1)
-                            }
-                        } label: {
+                        AdaptiveValueLine {
                             Text(copy.connectionDiagnostics)
+                        } value: {
+                            if let summary {
+                                Text(summary).foregroundStyle(failed ? Color.red : Color.secondary)
+                            }
                         }
                         .accessibilityElement(children: .ignore)
                         .accessibilityLabel(copy.connectionDiagnostics)
@@ -351,7 +350,9 @@ struct CastDetailView: View {
                 hideBrowserWiFiPassword()
                 model.showWiFiEditor(for: peer)
             } label: {
-                LabeledContent {
+                AdaptiveValueLine {
+                    Text(wifi.nameLabel)
+                } value: {
                     HStack(spacing: 6) {
                         Text(wifi.nameValue).foregroundStyle(valueStyle)
                         Image(systemName: "chevron.right")
@@ -359,8 +360,6 @@ struct CastDetailView: View {
                             .foregroundStyle(.tertiary)
                             .accessibilityHidden(true)
                     }
-                } label: {
-                    Text(wifi.nameLabel)
                 }
             }
             .foregroundStyle(titleStyle)
@@ -384,7 +383,7 @@ struct CastDetailView: View {
                                 revealsBrowserWiFiPassword = true
                             }
                         } label: {
-                            Image(systemName: revealsBrowserWiFiPassword ? "eye.slash" : "eye")
+                            FieldVisibilityGlyph(revealed: revealsBrowserWiFiPassword)
                         }
                         .buttonStyle(.borderless)
                         .foregroundStyle(.tint)
@@ -441,7 +440,9 @@ struct CastDetailView: View {
                     Button {
                         model.showWiFiEditor(for: peer)
                     } label: {
-                        LabeledContent {
+                        AdaptiveValueLine {
+                            Text(wifi.title)
+                        } value: {
                             HStack(spacing: 6) {
                                 Text(wifi.value).foregroundStyle(wifiValueStyle)
                                 Image(systemName: "chevron.right")
@@ -449,8 +450,6 @@ struct CastDetailView: View {
                                     .foregroundStyle(.tertiary)
                                     .accessibilityHidden(true)
                             }
-                        } label: {
-                            Text(wifi.title)
                         }
                     }
                     .foregroundStyle(wifiTitleStyle)
@@ -462,7 +461,7 @@ struct CastDetailView: View {
                             model.setScreenDPI($0, for: dpi.receiver)
                         }
                     } label: {
-                        LabeledContent(copy.screenDPI, value: dpi.value)
+                        SpokenLabeledContent(title: copy.screenDPI, value: dpi.value, copy: copy)
                     }
                     .disabled(!dpi.isEditable)
                 }
@@ -617,10 +616,12 @@ struct LiveCastDiagnosticsView: View {
                 copy.sentFrameRate, value: presentation.framesPerSecondText(throughput.framesPerSecond))
             LabeledContent(copy.sentBitrate, value: CastPresentation.bitrateText(throughput.bitsPerSecond))
             #endif
-            LabeledContent(
-                copy.framesProduced, value: copy.frames(CastPresentation.grouped(throughput.totalFrames)))
-            LabeledContent(copy.keyframes, value: String(throughput.totalKeyframes))
-            LabeledContent(copy.reconnections, value: copy.times(session.reconnects))
+            SpokenLabeledContent(
+                title: copy.framesProduced,
+                value: copy.frames(CastPresentation.grouped(throughput.totalFrames)),
+                copy: copy)
+            SpokenLabeledContent(title: copy.keyframes, value: String(throughput.totalKeyframes), copy: copy)
+            SpokenLabeledContent(title: copy.reconnections, value: copy.times(session.reconnects), copy: copy)
         } header: {
             Text(copy.sending)
         } footer: {

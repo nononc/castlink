@@ -820,7 +820,7 @@ final class CastControllerScanTests: XCTestCase {
 
     // MARK: 界面和组合根（只在 Mac 上编，这里拿源码文字钉着）
 
-    /// 首页那一组照展示层给的画（转圈的那一行、按钮、页脚），按钮叫的是视图模型的两个入口；视图模型的入口叫的
+    /// 首页那一组照展示层给的画（进度和停止同一行、页脚），按钮叫的是视图模型的两个入口；视图模型的入口叫的
     /// 是控制器的 `scanForReceivers()` / `stopScanningForReceivers()`。**全 App 只有这一处叫它**——没有哪一处
     /// 自己去找（自动连、回前台、启动参数都不找；找多大的范围也不由界面说）。组合根里原来那个开关和调试参数
     /// 都没了。
@@ -834,11 +834,12 @@ final class CastControllerScanTests: XCTestCase {
             .split(whereSeparator: \.isWhitespace).joined(separator: " ")
         for wired in [
             "if let scan = cars.scan {",
-            "if let progress = scan.progress { HStack(spacing: 12) { ProgressView() "
-                + "Text(progress).foregroundStyle(.secondary)",
             "if let title = scan.button, let tap = scan.tap { switch tap { "
                 + "case .scan: entry(title, symbol: \"magnifyingglass\") { model.scanForCars() } "
-                + "case .stop: RowButton(title: title) { model.stopScanningForCars() }",
+                + "case .stop: HomeScanProgressRow(scan: scan, copy: copy, stopTitle: title) { "
+                + "model.stopScanningForCars() }",
+            "ProgressView(value: meter.fraction)",
+            "Button(stopTitle, action: stop)",
             "private func entry(_ title: String, symbol: String, action: @escaping () -> Void) -> some View { "
                 + "Button(action: action)",
             "if let footer = cars.scan?.footer { Text(footer) }",

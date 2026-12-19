@@ -223,13 +223,16 @@ struct StudioExportSheet: View {
     }
 }
 
-/// 离线壁纸制图与文件导出辅助面板（可从「修改壁纸 → 更多」打开，用于未连车机时预制或导出 JPEG 副本）。
+/// 从「车载壁纸 → 制作与导出」打开，编辑本机草稿并导出 JPEG 副本。
 struct WallpaperStudioSheet: View {
     @StateObject private var model: WallpaperViewModel
     private let recentDisplay: CanvasSize?
     @Environment(\.colorScheme) private var scheme
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.dismiss) private var dismiss
+    #if DEBUG && targetEnvironment(simulator)
+    @Environment(\.wallpaperDemoScene) private var demo
+    #endif
     #if canImport(PhotosUI)
     @State private var photo: PhotosPickerItem?
     #endif
@@ -283,6 +286,9 @@ struct WallpaperStudioSheet: View {
                         .disabled(model.busy)
                     if let previews = model.previews {
                         studioPreview(previews[model.look])
+                            #if DEBUG && targetEnvironment(simulator)
+                        .onAppear { demo?.appeared(.studio) }
+                            #endif
                         studioAdjustments.disabled(model.busy)
                         studioPreferences.disabled(model.busy)
                     } else if !model.busy {
@@ -411,9 +417,9 @@ struct WallpaperStudioSheet: View {
             .padding(.vertical, 6)
 
             #if canImport(PhotosUI)
+            let pickLabel = model.usingSample ? copy.pickPhoto : copy.replacePhoto
             PhotosPicker(selection: $photo, matching: .images) {
-                Label(
-                    model.usingSample ? copy.pickPhoto : copy.replacePhoto, systemImage: "photo.on.rectangle")
+                Label(pickLabel, systemImage: "photo.on.rectangle")
             }
             .buttonStyle(StudioButtonStyle(primary: false))
             .disabled(model.busy && model.jobs.current != .importing)
@@ -501,11 +507,18 @@ struct WallpaperStudioSheet: View {
             ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout(spacing: 10))
         return VStack(spacing: 10) {
             if let operation = model.jobs.current, operation != .exporting {
-                HStack(spacing: 10) {
-                    ProgressView().controlSize(.small)
-                    Text(copy.activity(operation)).font(.footnote)
+                layout {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small).accessibilityHidden(true)
+                        Text(copy.activity(operation)).font(.footnote)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                     if operation == .importing {
-                        Button(copy.cancel) { model.cancel() }.frame(minHeight: 44)
+                        Button {
+                            model.cancel()
+                        } label: {
+                            Text(copy.cancel).frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+                        }
                     }
                 }
             } else if let failure = model.failure {

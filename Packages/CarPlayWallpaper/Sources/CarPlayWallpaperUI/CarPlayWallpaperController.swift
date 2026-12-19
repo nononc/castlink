@@ -372,6 +372,16 @@ public final class CarPlayWallpaperController: ObservableObject {
         return false
     }
 
+    /// 面向新手的「下一步该做什么」结论：界面据此给出单一主操作与是否显著摆出帮助入口。
+    public var guidance: WallpaperGuidance {
+        WallpaperGuidance.evaluate(
+            status: probeStatus,
+            isProbing: isProbing,
+            stagedCount: stagedFileNames.count,
+            backupCount: originalBackupCount
+        )
+    }
+
     public var availableRoutePreferences: [WallpaperRoutePreference] {
         let env = currentEnvironmentSnapshot()
         if WallpaperRoutePolicy.supportsWorseQueryOS(env.osVersion) {
@@ -1039,6 +1049,21 @@ public final class CarPlayWallpaperController: ObservableObject {
         return trimmed.isEmpty ? slotKey : trimmed
     }
 }
+
+#if DEBUG && targetEnvironment(simulator) && canImport(ImageIO)
+extension CarPlayWallpaperController {
+    func displayDemoAlbum(_ album: WallpaperDemoAlbum) {
+        guard isDemoMode else { return }
+        cacheThumbnails = album.photos
+        stagedThumbnails = album.pending
+        stagedFileNames = Set(album.pending.keys)
+        probeStatus =
+            album.entries.count == 12
+            ? .probePass(route: .direct, cacheDirectory: "", entries: album.entries)
+            : .partialSet(route: .direct, cacheDirectory: "", entries: album.entries)
+    }
+}
+#endif
 
 private final class DiagnosticRelay: @unchecked Sendable {
     private let lock = NSLock()

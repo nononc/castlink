@@ -81,15 +81,29 @@ struct CastHistoryDetailView: View {
         List {
             Section {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(detail.summary)
+                    summaryLine(detail.summary, wrapped: detail.wrappingSummary)
                     if let stoppedAt = detail.stoppedAt {
-                        Text(stoppedAt).font(.subheadline).foregroundStyle(.red)
+                        summaryLine(
+                            stoppedAt,
+                            wrapped: stoppedAt.replacingOccurrences(
+                                of: LiveStatsLines.partSeparator, with: "\n")
+                        )
+                        .font(.subheadline).foregroundStyle(.red)
                     }
                 }
             }
             CastHistorySections(detail: detail, copy: copy, export: export, exportAll: exportAll)
         }
         .navigationTitle(detail.title)
+    }
+
+    private func summaryLine(_ line: String, wrapped: String) -> some View {
+        ViewThatFits(in: .horizontal) {
+            Text(line).fixedSize()
+            Text(wrapped).fixedSize(horizontal: false, vertical: true)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(copy.spoken(line))
     }
 }
 
@@ -107,20 +121,25 @@ struct CastHistorySections: View {
         if !detail.stages.isEmpty {
             Section {
                 ForEach(detail.stages) { stage in
-                    LabeledContent {
-                        // 过不去的那一段：前面一句人话，代号放后面当次要文字
-                        Text(value(of: stage)).monospacedDigit()
-                            .font(stage.explanation == nil ? .body : .caption)
-                    } label: {
-                        Label {
-                            VStack(alignment: .leading, spacing: 2) {
+                    HStack(alignment: .top, spacing: 12) {
+                        mark(stage.state).frame(minWidth: 22, minHeight: 22)
+                        if let explanation = stage.explanation {
+                            // 代号可能比整列还长，放在原因下方，不跟标题争宽度。
+                            VStack(alignment: .leading, spacing: 4) {
                                 Text(stage.title)
-                                if let explanation = stage.explanation {
-                                    Text(explanation).font(.subheadline).foregroundStyle(tint(stage.state))
+                                Text(explanation).font(.subheadline).foregroundStyle(tint(stage.state))
+                                if let code = stage.wrappingCode, !code.isEmpty {
+                                    Text(verbatim: code).font(.caption.monospaced())
+                                        .foregroundStyle(.secondary)
                                 }
                             }
-                        } icon: {
-                            mark(stage.state)
+                            .fixedSize(horizontal: false, vertical: true)
+                        } else {
+                            AdaptiveValueLine {
+                                Text(stage.title)
+                            } value: {
+                                Text(value(of: stage)).monospacedDigit().foregroundStyle(.secondary)
+                            }
                         }
                     }
                     .accessibilityElement(children: .ignore)

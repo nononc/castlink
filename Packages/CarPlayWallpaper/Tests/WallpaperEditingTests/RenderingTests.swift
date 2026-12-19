@@ -10,6 +10,88 @@ import WallpaperEditing
 
 @Suite("壁纸制作：真实图片编解码")
 struct RenderingTests {
+    @MainActor @Test func bothEntryIconsRenderWithoutTheirColoredBackgrounds() throws {
+        // A missing SF Symbol still leaves a 40 pt colored tile on iOS 16.
+        for icon in WallpaperGallery.EntryIcon.allCases {
+            let symbol = Image(systemName: icon.rawValue).font(.system(size: 19, weight: .medium))
+            let image = try #require(ImageRenderer(content: symbol).cgImage, "\(icon.rawValue)")
+            #expect(image.width > 8 && image.height > 8)
+        }
+    }
+
+    @MainActor @Test func helpFreesToolbarSpaceAtLargeSizesWithoutShrinkingItsTarget() throws {
+        let help = WallpaperHelpButton(copy: StudioCopy(language: .chinese)) {}.buttonStyle(.plain)
+        let large = help.environment(\.dynamicTypeSize, .accessibility1)
+        let image = try #require(ImageRenderer(content: large).cgImage)
+        #expect(image.width == 44)
+        #expect(image.height >= 44)
+    }
+
+    @MainActor @Test func aSingleImageKeepsTheTwoEntryPointsWithoutAnExtraThumbnailRow() throws {
+        let image = WallpaperGallery.Picture(photo: nil, size: .wide)
+        let single = WallpaperGallery.Pair(id: "1", name: "Blue", day: image, night: nil)
+        let other = WallpaperGallery.Pair(id: "2", name: "Lake", day: image, night: image)
+        let six = (1...6).map {
+            WallpaperGallery.Pair(id: "\($0)", name: "Group \($0)", day: image, night: image)
+        }
+        for language in [WallpaperLanguage.chinese, .english] {
+            @MainActor func height(_ pairs: [WallpaperGallery.Pair], size: DynamicTypeSize = .large) throws
+                -> Int
+            {
+                let content = WallpaperGallery(
+                    pairs: pairs, recent: (1904, 672), copy: StudioCopy(language: language),
+                    manual: .constant(nil), tool: .constant(nil), pending: 0, busy: false,
+                    openManager: {}, openStudio: {}
+                )
+                .frame(width: 343)
+                .environment(\.dynamicTypeSize, size)
+                let rendered = try #require(ImageRenderer(content: content).cgImage)
+                #expect(rendered.width == 343)
+                return rendered.height
+            }
+            let basic = try height([single])
+            let large = try height([single], size: .accessibility2)
+            #expect(basic > 275 && basic < 500)
+            #expect(try height([single, other]) > basic)
+            #expect(try height([single, other], size: .accessibility2) > large)
+            // macOS doesn't scale system fonts like iOS. The picker stacks at AX sizes on both.
+            let picker = try height([other]) - basic
+            let stackedPicker = try height([other], size: .accessibility2) - large
+            #expect(picker >= 44 && stackedPicker > picker)
+            for size in [DynamicTypeSize.large, .accessibility2] {
+                let twoGroups = try height(Array(six.prefix(2)), size: size)
+                #expect(try height(six, size: size) == twoGroups, "更多壁纸不能把两个入口一排一排往下挤")
+            }
+            #if os(iOS)
+            #expect(large > basic)
+            #endif
+        }
+    }
+
+    #if DEBUG && (os(macOS) || targetEnvironment(simulator))
+    @MainActor @Test func nativeSnapshotsUseCompleteAlbumsAndOnlyAcknowledgeTheirOwnScreen() async throws {
+        for (page, count, target) in [
+            (WallpaperDemoPage.single, 1, WallpaperDemoScene.Surface.gallery),
+            (.pair, 2, .gallery), (.wallpaper, 12, .gallery), (.manage, 12, .management),
+            (.pending, 12, .management), (.studio, 1, .studio),
+        ] {
+            let rendered = await WallpaperDemoAlbum(page: page)
+            let album = try #require(rendered)
+            #expect(album.entries.count == count && album.photos.count == count)
+            #expect(album.pending.count == (page == .pending ? 1 : 0))
+            #expect(album.pending.keys.allSatisfy { album.photos[$0] != nil })
+            var ready = false
+            let scene = try #require(WallpaperDemoScene(named: page.rawValue) { ready = true })
+            for surface in WallpaperDemoScene.Surface.allCases where surface != target {
+                scene.appeared(surface)
+            }
+            #expect(!ready, "不能把尚未弹出编辑器或进入管理页时的首页当作目标截图")
+            scene.appeared(target)
+            #expect(ready)
+        }
+    }
+    #endif
+
     @MainActor @Test func theEntireVehicleScreenIncludingTheIconRailHasFourRoundedCorners() throws {
         let renderer = ImageRenderer(
             content: VehicleScreen(size: .panoramic, showsGuide: true) { Color.blue }

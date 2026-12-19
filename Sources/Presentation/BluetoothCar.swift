@@ -136,8 +136,26 @@ public struct ReceiverScanGroup: Sendable, Equatable {
         case stop
     }
 
+    /// 从同一份计数生成进度条与读数，不从中英文旁白里提取数字。
+    public struct Meter: Sendable, Equatable {
+        public let tried: Int
+        public let total: Int
+        public var count: String { "\(tried) / \(total)" }
+        public var fraction: Double { Double(tried) / Double(total) }
+
+        fileprivate init?(tried: Int, total: Int) {
+            guard total > 0 else { return nil }
+            self.tried = min(max(tried, 0), total)
+            self.total = total
+        }
+    }
+
     public let offer: ReceiverScanOffer
-    /// 转圈的那一行写什么；没在找为 nil。
+    public var meter: Meter? {
+        guard case .scanningWholeNetwork(let tried, let total) = offer else { return nil }
+        return Meter(tried: tried, total: total)
+    }
+    /// 旁白读出的完整进度；没在找为 nil。
     public let progress: String?
     /// 按钮上的字；没有按钮为 nil（和 `tap` 同有同无）。
     public let button: String?
@@ -597,10 +615,12 @@ extension CastPresentation {
         guard home.mode == .cars, snapshot.scansForReceivers, snapshot.session == nil else { return nil }
         guard home.certificateIssue?.hidesReceivers != true, !home.localNetworkDenied else { return nil }
         if case .scanning(_, let tried, let total)? = snapshot.receiverScan {
+            let meter = ReceiverScanGroup.Meter(tried: tried, total: total)
             return ReceiverScanGroup(
                 offer: .scanningWholeNetwork(tried: tried, total: total),
-                progress: copy.scanningWholeNetwork(tried: tried, of: total), button: copy.stopScanning,
-                tap: .stop)
+                progress: meter.map { copy.scanningWholeNetwork(tried: $0.tried, of: $0.total) }
+                    ?? copy.scanningForCars,
+                button: copy.stopScanning, tap: .stop)
         }
         guard snapshot.receivers.rows.isEmpty, card?.action != .stop, snapshot.autoRetry == nil,
             Self.phoneIsOnWiFi(snapshot)

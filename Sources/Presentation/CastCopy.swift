@@ -178,6 +178,7 @@ public struct CastCopy: Sendable, Equatable {
     /// 首页「扫描整个网段」：一台车机都没发现、手机连着 Wi‑Fi 时，用户点一下，在手机所在的网段里逐个地址找一遍
     /// （带进度、可以停）。只有这一个按钮，没有先找一小圈的那一步。
     public var scanWholeNetwork: String { pick("扫描整个网段", "Scan Entire Network") }
+    public var scanningForCars: String { pick("正在查找车机", "Looking for cars") }
     /// 正找着：已经试了几个 / 一共几个。只写数，不写百分比。
     public func scanningWholeNetwork(tried: Int, of total: Int) -> String {
         pick("正在扫描整个网段（\(tried) / \(total)）", "Scanning the network (\(tried) of \(total))")
@@ -198,6 +199,10 @@ public struct CastCopy: Sendable, Equatable {
         pick(
             "无需在车机上安装应用，用车机浏览器打开网址即可观看",
             "No app required on the car. Open the address in the car’s browser to watch.")
+    }
+    var homeBrowserWaiting: String { pick("已连接 · 等待画面", "Connected · Waiting for video") }
+    var homeBrowserHint: String {
+        pick("用车机浏览器打开网址即可，无需安装应用。", "Open the address in the car’s browser. No app needed.")
     }
     public var permissionTitle: String { pick("需要本地网络权限", "Local Network Access Required") }
     public var permissionBody: String {
@@ -1155,7 +1160,7 @@ public struct CastCopy: Sendable, Equatable {
     public var wifiPassword: String { pick("密码", "Password") }
     public var wifiPasswordSaved: String { pick("已保存", "Saved") }
     /// 不写「无密码时留空」：照着它留空，车机热点就被存成了开放网络。
-    public var wifiPasswordPlaceholder: String { pick("此热点的密码", "This hotspot’s password") }
+    public var wifiPasswordPlaceholder: String { pick("此热点的密码", "Hotspot password") }
     public var wifiSave: String { pick("保存", "Save") }
     /// 从「设置车机热点」「修改车机热点」点进来的表单：存好就接着投（或者重试），按钮上直说。
     public var wifiSaveAndCast: String { pick("保存并投屏", "Save and Cast") }

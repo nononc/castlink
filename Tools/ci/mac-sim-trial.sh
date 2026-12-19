@@ -23,6 +23,9 @@
 #   SIM_OS=<系统版本>：同一个名字在几个系统版本下各有一台时，指明要哪一个（如 16.4）。没指明就不猜、直接退出，
 #     把那几台列出来——早先是拿清单里头一台同名的，试的不是要的那一台，日志里看不出来。
 #   APP_WAIT：启动 App 之后等多少秒再截图（默认 20）。
+#   UI_SCENES="scan browser joining-ax"：仅限 Debug，定格真实 SwiftUI 视图，一次启动分场景截图。
+#     由 App 报告就绪后再截，截完才换下一张。UI_OUTPUT 可指定一个尚不存在的目录；不清理其他试跑的图片。
+#     此模式强制使用 -CastLinkDemo，忽略其他启动参数，不修改模拟器的系统语言。
 #   SHOT_AT="5 12 30"：启动 App 之后第几秒各截一张（从小到大写），存成 shot-<秒>.png；给了它就不看 APP_WAIT、
 #     也不出 home.png。模拟器里点不了按钮、转不了屏（simctl 没有这两样，也不开窗口去点），要看某一页就让 App
 #     带着调试启动参数一起来就停在那一页，要看前后变化就多截几张。秒数照墙上的钟算；截一张图自己要三四秒，
@@ -52,8 +55,26 @@ set -u
 app="${1:?用法：mac-sim-trial.sh <模拟器版 CastLink.app 的路径> [设备名] [启动参数…]}"
 device_name="${2:-iPhone 17e}"
 [ $# -ge 2 ] && shift 2 || shift 1
-out="$HOME/castlink-setup/sim-trial"
-mkdir -p "$out"
+state_dir="$HOME/castlink-setup/sim-trial"
+mkdir -p "$state_dir" || exit 2
+out="$state_dir"
+if [ -n "${UI_SCENES:-}" ]; then
+    case "$UI_SCENES" in
+        *[!a-zA-Z0-9\ -]* | " "* | *" " | *"  "*) echo "无效的界面场景列表" >&2; exit 2 ;;
+    esac
+    out=${UI_OUTPUT:-"$HOME/castlink-setup/ui-shots-$(date +%s)-$$"}
+    mkdir "$out" || exit 2
+    # UIKit 的返回、取消等系统控件只在进程启动时取一次语言。全英文批次一起切换。
+    languages='(en)'
+    locale=en_US
+    for page in $UI_SCENES; do
+        case "-$page-" in
+            *-en-*) ;;
+            *) languages='(zh-Hans)'; locale=zh_CN; break ;;
+        esac
+    done
+    set -- -CastLinkDemo -CastLinkScene "$UI_SCENES" -AppleLanguages "$languages" -AppleLocale "$locale"
+fi
 log="$out/trial.log"
 : > "$log"
 rm -f "$out/tripped" "$out/samples.txt" "$out/home.png" "$out"/shot-*.png
@@ -117,7 +138,7 @@ bundle=$("${PLIST_BUDDY:-/usr/libexec/PlistBuddy}" -c "Print :CFBundleIdentifier
 # 这台模拟器归不归这一遍收（开头说过）。清单里它关着：这一遍去启动，归。开着、留着的记号对得上这一回开机
 # （`boot_is_ours`）：上一遍没走到收场，也归。开着、别的：是别人开的，不归——试完不关它。正在启动 / 关 / 建：
 # 先等它停稳。
-mark="$out/started-$udid"
+mark="$state_dir/started-$udid"
 state_now=$(printf '%s\n' "$matches" | cut -f 4)
 settled=0
 while [ "$state_now" != "Shutdown" ] && [ "$state_now" != "Booted" ]; do
@@ -175,7 +196,11 @@ if [ "$state_now" = "Booted" ]; then
     fi
 fi
 app_pid=""
-left="$out/ui-left-$udid"
+left="$state_dir/ui-left-$udid"
+if [ -n "${UI_SCENES:-}" ] && [ "$boots" -ne 1 ]; then
+    say "定格截图只用原本关着的模拟器，不接管已有窗口。"
+    exit 3
+fi
 # 别人开着的那一台不替它换字号、深浅色：这两样记在模拟器上，试完只会换成默认的那一种（large / light），换不回
 # 它原来的样子。上次留下的还原请求也等下一遍由脚本自己启动时处理。
 if [ "$ours" -eq 0 ] && { [ -f "$left" ] || [ -n "${CONTENT_SIZE:-}" ] || [ -n "${APPEARANCE:-}" ]; }; then
@@ -323,6 +348,12 @@ code=$?
 say "安装：退出码 ${code}，累计 $(( $(date +%s) - begin )) 秒"
 [ $code -eq 0 ] || give_up "安装" $code
 stop_if_tripped
+if [ -n "${UI_SCENES:-}" ]; then
+    container=$(xcrun simctl get_app_container "$udid" "$bundle" data 2>> "$out/boot.txt") || give_up "取得演示 App 目录" $?
+    [ -n "$container" ] && [ -d "$container/tmp" ] || give_up "演示 App 临时目录不存在"
+    frames=$(mktemp -d "$container/tmp/CastLinkUI.XXXXXXXX") || give_up "建立本次截图标记目录" $?
+    export SIMCTL_CHILD_CASTLINK_UI_BATCH="${frames##*/}"
+fi
 launch_said=$(xcrun simctl launch "$udid" "$bundle" "$@" 2>> "$out/boot.txt")
 code=$?
 printf '%s\n' "$launch_said" >> "$out/boot.txt"
@@ -356,7 +387,29 @@ shot_code=0
 
 # 等 App 起来再截图；看门触发了就不等了。
 waited=0
-if [ -n "${SHOT_AT:-}" ]; then
+if [ -n "${UI_SCENES:-}" ]; then
+    index=0
+    for page in $UI_SCENES; do
+        started=$(date +%s)
+        while [ ! -f "$frames/$index.ready" ]; do
+            stop_if_tripped
+            app_must_be_running
+            [ ! -e "$frames/failed" ] || give_up "准备界面 $page"
+            [ $(( $(date +%s) - started )) -lt 90 ] || give_up "等待界面 $page 超时"
+            sleep 1
+        done
+        stop_if_tripped
+        app_must_be_running
+        [ "$(cat "$frames/$index.ready")" = "$page" ] || give_up "实际界面与 $page 不符"
+        [ ! -e "$out/$page.png" ] || give_up "重复的界面名 $page"
+        xcrun simctl io "$udid" screenshot "$out/$page.png" >> "$out/boot.txt" 2>&1 || give_up "截图 $page" $?
+        stop_if_tripped
+        app_must_be_running
+        say "已截取 $out/$page.png"
+        : > "$frames/$index.next" || give_up "确认截图 $page"
+        index=$((index + 1))
+    done
+elif [ -n "${SHOT_AT:-}" ]; then
     # 「第几秒」照墙上的钟算（从启动 App 那一刻起），不是数睡了几回：截一张图自己要几秒，数睡的回数的话，
     # 后面每一张都比写的晚，日志里却还写着要的那个秒数。已经过了点的那一张当场截，日志里写实际是第几秒。
     # 等的工夫里、截每一张之前之后都看一眼 App 的进程还在不在（`app_must_be_running`）：截完还在的，截的那一刻

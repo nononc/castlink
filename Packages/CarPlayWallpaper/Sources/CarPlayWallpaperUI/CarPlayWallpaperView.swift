@@ -44,17 +44,45 @@ struct WallpaperPalette {
     }
 }
 
+/// 保留 24 点的锁图案，和右上角的取消按钮各占 44 点，不覆盖缩略图中央的编辑入口。
+struct WallpaperTileGlyph: View {
+    enum Kind { case discard, lock(Bool) }
+    let kind: Kind
+
+    var body: some View {
+        Group {
+            switch kind {
+            case .discard:
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 20))
+                    .foregroundStyle(.white, Color.black.opacity(0.58))
+            case .lock(let locked):
+                Image(systemName: locked ? "lock.fill" : "lock.open")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 24, height: 24)
+                    .background(
+                        Color.black.opacity(locked ? 0.62 : 0.4), in: RoundedRectangle(cornerRadius: 6))
+            }
+        }
+        .frame(width: 44, height: 44)
+        .contentShape(Rectangle())
+    }
+}
+
 /// 挂载于「设置 → 修改壁纸」的车载系统壁纸更换工作台（自动调度 `worse_query` 与 `hotd0g` 双通道）。
 @MainActor
 public struct CarPlayWallpaperView: View {
     @StateObject private var model: CarPlayWallpaperController
     @Environment(\.colorScheme) private var colorScheme
-    @State private var confirmsRestore = false
-    @State private var showsTroubleshoot = false
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @State private var showsManagement = false
     @State private var showsStudio = false
-    @State private var showsCarrierPicker = false
     @State private var wallpaperTool: WallpaperDestination?
     @State private var previewOverride: CanvasSize?
+    #if DEBUG && targetEnvironment(simulator) && canImport(ImageIO)
+    @Environment(\.wallpaperDemoScene) private var demo
+    #endif
 
     // Host snapshots change without recreating the long-lived controller or closing an editor.
     private let recentDisplay: (width: Int, height: Int)?
@@ -93,18 +121,12 @@ public struct CarPlayWallpaperView: View {
     }
 
     #if canImport(ImageIO)
-    private var gallery: some View {
+    private var previewPairs: [WallpaperGallery.Pair] {
         let copy = StudioCopy(language: model.language)
-        let pairs = model.slotGroups.map { group in
+        return model.slotGroups.map { group in
             WallpaperGallery.Pair(
                 id: group.id, name: "\(copy.group(group.index)) · \(group.shortTitle)",
                 day: galleryPicture(group.light), night: galleryPicture(group.dark))
-        }
-        return WallpaperGallery(
-            pairs: pairs, recent: recentDisplay, copy: copy,
-            manual: $previewOverride, tool: $wallpaperTool
-        ) {
-            showsStudio = true
         }
     }
 
@@ -118,7 +140,121 @@ public struct CarPlayWallpaperView: View {
     #endif
 
     public var body: some View {
+        #if canImport(ImageIO)
+        let copy = StudioCopy(language: model.language)
+        let colors = StudioPalette(scheme: colorScheme)
+        ScrollView {
+            WallpaperGallery(
+                pairs: previewPairs, recent: recentDisplay, copy: copy, manual: $previewOverride,
+                tool: $wallpaperTool, pending: model.stagedFileNames.count, busy: model.isProbing,
+                openManager: { showsManagement = true }, openStudio: { showsStudio = true }
+            )
+            .frame(maxWidth: 600)
+            .padding(.horizontal, 16)
+            .padding(.top, 18)
+            .padding(.bottom, 28)
+            .frame(maxWidth: .infinity)
+        }
+        .background(colors.background.ignoresSafeArea())
+        .navigationTitle(copy.title)
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbarBackground(colors.background, for: .navigationBar)
+        .toolbarBackground(.visible, for: .navigationBar)
+        .toolbar(.hidden, for: .tabBar)
+        #endif
+        .toolbar {
+            ToolbarItem(placement: .automatic) {
+                WallpaperHelpButton(copy: copy) { wallpaperTool = .help }
+            }
+            ToolbarItem(placement: .automatic) {
+                Menu {
+                    Button {
+                        wallpaperTool = .practice(.tour)
+                    } label: {
+                        Label(copy.trySample, systemImage: "mountain.2")
+                    }
+                    .accessibilityIdentifier("wallpaper.practice")
+                    Button {
+                        wallpaperTool = .guide
+                    } label: {
+                        Label(copy.guideTitle, systemImage: "book")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                }
+                .menuOrder(.fixed)
+                .accessibilityLabel(copy.more)
+                .accessibilityIdentifier("wallpaper.more")
+            }
+        }
+        .navigationDestination(isPresented: $showsManagement) { management }
+        .sheet(isPresented: $showsStudio) {
+            WallpaperStudioSheet(
+                suggestedSize: recentDisplay, previewOverride: previewOverride,
+                language: model.language, directory: model.studioDirectory, onEvent: onStudioEvent
+            )
+            .dynamicTypeSize(typeSize)
+            #if DEBUG && targetEnvironment(simulator)
+            .environment(\.wallpaperDemoScene, demo)
+            #endif
+        }
+        #if DEBUG && targetEnvironment(simulator)
+        // The sample can already be loaded by the time the preceding sheet finishes dismissing.
+        .task(id: model.currentEntries.isEmpty) {
+            if model.isDemoMode && !model.currentEntries.isEmpty { demo?.appeared(.gallery) }
+        }
+        #endif
+        .task {
+            #if DEBUG && targetEnvironment(simulator)
+            if model.isDemoMode, let demo {
+                // Popping back from management must not reopen it or reseed the gallery.
+                guard model.probeStatus == nil, let album = await WallpaperDemoAlbum(page: demo.page),
+                    !Task.isCancelled
+                else { return }
+                model.displayDemoAlbum(album)
+                guard demo.target != .gallery else { return }
+                // Don't start a second push while Settings is still pushing the gallery.
+                try? await Task.sleep(for: .milliseconds(600))
+                guard !Task.isCancelled else { return }
+                showsManagement = demo.target == .management
+                showsStudio = demo.target == .studio
+                return
+            }
+            #endif
+            if model.probeStatus == nil && !model.isProbing { model.runProbe() }
+        }
+        #else
+        management
+        #endif
+    }
+
+    private var management: some View {
+        WallpaperManagement(model: model, recentDisplay: recentDisplay, previewOverride: previewOverride)
+            #if DEBUG && targetEnvironment(simulator) && canImport(ImageIO)
+        .onAppear { if model.isDemoMode { demo?.appeared(.management) } }
+            #endif
+    }
+}
+
+/// 保持同一个控制器，返回预览时选择、构图比例和未应用的修改都不丢失。
+@MainActor
+struct WallpaperManagement: View {
+    @ObservedObject var model: CarPlayWallpaperController
+    let recentDisplay: (width: Int, height: Int)?
+    let previewOverride: CanvasSize?
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @State private var confirmsRestore = false
+    @State private var showsTroubleshoot = false
+    @State private var showsCarrierPicker = false
+    @State private var showsHelp = false
+
+    var body: some View {
         let palette = WallpaperPalette(scheme: colorScheme)
+        let groups = model.slotGroups
+        let sections = WallpaperSections(
+            variants: groups.map { ($0.light != nil, $0.dark != nil) }, pending: model.stagedFileNames.count)
         VStack(spacing: 0) {
             ScrollView {
                 VStack(spacing: 14) {
@@ -130,16 +266,13 @@ public struct CarPlayWallpaperView: View {
                     } else if let status = model.statusBannerMessage {
                         feedbackBanner(status, isError: false, palette: palette)
                     }
-                    #if canImport(ImageIO)
-                    gallery
-                    #endif
                     probeStatusCard(palette)
                     if model.needsHotd0gCarrierSetup {
                         carrierSetupCard(palette)
                     }
                     if !model.currentEntries.isEmpty {
-                        filterAndBatchBar(palette)
-                        slotList(palette)
+                        if sections.showsFilter { filterBar }
+                        slotList(groups, sections: sections, palette: palette)
                     } else {
                         emptyOrUnavailableCard(palette)
                     }
@@ -152,33 +285,41 @@ public struct CarPlayWallpaperView: View {
             }
             .background(palette.backdrop)
 
-            if !model.currentEntries.isEmpty {
+            if sections.showsApplyBar {
                 bottomActionDock(palette)
             }
         }
         .background(palette.backdrop.ignoresSafeArea())
-        .navigationTitle(StudioCopy(language: model.language).title)
+        .navigationTitle(StudioCopy(language: model.language).manage)
         #if os(iOS)
-        .navigationBarTitleDisplayMode(.large)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbarBackground(palette.backdrop, for: .navigationBar)
+        .toolbarBackground(.visible, for: .navigationBar)
         .toolbar(.hidden, for: .tabBar)
         #endif
         .toolbar {
-            #if canImport(ImageIO)
-            ToolbarItem(placement: .automatic) {
-                WallpaperHelpButton(copy: StudioCopy(language: model.language)) { wallpaperTool = .help }
-            }
-            #endif
             ToolbarItem(placement: .automatic) {
                 Menu {
-                    #if canImport(ImageIO)
-                    Button {
-                        wallpaperTool = .practice(.tour)
-                    } label: {
-                        Label(StudioCopy(language: model.language).trySample, systemImage: "mountain.2")
+                    if sections.showsBatch {
+                        batchActions
+                        Divider()
                     }
-                    .accessibilityIdentifier("wallpaper.practice")
-                    Divider()
-                    #endif
+                    if model.originalBackupCount > 0, !model.currentEntries.isEmpty {
+                        Button {
+                            confirmsRestore = true
+                        } label: {
+                            Label(model.tr("恢复原图", "Restore"), systemImage: "arrow.uturn.backward")
+                        }
+                        .disabled(model.isHostBusy || model.isWorking || model.isProbing)
+                    }
+                    Button {
+                        showsHelp = true
+                    } label: {
+                        Label(
+                            model.tr("帮助 / 常见问题", "Help & FAQ"),
+                            systemImage: "questionmark.circle"
+                        )
+                    }
                     Button {
                         showsTroubleshoot = true
                     } label: {
@@ -197,27 +338,16 @@ public struct CarPlayWallpaperView: View {
                             )
                         }
                     }
-                    #if canImport(ImageIO)
-                    Divider()
-                    Button {
-                        showsStudio = true
-                    } label: {
-                        Label(
-                            model.tr("离线图片制作与导出", "Offline Wallpaper Studio"),
-                            systemImage: "square.and.arrow.up"
-                        )
-                    }
-                    #endif
                 } label: {
                     Image(systemName: "ellipsis.circle")
                 }
                 .menuOrder(.fixed)
                 .accessibilityLabel(model.tr("更多选项", "More options"))
-                .accessibilityIdentifier("wallpaper.more")
+                .accessibilityIdentifier("wallpaper.management.more")
             }
         }
         .task {
-            if model.probeStatus == nil {
+            if model.probeStatus == nil && !model.isProbing {
                 model.runProbe()
             }
         }
@@ -230,6 +360,10 @@ public struct CarPlayWallpaperView: View {
             if let report = model.lastTransactionReport {
                 WallpaperApplySheet(model: model, report: report)
             }
+        }
+        .sheet(isPresented: $showsHelp) {
+            WallpaperHelpSheet(model: model)
+                .dynamicTypeSize(typeSize)
         }
         .sheet(isPresented: $showsTroubleshoot) {
             NavigationStack {
@@ -249,17 +383,6 @@ public struct CarPlayWallpaperView: View {
                 }
             }
         }
-        #if canImport(ImageIO)
-        .sheet(isPresented: $showsStudio) {
-            WallpaperStudioSheet(
-                suggestedSize: recentDisplay,
-                previewOverride: previewOverride,
-                language: model.language,
-                directory: model.studioDirectory,
-                onEvent: onStudioEvent
-            )
-        }
-        #endif
         .modifier(
             Hotd0gFolderPickerModifier(isPresented: $showsCarrierPicker) { pickedURL in
                 model.saveHotd0gCarrierFolder(pickedURL)
@@ -319,15 +442,19 @@ public struct CarPlayWallpaperView: View {
                 .font(.caption)
                 .foregroundStyle(isError ? palette.stop : palette.ink)
             Spacer(minLength: 0)
-            Button {
-                model.errorBannerMessage = nil
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.caption2.weight(.bold))
-                    .foregroundStyle(palette.faint)
+            if isError {
+                Button {
+                    model.errorBannerMessage = nil
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(palette.faint)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(model.tr("关闭", "Close"))
             }
-            .buttonStyle(.plain)
-            .opacity(isError ? 1 : 0)
         }
         .padding(12)
         .background(palette.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -339,51 +466,75 @@ public struct CarPlayWallpaperView: View {
 
     private func probeStatusCard(_ palette: WallpaperPalette) -> some View {
         let info = statusHeadline(palette)
-        return HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 7) {
+        let layout =
+            typeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8)) : AnyLayout(HStackLayout(spacing: 12))
+        return VStack(alignment: .leading, spacing: 8) {
+            layout {
+                HStack(spacing: 8) {
                     if model.isProbing || model.isWorking {
-                        ProgressView().controlSize(.mini)
+                        ProgressView().controlSize(.small)
                     } else {
-                        Circle()
-                            .fill(info.dotColor)
-                            .frame(width: 8, height: 8)
+                        Circle().fill(info.dotColor).frame(width: 8, height: 8)
                     }
                     Text(info.title)
-                        .font(.subheadline.weight(.semibold))
+                        .font(.headline)
                         .foregroundStyle(palette.ink)
-                    if let route = model.activeRoute {
-                        Text(model.localizedRouteName(route))
-                            .font(.caption2.weight(.semibold).monospaced())
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(palette.soft, in: RoundedRectangle(cornerRadius: 6))
-                            .foregroundStyle(palette.highlight)
-                    }
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                Text(model.workingMessage ?? info.subtitle)
-                    .font(.caption)
-                    .foregroundStyle(palette.info)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                if model.guidance.showsHelp {
+                    Button {
+                        showsHelp = true
+                    } label: {
+                        Text(model.tr("怎么做？", "How to"))
+                            .font(.subheadline.weight(.semibold))
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 7)
+                            .background(
+                                palette.action, in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            )
+                            .foregroundStyle(.white)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+                Button {
+                    model.runProbe(forceContainerRefresh: true)
+                } label: {
+                    Text(model.isProbing ? model.tr("检测中", "Checking") : model.tr("重新检测", "Retry"))
+                        .font(.subheadline.weight(.medium))
+                        .frame(minWidth: 44, minHeight: 44)
+                        .foregroundStyle(palette.highlight)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(model.isProbing || model.isWorking)
             }
-            Spacer(minLength: 0)
-            Button {
-                model.runProbe(forceContainerRefresh: true)
-            } label: {
-                Text(
-                    model.isProbing
-                        ? model.tr("检测中", "Probing")
-                        : model.tr("重新检测", "Retry")
-                )
-                .font(.caption.weight(.semibold))
-                .padding(.horizontal, 11)
-                .padding(.vertical, 7)
-                .background(palette.soft, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                .foregroundStyle(palette.highlight)
+            if let message = model.workingMessage {
+                Text(message).font(.subheadline).foregroundStyle(palette.info)
+            } else {
+                Text(info.subtitle).font(.subheadline).foregroundStyle(palette.info)
+                    .fixedSize(horizontal: false, vertical: true)
+                if !model.currentEntries.isEmpty {
+                    // 人话放在外面，系统版本、耗时、通道这些术语收在「详细信息」里。
+                    DisclosureGroup(model.tr("详细信息", "Details")) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            if let detail = info.detail { Text(detail) }
+                            if let route = model.activeRoute {
+                                Text(model.localizedRouteName(route)).monospaced()
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .font(.subheadline).foregroundStyle(palette.info)
+                    .frame(minHeight: 44)
+                }
             }
-            .buttonStyle(.plain)
-            .disabled(model.isProbing || model.isWorking)
         }
-        .padding(14)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
         .background(palette.card, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 18, style: .continuous)
@@ -391,8 +542,9 @@ public struct CarPlayWallpaperView: View {
         )
     }
 
+    /// `subtitle` 是给新手看的下一步，`detail` 是只在「详细信息」里展开的系统版本、耗时与加锁数。
     func statusHeadline(_ palette: WallpaperPalette) -> (
-        title: String, subtitle: String, dotColor: Color
+        title: String, subtitle: String, detail: String?, dotColor: Color
     ) {
         let duration = model.lastProbeDurationSeconds.map { String(format: "%.2fs", $0) } ?? "--"
         let env = model.currentEnvironmentSnapshot()
@@ -401,7 +553,11 @@ public struct CarPlayWallpaperView: View {
         switch model.probeStatus {
         case .probePass(_, _, let entries):
             return (
-                model.tr("\(entries.count) / 12 缓存就绪", "\(entries.count) / 12 Cache Ready"),
+                model.tr("可以修改 \(entries.count) 张壁纸", "\(entries.count) Wallpapers Ready to Change"),
+                model.tr(
+                    "都已就绪，选张照片就能换；写入后重启手机即可看到。",
+                    "All set. Pick a photo to change them; after writing, restart your iPhone to see it."
+                ),
                 model.tr(
                     "iOS \(env.osVersion.versionString)\(buildSuffix) · 耗时 \(duration) · 已锁 \(model.lockedCount) 张",
                     "iOS \(env.osVersion.versionString)\(buildSuffix) · \(duration) · \(model.lockedCount) locked"
@@ -410,32 +566,40 @@ public struct CarPlayWallpaperView: View {
             )
         case .partialSet(_, _, let entries):
             return (
-                model.tr("\(entries.count) / 12 已生成壁纸缓存", "\(entries.count) / 12 Cached Wallpapers"),
                 model.tr(
-                    "可直接替换已有槽位，或先锁定当前壁纸再去车载界面切换其余图案",
-                    "Replace available slots directly, or lock them and select more patterns on the car display"
+                    "可以修改 \(entries.count) 张壁纸",
+                    entries.count == 1
+                        ? "1 Wallpaper You Can Change" : "\(entries.count) Wallpapers You Can Change"
                 ),
+                model.tr(
+                    "这几张就能直接换、精准生效。想换更多，先在车载界面的壁纸设置里把其余几张也点一遍。",
+                    "You can change these right now. To cover more, pick the other wallpapers once in the in-car wallpaper settings."
+                ),
+                nil,
                 palette.dot
             )
         case .emptyCache:
             return (
-                model.tr("已连通容器，尚无壁纸缓存", "Container Reached, Cache Empty"),
+                model.tr("还差一步：先在车机里生成壁纸", "One More Step: Generate in the Car"),
                 model.tr(
-                    "请连接车机，在车载界面「设置 → 壁纸」点选前两排图案壁纸以生成缓存",
-                    "Connect to the car display and select a patterned wallpaper in Settings → Wallpaper first"
+                    "把手机连上车机，进车载界面「设置 → 壁纸」点选一张（想换哪张就点哪张），再回来即可修改。",
+                    "Connect to the car, open Settings → Wallpaper on the car display and select one, then come back to change it."
                 ),
+                nil,
                 palette.warning
             )
         case .unavailable(let reason):
             return (
                 model.tr("访问通道待配置", "Access Route Needs Setup"),
                 model.localizedUnavailableSummary(reason),
+                nil,
                 palette.warning
             )
         case .accessFailed(_, let detail):
             return (
                 model.tr("跨容器探测未通过", "Container Probe Failed"),
                 detail,
+                nil,
                 palette.stop
             )
         case .none:
@@ -445,6 +609,7 @@ public struct CarPlayWallpaperView: View {
                     "按系统版本自动选择 worse_query 或 hotd0g",
                     "Automatically selecting worse_query or hotd0g"
                 ),
+                nil,
                 palette.faint
             )
         }
@@ -492,82 +657,75 @@ public struct CarPlayWallpaperView: View {
 
     // MARK: - 筛选、全槽批量换图与全锁工具栏
 
-    private func filterAndBatchBar(_ palette: WallpaperPalette) -> some View {
-        let allLocked = !model.currentEntries.isEmpty && model.lockedCount == model.currentEntries.count
-        return HStack(spacing: 8) {
-            Picker(model.tr("外观筛选", "Appearance"), selection: $model.appearanceFilter) {
-                Text(model.tr("全部 (\(model.currentEntries.count))", "All (\(model.currentEntries.count))"))
-                    .tag(WallpaperAppearanceFilter.all)
-                Text(model.tr("日间", "Light")).tag(WallpaperAppearanceFilter.light)
-                Text(model.tr("夜间", "Dark")).tag(WallpaperAppearanceFilter.dark)
-            }
-            .pickerStyle(.segmented)
-
-            if let first = model.currentEntries.first {
-                Button {
-                    model.activeCropRequest = WallpaperCropRequest(
-                        primaryEntry: first,
-                        defaultScope: .allCachedEntries
-                    )
-                } label: {
-                    Label(model.tr("全槽换图", "Batch"), systemImage: "photo.stack")
-                        .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
-                        .background(palette.soft, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .foregroundStyle(palette.highlight)
-                }
-                .buttonStyle(.plain)
-            }
-
-            Button {
-                model.setAllLocked(!allLocked)
-            } label: {
-                Label(
-                    allLocked ? model.tr("全解", "Unlock") : model.tr("全锁", "Lock"),
-                    systemImage: allLocked ? "lock.open.fill" : "lock.fill"
-                )
-                .font(.caption.weight(.semibold))
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .background(palette.card, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .stroke(palette.hairline, lineWidth: 0.5)
-                )
-                .foregroundStyle(palette.ink)
-            }
-            .buttonStyle(.plain)
-            .disabled(model.isHostBusy)
+    private var filterBar: some View {
+        Picker(model.tr("外观筛选", "Appearance"), selection: $model.appearanceFilter) {
+            Text(model.tr("全部 (\(model.currentEntries.count))", "All (\(model.currentEntries.count))"))
+                .tag(WallpaperAppearanceFilter.all)
+            Text(model.tr("日间", "Light")).tag(WallpaperAppearanceFilter.light)
+            Text(model.tr("夜间", "Dark")).tag(WallpaperAppearanceFilter.dark)
         }
+        .pickerStyle(.segmented)
+    }
+
+    @ViewBuilder private var batchActions: some View {
+        let allLocked = !model.currentEntries.isEmpty && model.lockedCount == model.currentEntries.count
+        if let first = model.currentEntries.first {
+            Button {
+                model.activeCropRequest = WallpaperCropRequest(
+                    primaryEntry: first, defaultScope: .allCachedEntries)
+            } label: {
+                Label(model.tr("批量换图", "Replace all images"), systemImage: "photo.stack")
+            }
+        }
+        Button {
+            model.setAllLocked(!allLocked)
+        } label: {
+            Label(
+                allLocked ? model.tr("全部解锁", "Unlock all") : model.tr("全部锁定", "Lock all"),
+                systemImage: allLocked ? "lock.open.fill" : "lock.fill")
+        }
+        .disabled(model.isHostBusy)
     }
 
     // MARK: - 6 槽亮/暗壁纸网格（含真实 .cpbitmap 缩略图预览）
 
-    private func slotList(_ palette: WallpaperPalette) -> some View {
-        LazyVStack(spacing: 12) {
-            ForEach(model.slotGroups) { group in
+    private func slotList(
+        _ groups: [WallpaperSlotGroup], sections: WallpaperSections, palette: WallpaperPalette
+    ) -> some View {
+        let filter = sections.effectiveFilter(model.appearanceFilter)
+        let visible = groups.filter {
+            sections.includes(day: $0.light != nil, night: $0.dark != nil, filter: filter)
+        }
+        return LazyVStack(spacing: 16) {
+            ForEach(visible) { group in
                 VStack(alignment: .leading, spacing: 10) {
-                    HStack {
+                    let heading =
+                        typeSize >= .xxLarge
+                        ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+                        : AnyLayout(HStackLayout(spacing: 8))
+                    heading {
                         Text(
                             model.tr(
                                 "槽位 \(group.index) · \(group.shortTitle)",
                                 "Slot \(group.index) · \(group.shortTitle)"
                             )
                         )
-                        .font(.subheadline.weight(.semibold))
+                        .font(.headline)
                         .foregroundStyle(palette.ink)
-                        Spacer()
+                        .frame(maxWidth: .infinity, alignment: .leading)
                         Text(group.resolutionText)
-                            .font(.caption2.monospaced())
-                            .foregroundStyle(palette.faint)
+                            .font(.footnote.monospacedDigit())
+                            .foregroundStyle(palette.info)
                     }
 
-                    HStack(spacing: 10) {
-                        if model.appearanceFilter != .dark, let light = group.light {
+                    let tiles =
+                        typeSize >= .xxLarge
+                        ? AnyLayout(VStackLayout(spacing: 10)) : AnyLayout(HStackLayout(spacing: 10))
+                    tiles {
+                        if filter != .dark, let light = group.light {
                             wallpaperTile(light, palette: palette)
                         }
-                        if model.appearanceFilter != .light, let dark = group.dark {
+                        if filter != .light, let dark = group.dark {
                             wallpaperTile(dark, palette: palette)
                         }
                     }
@@ -628,45 +786,44 @@ public struct CarPlayWallpaperView: View {
                         .padding(6)
                         Spacer()
                     }
-
-                    VStack {
-                        HStack {
+                }
+                .frame(width: geo.size.width, height: geo.size.height)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    model.activeCropRequest = WallpaperCropRequest(primaryEntry: entry)
+                }
+                .overlay {
+                    VStack(spacing: 0) {
+                        HStack(spacing: 0) {
                             if isStaged {
                                 Text(model.tr("待应用", "Staged"))
                                     .font(.caption2.weight(.bold))
+                                    .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 2)
                                     .background(palette.action, in: RoundedRectangle(cornerRadius: 5))
                                     .foregroundStyle(.white)
-                                    .padding(.leading, 24)
+                                    .padding(.leading, 26)
+                                    .allowsHitTesting(false)
                             }
-                            Spacer()
+                            Spacer(minLength: 0)
                             if isStaged {
                                 Button {
                                     model.cancelStagedEdit(for: fileName)
                                 } label: {
-                                    Image(systemName: "xmark.circle.fill")
-                                        .font(.callout)
-                                        .foregroundStyle(.white, Color.black.opacity(0.58))
+                                    WallpaperTileGlyph(kind: .discard)
                                 }
                                 .buttonStyle(.plain)
                                 .accessibilityLabel(model.tr("取消暂存", "Discard staged"))
                             }
                         }
-                        Spacer()
+                        Spacer(minLength: 0)
                         HStack {
                             Spacer()
                             Button {
                                 model.toggleLock(for: entry)
                             } label: {
-                                Image(systemName: entry.isLocked ? "lock.fill" : "lock.open")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(.white)
-                                    .frame(width: 24, height: 24)
-                                    .background(
-                                        Color.black.opacity(entry.isLocked ? 0.62 : 0.30),
-                                        in: RoundedRectangle(cornerRadius: 6)
-                                    )
+                                WallpaperTileGlyph(kind: .lock(entry.isLocked))
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel(
@@ -676,7 +833,6 @@ public struct CarPlayWallpaperView: View {
                             )
                         }
                     }
-                    .padding(6)
                 }
             }
             .frame(height: 102)
@@ -684,11 +840,8 @@ public struct CarPlayWallpaperView: View {
             .overlay(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .stroke(isStaged ? palette.action : palette.hairline, lineWidth: isStaged ? 2 : 0.8)
+                    .allowsHitTesting(false)
             )
-            .contentShape(Rectangle())
-            .onTapGesture {
-                model.activeCropRequest = WallpaperCropRequest(primaryEntry: entry)
-            }
 
             HStack {
                 Text(
@@ -699,15 +852,15 @@ public struct CarPlayWallpaperView: View {
                 .font(.caption)
                 .foregroundStyle(palette.info)
                 Spacer()
-                Button(
-                    isStaged
-                        ? model.tr("重编", "Edit")
-                        : model.tr("换图", "Replace")
-                ) {
+                Button {
                     model.activeCropRequest = WallpaperCropRequest(primaryEntry: entry)
+                } label: {
+                    Text(isStaged ? model.tr("重编", "Edit") : model.tr("换图", "Replace"))
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(palette.highlight)
+                        .frame(minWidth: 44, minHeight: 44, alignment: .trailing)
+                        .contentShape(Rectangle())
                 }
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(palette.highlight)
                 .buttonStyle(.plain)
             }
         }
@@ -811,49 +964,14 @@ public struct CarPlayWallpaperView: View {
     private func bottomActionDock(_ palette: WallpaperPalette) -> some View {
         let stagedCount = model.stagedFileNames.count
         let canApply = stagedCount > 0 && !model.isHostBusy && !model.isWorking && !model.isProbing
-        let canRestore =
-            model.originalBackupCount > 0 && !model.isHostBusy && !model.isWorking && !model.isProbing
-
-        return HStack(spacing: 10) {
-            Button {
-                confirmsRestore = true
-            } label: {
-                Text(model.tr("恢复原图", "Restore"))
-                    .font(.subheadline.weight(.semibold))
-                    .frame(width: 108, height: 48)
-                    .background(palette.muted, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .foregroundStyle(palette.ink)
-            }
-            .buttonStyle(.plain)
-            .disabled(!canRestore)
-            .opacity(canRestore ? 1 : 0.48)
-
-            Button {
-                model.applyAllStagedChanges()
-            } label: {
-                HStack(spacing: 6) {
-                    Text(
-                        stagedCount > 0
-                            ? model.tr("应用修改", "Apply Changes")
-                            : model.tr("暂无待应用的修改", "No pending changes")
-                    )
-                    .font(.subheadline.weight(.semibold))
-                    if stagedCount > 0 {
-                        Text("\(stagedCount)")
-                            .font(.caption.weight(.bold))
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(Color.white.opacity(0.22), in: Capsule())
-                    }
-                }
-                .frame(maxWidth: .infinity, minHeight: 48)
-                .background(palette.action, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .foregroundStyle(.white)
-            }
-            .buttonStyle(.plain)
-            .disabled(!canApply)
-            .opacity(canApply ? 1 : 0.48)
+        return Button {
+            model.applyAllStagedChanges()
+        } label: {
+            Text(model.tr("应用修改（\(stagedCount)）", "Apply changes (\(stagedCount))"))
         }
+        .buttonStyle(StudioButtonStyle())
+        .disabled(!canApply)
+        .accessibilityIdentifier("wallpaper.apply")
         .frame(maxWidth: 680)
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
@@ -1384,16 +1502,26 @@ struct WallpaperApplySheet: View {
 
                     if report.succeeded {
                         HStack(alignment: .top, spacing: 9) {
-                            Image(systemName: "exclamationmark.triangle.fill")
+                            Image(systemName: "arrow.clockwise.circle.fill")
                                 .foregroundStyle(palette.warning)
-                            Text(
-                                model.tr(
-                                    "断开并重新连接车载界面即可看到新壁纸。请勿回到车载界面「设置 → 壁纸」中重新点选未锁定的槽位，否则系统会重建默认缓存。",
-                                    "Disconnect and reconnect your car display to apply. Avoid re-selecting unlocked wallpaper slots in in-car Settings."
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(
+                                    model.tr(
+                                        "新壁纸需要重启手机后才会显示",
+                                        "Restart your iPhone to see the new wallpaper"
+                                    )
                                 )
-                            )
-                            .font(.caption)
-                            .foregroundStyle(palette.warning)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(palette.warning)
+                                Text(
+                                    model.tr(
+                                        "系统把壁纸缓存在内存里、整个开机周期不变，接真车或浏览器接收端都一样，只有重启手机才会重新读取。请勿回到车载界面「设置 → 壁纸」重新点选，否则系统会按原图重建、覆盖这次修改。",
+                                        "iOS caches the wallpaper in memory for the whole boot — same whether you use a real car or the browser receiver — so only a restart re-reads it. Don’t re-select the wallpaper in the car’s Settings → Wallpaper, or the system rebuilds it from the original and overwrites this change."
+                                    )
+                                )
+                                .font(.caption2)
+                                .foregroundStyle(palette.info)
+                            }
                         }
                         .padding(12)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1402,11 +1530,12 @@ struct WallpaperApplySheet: View {
                         Button {
                             dismiss()
                         } label: {
-                            Text(model.tr("我知道了，稍后重连车机生效", "Got It"))
+                            Text(model.tr("我知道了，重启后生效", "Got It — Restart to Apply"))
                                 .font(.subheadline.weight(.semibold))
                                 .frame(maxWidth: .infinity, minHeight: 48)
                                 .background(
-                                    palette.action, in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    palette.action,
+                                    in: RoundedRectangle(cornerRadius: 14, style: .continuous)
                                 )
                                 .foregroundStyle(.white)
                         }
@@ -1426,6 +1555,127 @@ struct WallpaperApplySheet: View {
                 }
             }
         }
+    }
+}
+
+// MARK: - 帮助 / 常见问题（去术语、照着做即可）
+
+@MainActor
+struct WallpaperHelpSheet: View {
+    @ObservedObject var model: CarPlayWallpaperController
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let palette = WallpaperPalette(scheme: colorScheme)
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    intro(palette)
+                    card(
+                        palette,
+                        icon: "1.circle.fill",
+                        title: model.tr("怎么换壁纸（3 步）", "Change a Wallpaper (3 Steps)"),
+                        body: model.tr(
+                            "1. 先在车载界面「设置 → 壁纸」里选中你想换的那一张（这样系统才会生成它、这里才能改）。\n2. 回到本页，选一张照片、裁好，点底部「应用修改」。\n3. 重启手机，新壁纸就会显示（系统把壁纸缓存在内存里，只有重启才会重新读取）。",
+                            "1. On the car display, open Settings → Wallpaper and select the one you want to change (so the system generates it and this app can edit it).\n2. Back here, pick a photo, crop it, and tap Apply changes.\n3. Restart your iPhone and the new wallpaper appears (iOS caches it in memory, so only a restart re-reads it)."
+                        )
+                    )
+                    card(
+                        palette,
+                        icon: "questionmark.circle.fill",
+                        title: model.tr("为什么改了没生效？", "Why Didn’t It Change?"),
+                        body: model.tr(
+                            "• 写入只改了磁盘，系统把壁纸缓存在内存里、整个开机周期不变——重启手机才会重新读取生效（接真车或浏览器都一样）。\n• 你要换的那一张，得先在车载界面的壁纸设置里被选中过一次，否则系统还没生成它。\n• 改完别再回车载界面的设置里重新点选壁纸，否则系统会按原图重做、把你的覆盖掉。",
+                            "• Writing only changes the disk, and iOS caches the wallpaper in memory for the whole boot — restart your iPhone to re-read and apply it (same for a real car or the browser).\n• The wallpaper you want must have been selected once in the in-car wallpaper settings, or the system hasn’t generated it yet.\n• After changing, don’t re-pick the wallpaper in the in-car settings, or the system rebuilds it from the original and overwrites yours."
+                        )
+                    )
+                    card(
+                        palette,
+                        icon: "square.grid.2x2.fill",
+                        title: model.tr("一张就够吗？想换得更全", "Is One Enough? Cover More"),
+                        body: model.tr(
+                            "只改你在本页看到的这些，就能精准生效——一张也能准确命中。想不管车机最后显示哪张都已被换过，就把 6 张壁纸（含日间/夜间）在车载界面的壁纸设置里都点一遍，再回来用右上角「··· → 批量换图」。",
+                            "Changing just the ones shown here hits precisely — even a single one works. To make sure whatever the car ends up showing is already changed, select all 6 wallpapers (day and night) once in the in-car wallpaper settings, then use ••• → Replace all images here."
+                        )
+                    )
+                    card(
+                        palette,
+                        icon: "lock.fill",
+                        title: model.tr("被系统覆盖了怎么办？", "What If the System Overwrites It?"),
+                        body: model.tr(
+                            "在右上角「··· → 通道与排障」里开启「写入后自动加锁防回收」，能让改动更持久；若已被覆盖，重新应用一次即可。",
+                            "In ••• → Access Route & Diagnostics, turn on “Lock Files After Write” to make changes stick; if it was overwritten, just apply again."
+                        )
+                    )
+                    card(
+                        palette,
+                        icon: "checkmark.shield.fill",
+                        title: model.tr("安全吗？怎么还原？", "Is It Safe? How to Restore"),
+                        body: model.tr(
+                            "首次写入前会自动备份原图并逐个校验，随时可在右上角「··· → 恢复原图」一键还原。",
+                            "Before the first write, originals are backed up and verified. You can restore them any time with ••• → Restore."
+                        )
+                    )
+                }
+                .frame(maxWidth: 680)
+                .padding(16)
+                .frame(maxWidth: .infinity)
+            }
+            .background(palette.backdrop)
+            .navigationTitle(model.tr("帮助 / 常见问题", "Help & FAQ"))
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(model.tr("完成", "Done")) { dismiss() }
+                }
+            }
+        }
+    }
+
+    private func intro(_ palette: WallpaperPalette) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "sparkles")
+                .foregroundStyle(palette.highlight)
+            Text(
+                model.tr(
+                    "照着下面做即可。全程已自动备份原图，随时能一键还原，放心操作。",
+                    "Just follow the steps below. Originals are always backed up and one-tap restorable, so you can relax."
+                )
+            )
+            .font(.callout)
+            .foregroundStyle(palette.ink)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(palette.soft, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+
+    private func card(
+        _ palette: WallpaperPalette, icon: String, title: String, body: String
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: icon)
+                    .foregroundStyle(palette.highlight)
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(palette.ink)
+            }
+            Text(body)
+                .font(.callout)
+                .foregroundStyle(palette.info)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(palette.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(palette.hairline, lineWidth: 0.5)
+        )
     }
 }
 

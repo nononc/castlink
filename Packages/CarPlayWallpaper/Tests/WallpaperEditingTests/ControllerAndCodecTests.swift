@@ -607,7 +607,7 @@ struct ControllerAndCodecTests {
         for _ in 0..<100 where emptyController.probeStatus == nil || emptyController.isProbing {
             try await Task.sleep(nanoseconds: 15_000_000)
         }
-        let view = CarPlayWallpaperView(controller: emptyController)
+        let view = WallpaperManagement(model: emptyController, recentDisplay: nil, previewOverride: nil)
         let headline = view.statusHeadline(WallpaperPalette(scheme: .dark))
         #expect(!Self.containsHanCharacters(headline.title), "英文标题不应含中文：\(headline.title)")
         #expect(!Self.containsHanCharacters(headline.subtitle), "英文副标题不应含中文：\(headline.subtitle)")

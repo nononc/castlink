@@ -42,12 +42,13 @@ final class HomeDeckTests: XCTestCase {
 
     private func deck(
         _ state: CastSnapshot, connection: BluetoothCarConnection? = .some(.none),
-        copy: CastCopy = .chineseSimplified, saved: [String: CarWiFiSummary]? = nil
+        copy: CastCopy = .chineseSimplified, saved: [String: CarWiFiSummary]? = nil,
+        waitedForInCar: Bool = false
     ) -> HomeDeck {
         let presentation = CastPresentation(copy: copy)
         let home = presentation.castHome(
             state, receiverProtocol: state.selectedReceiverProtocol, manualProtocols: [sink],
-            savedWiFi: saved, canImportCertificate: true)
+            savedWiFi: saved, waitedForInCar: waitedForInCar, canImportCertificate: true)
         let cars = presentation.carsAtHome(
             connection, home: home, snapshot: state, bluetooth: .usable, addsCars: true,
             order: CastPresentation.carTableOrder(
@@ -369,9 +370,45 @@ final class HomeDeckTests: XCTestCase {
         let primary = try XCTUnwrap(deck(state).featured)
         XCTAssertEqual(primary.details, .car(mine.id))
         XCTAssertEqual(primary.title, mine.name)
+        XCTAssertFalse(primary.showsTitleActivity, "已有分步进度，不再转圈")
         XCTAssertEqual(primary.visibleStages.map(\.step), [.joinHotspot, .findCar, .waitForPicture])
         XCTAssertEqual(primary.visibleStages.map(\.state), [.done, .current, .next])
         await world.controller.stopCasting()
+    }
+
+    func testHotspotTimingIsInExactlyOnePlaceAndOnlyWhenStagesAreVisible() async throws {
+        let world = try await DemoWorld.freeze(at: .connecting)
+        var state = await world.controller.snapshot
+        await world.controller.stopCasting()
+        state.selectedReceiverProtocol = sink
+        state.receivers = ReceiverList()
+        state.session?.peer = .init(id: "bluetooth", name: "临时", sinkID: sink, origin: .bluetooth)
+        state.session?.phase = .waitingForLink
+        for source in [CarHotspotSource.fromBluetooth, .saved] {
+            for seconds in [0, 12, 45] {
+                let wait = JoinWait(elapsedSeconds: seconds, limitSeconds: 45)
+                var target = car("旅行车", "A")
+                target.activity = .joiningHotspot(elapsedSeconds: seconds, limitSeconds: 45, hotspot: source)
+                state.session?.joinWait = wait
+                for copy in [CastCopy.chineseSimplified, .english] {
+                    state.cars = [target]
+                    let full = copy.bluetoothJoining(waited: seconds, of: 45)
+                    let card = try XCTUnwrap(deck(state, copy: copy).featured)
+                    XCTAssertEqual(card.subtitle, copy.bluetoothJoining)
+                    XCTAssertEqual(card.joinWait, wait)
+                    XCTAssertEqual(card.visibleStages.first { $0.state == .current }?.step, .joinHotspot)
+                    XCTAssertTrue(card.cancelsConnection)
+                    XCTAssertEqual(card.details, .car(target.id))
+                    XCTAssertEqual(CastPresentation(copy: copy).castDetail(state, history: nil).status, full)
+
+                    state.cars = []
+                    let plain = try XCTUnwrap(deck(state, copy: copy).featured)
+                    XCTAssertTrue(plain.stages.isEmpty)
+                    XCTAssertNil(plain.joinWait)
+                    XCTAssertEqual(plain.subtitle, full, "没有步骤栏时不能把唯一的计时删掉")
+                }
+            }
+        }
     }
 
     func testLocatingAfterJoiningIsNotDescribedAsStillJoining() async throws {
@@ -427,6 +464,52 @@ final class HomeDeckTests: XCTestCase {
         let bluetooth = ui.homeDeck(page, cars: cars, snapshot: state).featured
         XCTAssertEqual(bluetooth?.details, .receiver("gone", nil))
         XCTAssertEqual(bluetooth?.actionTitle, ui.copy.retry)
+    }
+
+    func testBrowserWaitingKeepsTheFullSpokenStatusAndOneCancel() async throws {
+        let world = try await DemoWorld.freeze(at: .castingToBrowser)
+        var state = await world.controller.snapshot
+        await world.controller.stopCasting()
+        let peer = try XCTUnwrap(state.session?.peer)
+        XCTAssertFalse(try XCTUnwrap(deck(state).featured).showsTitleActivity)
+        state.session?.source = SourceID("carplay.same-device")
+        state.session?.phase = .starting(.hd1080p30)
+        state.session?.throughput = .zero
+        state.localAddresses = [.init(interfaceName: "en0", address: "10.0.0.42", prefixLength: 24)]
+        XCTAssertTrue(CastPresentation.phoneIsOnWiFi(state), "只在 Wi-Fi 上才有后续的操作建议")
+        for (copy, compact, hint) in [
+            (CastCopy.chineseSimplified, "已连接 · 等待画面", "用车机浏览器打开网址即可，无需安装应用。"),
+            (
+                .english, "Connected · Waiting for video",
+                "Open the address in the car’s browser. No app needed."
+            ),
+        ] {
+            let page = deck(state, copy: copy)
+            let card = try XCTUnwrap(page.featured)
+            XCTAssertEqual(card.state, .busy)
+            XCTAssertEqual(card.subtitle, compact)
+            XCTAssertEqual(card.footer, hint)
+            XCTAssertTrue(card.spokenLabel.contains(copy.statusWaitingForInCar))
+            XCTAssertTrue(card.showsTitleActivity)
+            XCTAssertTrue(card.stages.isEmpty)
+            XCTAssertEqual(card.details, .receiver(peer.id, peer))
+            XCTAssertTrue(card.cancelsConnection)
+            XCTAssertEqual(page.stop?.actionTitle, copy.cancel)
+            XCTAssertEqual(
+                deck(state, copy: copy, waitedForInCar: true).featured?.subtitle, copy.inCarWaitHint)
+        }
+        state.session?.sourceActivity = SourceActivity(isReconnectingWiFi: true)
+        XCTAssertEqual(deck(state).featured?.subtitle, ui.copy.statusReconnectingWiFi)
+
+        var meter = ThroughputMeter()
+        meter.record(bytes: 100, keyframe: true, at: Instant(nanos: 0))
+        state.session?.throughput = meter.reading(at: Instant(nanos: 1))
+        state.session?.sourceActivity = .idle
+        let recovery = try XCTUnwrap(deck(state).featured)
+        XCTAssertTrue(recovery.showsRecovery)
+        XCTAssertFalse(recovery.showsTitleActivity)
+        XCTAssertEqual(recovery.subtitle, ui.copy.statusWaitingForInCar)
+        XCTAssertEqual(recovery.actionTitle, ui.copy.stopCasting)
     }
 
     func testBrowserAndLiveSessionsUseTheRealSessionAndNoCastIllustration() async throws {

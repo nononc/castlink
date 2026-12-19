@@ -81,14 +81,14 @@ async function run(width, height, touch) {
         `${width} × ${height} ${selector}: ${JSON.stringify(box)}，期望 ${JSON.stringify(targets[selector])}`);
     }
   }
-  async function press(selector) {
+  async function press(selector, offsetY = 0) {
     const target = await evaluate(`(async () => {
       const button = document.querySelector(${JSON.stringify(selector)});
       if (!button || button.disabled) return null;
       (button.closest('.pstage') ? button.closest('#ios') : button).scrollIntoView({block:'center', inline:'nearest'});
       await new Promise(r => requestAnimationFrame(r));
       const rect = button.getBoundingClientRect();
-      const x = rect.x + rect.width / 2, y = rect.y + rect.height / 2;
+      const x = rect.x + rect.width / 2, y = rect.y + rect.height / 2 + ${offsetY} * rect.height / button.offsetHeight;
       const hit = document.elementFromPoint(x,y);
       window.lastTap = null;
       button.addEventListener('click', e => { if (e.isTrusted) window.lastTap = ${JSON.stringify(selector)}; }, { once:true, capture:true });
@@ -112,6 +112,71 @@ async function run(width, height, touch) {
     await evaluate(`live.advance(${ms});live.emit();`);
     await settled();
   };
+  async function checkHomeProgress(lang, dt, cardWidth) {
+    const context = `${lang} ${dt}× / ${cardWidth}pt`;
+    const flags = `&lang=${lang}&dt=${dt}`;
+    await open('net-search-wifi', flags);
+    await act('scan');
+    await advance(1000);
+    const scan = await evaluate(`(() => {
+      const row = iosEl.querySelector('.scan-group'), list = row?.closest('.list');
+      if (!list) return null;
+      list.style.width = '${cardWidth}px';
+      const bar = row.querySelector('progress'), button = row.querySelector('[data-act="scan-stop"]');
+      if (!bar || !button) return null;
+      const reading = row.querySelector('.scan-reading'), r = reading.getBoundingClientRect(), b = button.getBoundingClientRect();
+      const start = list.querySelector('[data-act="add-car"] .t').getBoundingClientRect();
+      return { value: bar.value, max: bar.max, count: row.querySelector('.num').innerText, hit: button.offsetHeight,
+        fits: [row, reading, button].every(el => el.scrollWidth <= el.clientWidth + 1),
+        inline: b.left > r.right && Math.abs(b.top + b.bottom - r.top - r.bottom) < 2,
+        aligned: Math.abs(start.left - r.left) < 1, stacked: b.top > r.bottom };
+    })()`);
+    assert(scan?.fits && scan.hit >= 44 && scan.count === '16 / 253' && scan.value === 16 && scan.max === 253,
+      `扫描读数和停止触区 ${context}: ${JSON.stringify(scan)}`);
+    if (cardWidth === 358 && dt === 1) assert(scan.inline && scan.aligned, `普通宽度进度和按钮同排 ${context}`);
+    if (dt >= 1.6) assert(scan.stacked, `大字停止按钮应独立换行 ${context}`);
+    await act('scan-stop');
+    assert(await evaluate(`!live.ui.scan && !!iosEl.querySelector('[data-act="scan"]')`), `停止扫描 ${context}`);
+
+    await open('browser', flags);
+    await evaluate(`(() => {
+      live.ui.castStack = [];
+      const ss = live.snap.session;
+      ss.phase = {kind:'starting', format:ss.phase.format};
+      ss.throughput.totalFrames = 0;
+      ss.source = 'carplay.same-device';
+      live.snap.localAddresses = [{interfaceName:'en0', address:'10.0.0.42'}];
+      live.emit();
+    })()`);
+    await settled();
+    const browser = await evaluate(`(() => {
+      const hero = iosEl.querySelector('.home-hero'), url = iosEl.querySelector('.url');
+      if (!hero || !url) return null;
+      hero.querySelector('.list').style.width = url.closest('.list').style.width = '${cardWidth}px';
+      const row = hero.querySelector('.home-row'), spinner = row.querySelector('.name-line .spin');
+      if (!spinner) return null;
+      const title = row.querySelector('.nm'), subtitle = row.querySelector('.s'), cancel = hero.querySelector('.cancel-connection');
+      const box = el => el.getBoundingClientRect(), y = el => box(el).top + box(el).height/2;
+      const lines = el => { const range = document.createRange(); range.selectNodeContents(el); return range.getClientRects().length; };
+      return { titleAligned: Math.abs(y(title) - y(spinner)) < 1 && box(spinner).left > box(title).right,
+        flush: Math.abs(box(subtitle).left - box(title).left) < 1,
+        single: hero.querySelectorAll('.spin,.status-dot,.deck-steps').length === 1,
+        words: subtitle.textContent, spoken: row.getAttribute('aria-label').includes(copyOf(prefs.lang).st.waitingInCar),
+        fits: [row, title, subtitle, url, url.closest('.row'), cancel].every(el => el.scrollWidth <= el.clientWidth + 1),
+        centered: Math.abs(y(cancel) - y(row)) < 1, stacked: box(cancel).top > box(row).bottom,
+        url: url.innerText, lines: lines(url), noteLines: lines(hero.querySelector('.gf')),
+        copy: !!url.closest('.row').querySelector('[data-act="copy-url"]') };
+    })()`);
+    assert(browser?.single && browser.titleAligned && browser.flush && browser.spoken && browser.fits,
+      `浏览器标题、等待提示及旁白 ${context}: ${JSON.stringify(browser)}`);
+    assert.equal(browser.words, lang === 'zh' ? '已连接 · 等待画面' : 'Connected · Waiting for video');
+    if (lang === 'zh' && dt === 1 && cardWidth === 358) assert.equal(browser.noteLines, 1, '常用字号下不要把「观看」单独挤到下一行');
+    assert(dt >= 1.6 ? browser.stacked : browser.centered, `取消按钮位置 ${context}`);
+    assert(browser.copy && browser.url === 'http://10.0.0.42:8080/' && (dt > 1 || browser.lines === 1),
+      `浏览器地址和复制 ${context}: ${JSON.stringify(browser)}`);
+    await press('#ios .home-hero .cancel-connection');
+    assert(await evaluate('!live.snap.session && !live.ui.castStack.length'), `取消不应进入详情 ${context}`);
+  }
   // 直接看图标上的动画，外圈、文字或标题在动都不算。切换步骤后原来的图标应停下来。
   async function checkStepMotion(reduced) {
     const motion = () => evaluate(`[...document.querySelectorAll('#ios .deck-steps li')].map(li => [
@@ -300,6 +365,28 @@ async function run(width, height, touch) {
   try {
     await page.send('Emulation.setDeviceMetricsOverride', {width, height, deviceScaleFactor: 1, mobile: touch});
     await page.send('Emulation.setTouchEmulationEnabled', {enabled: touch});
+    // 点在小图标之外、44 点按钮之内；验证图标之间以及与下层缩略图的操作不会串。
+    await open('add-car-form');
+    await press('#ios .sheet .reveal', -15);
+    assert(await evaluate(`iosEl.querySelector('.sheet .reveal').getAttribute('aria-pressed') === 'true'
+      && iosEl.querySelector('[data-add-car="password"]').type === 'text'`));
+    await press('#ios .sheet .reveal', 15);
+    assert(await evaluate(`iosEl.querySelector('.sheet .reveal').getAttribute('aria-pressed') === 'false'
+      && iosEl.querySelector('[data-add-car="password"]').type === 'password'`));
+    await open('wallpaper-actions');
+    await press('#ios [data-act="sample-lock"]', -16);
+    assert.deepEqual(await evaluate('live.ui.wallpaperSample.map(t=>[t.locked,t.staged])'), [[true,true],[true,false]]);
+    await press('#ios [data-act="sample-discard"]', 16);
+    assert.deepEqual(await evaluate('live.ui.wallpaperSample.map(t=>[t.locked,t.staged])'), [[true,false],[true,false]]);
+    await press('#ios .sample-picture .sample-edit');
+    assert.deepEqual(await evaluate('live.ui.wallpaperSample.map(t=>[t.locked,t.staged])'), [[true,true],[true,false]]);
+    if (!touch) {
+      for (const lang of ['zh', 'en']) {
+        for (const [dt, w] of [[1,358], [1,288], [1.6,288], [3.1,288]]) await checkHomeProgress(lang, dt, w);
+      }
+    } else {
+      await checkHomeProgress('zh', 1, width - 32);
+    }
     if (!touch) await checkHomeAudio();
     for (const theme of ['light', 'dark']) {
       await open('ready', `&theme=${theme}`);
